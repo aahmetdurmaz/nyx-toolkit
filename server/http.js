@@ -78,7 +78,19 @@ export function startHttp({ port, registry, token, pollHoldMs = 25000, onPtyOut 
 
       if (req.method === 'POST' && url.pathname === '/heartbeat') {
         const body = await readJson(req);
-        if (body.agent) registry.touchAgent(body.agent);
+        if (body.agent) {
+          if (!registry.getAgent(body.agent)) {
+            registry.upsertAgent({
+              id: body.agent,
+              host: body.host || '',
+              user: body.user || '',
+              os: body.os || '',
+              tags: Array.isArray(body.tags) ? body.tags : [],
+            });
+            registry.setTransport(body.agent, 'poll');
+          }
+          registry.touchAgent(body.agent);
+        }
         return sendJson(res, 200, { ok: true });
       }
 

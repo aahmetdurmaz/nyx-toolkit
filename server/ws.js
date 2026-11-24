@@ -98,8 +98,9 @@ export function attachWs({
         return;
       }
       if (msg.type === MSG.DONE) {
+        const state = ['done', 'error', 'timeout'].includes(msg.state) ? msg.state : 'done';
         registry.finishTask(msg.task, {
-          state: 'done',
+          state,
           exitCode: Number.isInteger(msg.exitCode) ? msg.exitCode : null,
           output: typeof msg.output === 'string' ? msg.output : '',
         });
