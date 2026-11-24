@@ -4,8 +4,12 @@ export function createRegistry({ now = () => Date.now() } = {}) {
   const agents = new Map();
   const tasks = new Map();
   const queues = new Map();
+  const ptyQueues = new Map();
+  const waiters = new Map();
+  const batches = new Map();
 
   let nextTaskId = 1;
+  let nextBatchId = 1;
 
   function queueFor(agentId) {
     let q = queues.get(agentId);
@@ -117,6 +121,97 @@ export function createRegistry({ now = () => Date.now() } = {}) {
     return count;
   }
 
+  function queueForPty(agentId) {
+    let q = ptyQueues.get(agentId);
+    if (!q) {
+      q = [];
+      ptyQueues.set(agentId, q);
+    }
+    return q;
+  }
+
+  function pushPtyIn(agentId, b64) {
+    queueForPty(agentId).push(b64);
+    flushWaiter(agentId);
+  }
+
+  function takePtyIn(agentId) {
+    const q = ptyQueues.get(agentId);
+    if (!q || q.length === 0) return [];
+    ptyQueues.set(agentId, []);
+    return q;
+  }
+
+  function collectWork(agentId) {
+    const collected = [];
+    let t;
+    while ((t = take(agentId))) collected.push(t);
+    return { tasks: collected, ptyIn: takePtyIn(agentId) };
+  }
+
+  function flushWaiter(agentId) {
+    const w = waiters.get(agentId);
+    if (!w) return;
+    waiters.delete(agentId);
+    clearTimeout(w.timer);
+    w.resolve(collectWork(agentId));
+  }
+
+  function pushTask(agentId, task) {
+    const q = queueFor(agentId);
+    if (task.state === 'queued' && !q.includes(task)) q.push(task);
+    flushWaiter(agentId);
+  }
+
+  function waitForWork(agentId, timeoutMs) {
+    const immediate = collectWork(agentId);
+    if (immediate.tasks.length > 0 || immediate.ptyIn.length > 0) {
+      return Promise.resolve(immediate);
+    }
+    return new Promise((resolve) => {
+      const previous = waiters.get(agentId);
+      if (previous) {
+        clearTimeout(previous.timer);
+        previous.resolve({ tasks: [], ptyIn: [] });
+      }
+      const timer = setTimeout(() => {
+        waiters.delete(agentId);
+        resolve({ tasks: [], ptyIn: [] });
+      }, timeoutMs);
+      waiters.set(agentId, { resolve, timer });
+    });
+  }
+
+  function createBatch({ agentIds, cmd, timeoutMs = 300000 }) {
+    const batch = { id: nextBatchId++, agentIds: [...agentIds], taskIds: [] };
+    for (const agentId of agentIds) {
+      const task = createTask({ agentId, cmd, batchId: batch.id, timeoutMs });
+      batch.taskIds.push(task.id);
+      enqueue(agentId, task);
+      pushTask(agentId, task);
+    }
+    batches.set(batch.id, batch);
+    return { id: batch.id, taskIds: [...batch.taskIds] };
+  }
+
+  function getBatch(id) {
+    return batches.get(id);
+  }
+
+  function batchSummary(id) {
+    const batch = batches.get(id);
+    if (!batch) return [];
+    return batch.taskIds.map((taskId) => {
+      const task = tasks.get(taskId);
+      return {
+        agentId: task.agentId,
+        state: task.state,
+        exitCode: task.exitCode,
+        output: task.output,
+      };
+    });
+  }
+
   return {
     upsertAgent,
     touchAgent,
@@ -130,5 +225,12 @@ export function createRegistry({ now = () => Date.now() } = {}) {
     getTask,
     finishTask,
     expireAgentTasks,
+    pushPtyIn,
+    takePtyIn,
+    pushTask,
+    waitForWork,
+    createBatch,
+    getBatch,
+    batchSummary,
   };
 }
