@@ -1,9 +1,10 @@
 import os from 'node:os';
-import { MSG } from '../server/protocol.js';
+import { MSG } from './protocol.js';
 import { createBatchShell } from './shell-batch.js';
 import { createPtyShell } from './shell-pty.js';
 import { connectWs } from './transport-ws.js';
 import { startPolling } from './transport-poll.js';
+import { createOutbox } from './result-outbox.js';
 
 function parseArgs(argv) {
   const out = {
@@ -47,8 +48,16 @@ let failures = 0;
 let retryTimer = null;
 let pollRetryTimer = null;
 
+const outbox = createOutbox({
+  send: async (payload) => {
+    if (!transport) throw new Error('no-transport');
+    await transport.send(payload);
+  },
+});
+
 function ptyOut(b64) {
-  if (transport) transport.send({ type: MSG.PTY_OUT, data: b64 });
+  if (!transport) return;
+  Promise.resolve(transport.send({ type: MSG.PTY_OUT, data: b64 })).catch(() => {});
 }
 
 function ensurePty(cols = 120, rows = 30) {
@@ -66,15 +75,13 @@ function ensurePty(cols = 120, rows = 30) {
 
 async function handleTask(task) {
   const result = await batch.run(task.cmd, task.id);
-  if (transport) {
-    await transport.send({
-      type: MSG.DONE,
-      task: task.id,
-      state: result.state,
-      exitCode: result.exitCode,
-      output: result.output,
-    });
-  }
+  outbox.enqueue({
+    type: MSG.DONE,
+    task: task.id,
+    state: result.state,
+    exitCode: result.exitCode,
+    output: result.output,
+  });
 }
 
 function handlePtyIn(b64) {
@@ -121,11 +128,20 @@ function connectOnce() {
     },
     onOpen: () => {
       failures = 0;
+      if (pollRetryTimer) {
+        clearInterval(pollRetryTimer);
+        pollRetryTimer = null;
+      }
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       if (polling) {
         polling.stop();
         polling = null;
       }
       transport = conn;
+      outbox.flush();
     },
     onClose: () => {
       if (transport === conn) transport = null;

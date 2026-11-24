@@ -1,5 +1,5 @@
 import { WebSocketServer } from 'ws';
-import { MSG, validate } from './protocol.js';
+import { MSG, validate } from '../agent/protocol.js';
 
 const WS_OPEN = 1;
 
@@ -41,6 +41,8 @@ export function attachWs({
 
     function markDisconnected() {
       if (!agentId) return;
+      const entry = sockets.get(agentId);
+      if (!entry || entry.ws !== ws) return;
       sockets.delete(agentId);
       const agent = registry.getAgent(agentId);
       if (agent) agent.connected = false;
@@ -95,6 +97,7 @@ export function attachWs({
 
       if (msg.type === MSG.PONG) {
         alive = true;
+        registry.touchAgent(agentId);
         return;
       }
       if (msg.type === MSG.DONE) {

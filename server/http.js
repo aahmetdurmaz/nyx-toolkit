@@ -2,6 +2,7 @@ import http from 'node:http';
 import { checkBearer } from './auth.js';
 
 const MAX_BODY = 64 * 1024;
+const MAX_RESULT_BODY = 16 * 1024 * 1024;
 const FINAL_STATES = new Set(['done', 'error', 'timeout']);
 
 function sendJson(res, status, payload) {
@@ -10,13 +11,13 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-function readJson(req) {
+function readJson(req, limit = MAX_BODY) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > MAX_BODY) {
+      if (size > limit) {
         reject(new Error('body-too-large'));
         req.destroy();
         return;
@@ -59,7 +60,7 @@ export function startHttp({ port, registry, token, pollHoldMs = 25000, onPtyOut 
       }
 
       if (req.method === 'POST' && url.pathname === '/result') {
-        const body = await readJson(req);
+        const body = await readJson(req, MAX_RESULT_BODY);
         if (!body.agent) return sendJson(res, 400, { error: 'agent-required' });
         if (body.kind === 'pty-out') {
           if (typeof body.data !== 'string') return sendJson(res, 400, { error: 'data-required' });

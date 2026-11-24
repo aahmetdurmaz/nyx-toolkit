@@ -1,4 +1,4 @@
-import { MSG } from '../server/protocol.js';
+import { MSG } from './protocol.js';
 
 export function startPolling({
   server,

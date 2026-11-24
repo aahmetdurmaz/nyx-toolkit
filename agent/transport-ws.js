@@ -1,5 +1,5 @@
 import { WebSocket } from 'ws';
-import { MSG } from '../server/protocol.js';
+import { MSG } from './protocol.js';
 
 const WS_OPEN = 1;
 

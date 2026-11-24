@@ -1,5 +1,5 @@
 import readline from 'node:readline';
-import { MSG } from './protocol.js';
+import { MSG } from '../agent/protocol.js';
 
 export function tokenize(line) {
   const out = [];

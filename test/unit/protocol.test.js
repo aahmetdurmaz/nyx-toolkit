@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MSG, validate } from '../../server/protocol.js';
+import { MSG, validate } from '../../agent/protocol.js';
 
 test('bilinmeyen tip reddedilir', () => {
   assert.deepEqual(validate({ type: 'nope' }), { ok: false, reason: 'unknown-type' });
