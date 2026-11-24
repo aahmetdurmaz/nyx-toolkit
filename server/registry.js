@@ -7,6 +7,7 @@ export function createRegistry({ now = () => Date.now() } = {}) {
   const ptyQueues = new Map();
   const waiters = new Map();
   const batches = new Map();
+  const workListeners = new Set();
 
   let nextTaskId = 1;
   let nextBatchId = 1;
@@ -161,6 +162,12 @@ export function createRegistry({ now = () => Date.now() } = {}) {
     const q = queueFor(agentId);
     if (task.state === 'queued' && !q.includes(task)) q.push(task);
     flushWaiter(agentId);
+    for (const listener of workListeners) listener(agentId);
+  }
+
+  function onWork(listener) {
+    workListeners.add(listener);
+    return () => workListeners.delete(listener);
   }
 
   function waitForWork(agentId, timeoutMs) {
@@ -228,6 +235,7 @@ export function createRegistry({ now = () => Date.now() } = {}) {
     pushPtyIn,
     takePtyIn,
     pushTask,
+    onWork,
     waitForWork,
     createBatch,
     getBatch,

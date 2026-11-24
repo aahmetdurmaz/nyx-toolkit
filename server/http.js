@@ -93,6 +93,7 @@ export function startHttp({ port, registry, token, pollHoldMs = 25000, onPtyOut 
     server.listen(port, '0.0.0.0', () => {
       resolve({
         port: server.address().port,
+        server,
         close: () => new Promise((done) => server.close(done)),
       });
     });
