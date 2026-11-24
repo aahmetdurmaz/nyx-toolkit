@@ -152,9 +152,12 @@ if (process.env.C2_FORCE_POLL === '1') {
   connectOnce();
 }
 
-process.on('SIGINT', () => {
+function shutdown() {
   if (ptyShell) ptyShell.kill();
   batch.kill();
   if (polling) polling.stop();
   process.exit(0);
-});
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
