@@ -1,0 +1,9 @@
+node_modules/
+agent-dist/
+logs/
+*.log
+.superpowers/
+evren.settings.json
+EVREN-CLAUDE.md
+claude-evren.cmd
+evren-claude.ps1
