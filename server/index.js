@@ -50,10 +50,24 @@ if (isMain) {
   }
   const server = await startServer({ port: args.port, token: args.token });
   console.log(`listening on ${server.port}`);
+
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     await server.close();
     process.exit(0);
   };
-  process.on('SIGINT', shutdown);
+
+  const { startCli } = await import('./cli.js');
+  startCli({
+    registry: server.registry,
+    sendToAgent: server.ws.sendToAgent,
+    isConnected: server.ws.isConnected,
+    pushPtyIn: server.registry.pushPtyIn,
+    subscribePtyOut: server.onPtyOut,
+    onExit: shutdown,
+  });
+
   process.on('SIGTERM', shutdown);
 }
