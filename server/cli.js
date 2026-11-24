@@ -78,9 +78,14 @@ export function startCli({
   let rawHandler = null;
 
   const unsubscribe = subscribePtyOut((agentId, data) => {
-    if (session && session.agentId === agentId) {
-      output.write(Buffer.from(data, 'base64'));
+    if (!session || session.agentId !== agentId) return;
+    let text = Buffer.from(data, 'base64').toString('utf8');
+    if (session.raw) {
+      // Uzak ConPTY Win32 input mode'u açarsa yerel konsol girdisi kayıt
+      // biçimine döner ve Ctrl+] ham bayt olarak gelmez; bu diziyi göstermeyiz.
+      text = text.split('\x1b[?9001h').join('');
     }
+    output.write(Buffer.from(text, 'utf8'));
   });
 
   function resolveAgent(target) {
@@ -132,6 +137,7 @@ export function startCli({
     if (input.isTTY && typeof input.setRawMode === 'function') {
       session.raw = true;
       rl.pause();
+      if (output.isTTY) output.write('\x1b[?9001l');
       input.setRawMode(true);
       input.resume();
       sendResize(agent.id);
