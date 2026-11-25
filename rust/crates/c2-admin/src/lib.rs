@@ -540,9 +540,14 @@ pub async fn run(args: AdminArgs) {
 
     let mut agents: Vec<AgentView> = Vec::new();
     let mut session: Option<String> = None;
+    // Line mode: the agent's channel has no PTY, so each entered line is run
+    // as a command and its output is printed when it comes back.
+    let mut session_line = false;
+    let mut awaiting_task: Option<u64> = None;
     let mut typed_line = String::new();
     let mut request_id: u64 = 0;
     let mut resize = tokio::time::interval(Duration::from_millis(500));
+    let mut task_poll = tokio::time::interval(Duration::from_millis(300));
     let mut last_size: Option<(u16, u16)> = None;
     prompt(is_tty);
 
@@ -551,7 +556,19 @@ pub async fn run(args: AdminArgs) {
             event = rx.recv() => {
                 match event {
                     Some(InputEvent::Line(line)) => {
-                        if handle_line(&line, &mut session, &agents, &mut sink, &mut request_id, is_tty, &in_session).await {
+                        if handle_line(
+                            &line,
+                            &mut session,
+                            &agents,
+                            &mut sink,
+                            &mut request_id,
+                            is_tty,
+                            &in_session,
+                            &mut session_line,
+                            &mut awaiting_task,
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
@@ -583,6 +600,8 @@ pub async fn run(args: AdminArgs) {
                                 "data": STANDARD.encode(b"\x15"),
                             })).await;
                             session.take();
+                            session_line = false;
+                            awaiting_task = None;
                             in_session.store(false, Ordering::SeqCst);
                             let _ = send_frame(&mut sink, json!({ "type": "admin-detach" })).await;
                             leave_session_screen(is_tty);
@@ -598,6 +617,8 @@ pub async fn run(args: AdminArgs) {
                     }
                     Some(InputEvent::Detach) => {
                         if let Some(agent) = session.take() {
+                            session_line = false;
+                            awaiting_task = None;
                             in_session.store(false, Ordering::SeqCst);
                             let _ = send_frame(&mut sink, json!({ "type": "admin-detach" })).await;
                             leave_session_screen(is_tty);
@@ -630,8 +651,31 @@ pub async fn run(args: AdminArgs) {
                     Some("admin-run-result") => {
                         let task = value.get("task").and_then(Value::as_u64).unwrap_or(0);
                         let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
-                        write_out(format!("task {task} -> {agent}\n").as_bytes());
-                        prompt(is_tty);
+                        if session_line && session.is_some() {
+                            // Line mode: wait for this task's answer.
+                            awaiting_task = Some(task);
+                        } else {
+                            write_out(format!("task {task} -> {agent}\n").as_bytes());
+                            prompt(is_tty);
+                        }
+                    }
+                    Some("admin-task-result") => {
+                        let task = value.get("task").and_then(Value::as_u64).unwrap_or(0);
+                        let state = value.get("state").and_then(Value::as_str).unwrap_or("");
+                        if awaiting_task == Some(task)
+                            && matches!(state, "done" | "error" | "timeout" | "unknown")
+                        {
+                            awaiting_task = None;
+                            let output = value.get("output").and_then(Value::as_str).unwrap_or("");
+                            write_out(output.as_bytes());
+                            let code = value
+                                .get("exitCode")
+                                .and_then(Value::as_i64)
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| "-".to_string());
+                            write_out(format!("[exit={code}]\n").as_bytes());
+                            prompt(is_tty);
+                        }
                     }
                     Some("admin-batch-result") => {
                         match value.get("batch").and_then(Value::as_u64) {
@@ -646,6 +690,21 @@ pub async fn run(args: AdminArgs) {
                     Some("admin-batch-summary-result") => {
                         let rows = value.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
                         print_rows(&rows);
+                        prompt(is_tty);
+                    }
+                    Some("admin-pty-closed") => {
+                        let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+                        let reason = value
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("terminal closed");
+                        if session.as_deref() == Some(agent) {
+                            session = None;
+                            in_session.store(false, Ordering::SeqCst);
+                            leave_session_screen(is_tty);
+                            write_out(format!("-- terminal closed: {reason} --
+        ").as_bytes());
+                        }
                         prompt(is_tty);
                     }
                     Some("admin-pty-out") => {
@@ -748,7 +807,12 @@ pub async fn run(args: AdminArgs) {
                     _ => {}
                 }
             }
-            _ = resize.tick(), if session.is_some() => {
+            _ = task_poll.tick(), if awaiting_task.is_some() => {
+                if let Some(id) = awaiting_task {
+                    let _ = send_frame(&mut sink, json!({ "type": "admin-task", "task": id })).await;
+                }
+            }
+            _ = resize.tick(), if session.is_some() && !session_line => {
                 if let Some(agent) = &session {
                     if let Ok(size) = terminal::size() {
                         if last_size == Some(size) {
@@ -812,15 +876,40 @@ async fn handle_line(
     request_id: &mut u64,
     is_tty: bool,
     in_session: &AtomicBool,
+    session_line: &mut bool,
+    awaiting_task: &mut Option<u64>,
 ) -> bool {
     if let Some(agent) = session.clone() {
         if matches!(line.trim(), ".exit" | "exit" | "quit" | "detach") {
             session.take();
+            *session_line = false;
+            *awaiting_task = None;
             in_session.store(false, Ordering::SeqCst);
             let _ = send_frame(sink, json!({ "type": "admin-detach" })).await;
             leave_session_screen(is_tty);
             write_out(format!("-- detached from {agent} --\n").as_bytes());
             prompt(is_tty);
+            return false;
+        }
+        if *session_line {
+            // No PTY on this channel: run the line as a command and print the
+            // answer when it comes back.
+            if line.trim().is_empty() {
+                prompt(is_tty);
+                return false;
+            }
+            *request_id += 1;
+            let request = *request_id;
+            let _ = send_frame(
+                sink,
+                json!({
+                    "type": "admin-run",
+                    "agent": agent,
+                    "cmd": line,
+                    "request": request,
+                }),
+            )
+            .await;
             return false;
         }
         let _ = send_frame(
@@ -844,13 +933,27 @@ async fn handle_line(
         }
         Parsed::Use(target) => match resolve_agent(agents, &target) {
             Some(agent) => {
+                let line_mode = !agent.transport.eq_ignore_ascii_case("ws");
                 session.replace(agent.id.clone());
-                in_session.store(is_tty, Ordering::SeqCst);
+                *session_line = line_mode;
+                *awaiting_task = None;
+                in_session.store(is_tty && !line_mode, Ordering::SeqCst);
                 let _ = send_frame(
                     sink,
                     json!({ "type": "admin-attach", "agent": agent.id, "request": request }),
                 )
                 .await;
+                if line_mode {
+                    write_out(
+                        format!(
+                            "-- attached to {} ({}) [{}]: line mode — her satır bir komut olarak çalışır, .exit ile ayrıl --\n",
+                            agent.id, agent.host, agent.transport
+                        )
+                        .as_bytes(),
+                    );
+                    prompt(is_tty);
+                    return false;
+                }
                 if is_tty {
                     enter_session_screen(true);
                     write_out(

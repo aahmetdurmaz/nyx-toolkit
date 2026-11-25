@@ -94,17 +94,21 @@ fn port_after(text: &str, marker: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
-/// Waits until the newest `list` table shows the agent on `transport`.
+/// Waits for a live `list` row that shows the agent on `transport`
+/// (the same line must carry the agent, the transport and "online").
 fn wait_transport(admin: &mut Proc, transport: &str, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         admin.send("list");
+        std::thread::sleep(Duration::from_millis(150));
         let text = admin.text();
-        let latest = text.rsplit("#  id").next().unwrap_or("");
-        if latest.contains("online") && latest.contains(transport) {
+        let found =
+            text.lines().rev().take(200).any(|line| {
+                line.contains("a1") && line.contains(transport) && line.contains("online")
+            });
+        if found {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(150));
     }
     false
 }
@@ -225,26 +229,164 @@ fn server_swaps_a_live_agents_transport() {
     });
 
     let mut checks: Vec<(&str, bool)> = Vec::new();
+
+    fn wait_text(admin: &mut Proc, needle: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if admin.text().contains(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    fn wait_listed(admin: &mut Proc, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            admin.send("list");
+            let text = admin.text();
+            let latest = text.rsplit("#  id").next().unwrap_or("");
+            if latest.contains("online") && latest.contains("a1") {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        false
+    }
+
+    fn send_line(admin: &mut Proc, cmd: &str, expect: &str, timeout: Duration) -> bool {
+        admin.send(cmd);
+        wait_text(admin, expect, timeout)
+    }
+
+    // A second operator does the provisioning while the first stays attached,
+    // which is the real "swap under a live session" case.
+    let mut operator = Proc::spawn({
+        let mut command = Command::new(rust_bin("c2-admin"));
+        command.args([
+            "--server",
+            &ws_url,
+            "--identity",
+            key_path.to_str().expect("utf8"),
+        ]);
+        command
+    });
+
     checks.push((
         "provisioned-over-ws",
-        wait_transport(&mut admin, "ws", Duration::from_secs(20)),
+        wait_transport(&mut operator, "ws", Duration::from_secs(20)),
     ));
-    checks.push(("batch-on-ws", run_batch(&mut admin, "SWAPONE")));
+    checks.push(("batch-on-ws", run_batch(&mut operator, "SWAPONE")));
 
-    admin.send("provision a1 transport=dns");
+    checks.push((
+        "attached-admin-sees-agent",
+        wait_listed(&mut admin, Duration::from_secs(20)),
+    ));
+
+    // 1) interactive PTY over websocket
+    wait_listed(&mut admin, Duration::from_secs(5));
+    admin.send("use 1");
+    checks.push((
+        "pty-over-ws",
+        send_line(
+            &mut admin,
+            "Write-Output ('PTY' + 'ONE')",
+            "PTYONE",
+            Duration::from_secs(20),
+        ),
+    ));
+
+    // 2) swap to dns while the terminal is attached: it must be closed with a
+    //    reason, not left silently dead
+    operator.send("provision a1 transport=dns");
+    checks.push((
+        "pty-closed-on-swap",
+        wait_text(&mut admin, "terminal closed", Duration::from_secs(20)),
+    ));
     checks.push((
         "switched-to-dns",
-        wait_transport(&mut admin, "dns", Duration::from_secs(25)),
+        wait_transport(&mut operator, "dns", Duration::from_secs(25)),
     ));
-    checks.push(("batch-on-dns", run_batch(&mut admin, "SWAPTWO")));
+    checks.push(("batch-on-dns", run_batch(&mut operator, "SWAPTWO")));
 
-    admin.send("provision a1 transport=poll");
+    // 3) dns has no PTY: attach again and run commands line by line
+    wait_transport(&mut admin, "dns", Duration::from_secs(15));
+    wait_listed(&mut admin, Duration::from_secs(5));
+    admin.send("use 1");
+    checks.push((
+        "dns-line-mode",
+        wait_text(&mut admin, "line mode", Duration::from_secs(10)),
+    ));
+    checks.push((
+        "dns-line-output",
+        send_line(
+            &mut admin,
+            "Write-Output ('DNS' + 'LINE')",
+            "DNSLINE",
+            Duration::from_secs(30),
+        ),
+    ));
+    admin.send(".exit");
+    std::thread::sleep(Duration::from_millis(500));
+
+    // 4) same over the pull transport
+    operator.send("provision a1 transport=poll");
     checks.push((
         "switched-to-poll",
-        wait_transport(&mut admin, "poll", Duration::from_secs(25)),
+        wait_transport(&mut operator, "poll", Duration::from_secs(25)),
     ));
-    checks.push(("batch-on-poll", run_batch(&mut admin, "SWAPTHREE")));
+    wait_transport(&mut admin, "poll", Duration::from_secs(15));
+    wait_listed(&mut admin, Duration::from_secs(5));
+    admin.send("use 1");
+    checks.push((
+        "poll-line-mode",
+        wait_text(&mut admin, "line mode", Duration::from_secs(10)),
+    ));
+    checks.push((
+        "poll-line-output",
+        send_line(
+            &mut admin,
+            "Write-Output ('POLL' + 'LINE')",
+            "POLLLINE",
+            Duration::from_secs(30),
+        ),
+    ));
+    admin.send(".exit");
+    std::thread::sleep(Duration::from_millis(500));
 
+    // 5) back to websocket: a real interactive shell again
+    operator.send("provision a1 transport=ws");
+    checks.push((
+        "switched-back-to-ws",
+        wait_transport(&mut operator, "ws", Duration::from_secs(25)),
+    ));
+    wait_transport(&mut admin, "ws", Duration::from_secs(15));
+    wait_listed(&mut admin, Duration::from_secs(5));
+    admin.send("use 1");
+    checks.push((
+        "pty-again-on-ws",
+        send_line(
+            &mut admin,
+            "Write-Output ('PTY' + 'BACK')",
+            "PTYBACK",
+            Duration::from_secs(20),
+        ),
+    ));
+
+    if checks.iter().any(|(_, ok)| !ok) {
+        eprintln!(
+            "ADM:
+{}",
+            admin.text()
+        );
+        eprintln!(
+            "OP:
+{}",
+            operator.text()
+        );
+    }
+    operator.kill();
     admin.kill();
     agent.kill();
     server.kill();

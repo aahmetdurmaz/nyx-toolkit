@@ -10,6 +10,13 @@ use serde_json::{json, Value};
 
 pub const TRANSPORTS: [&str; 5] = ["ws", "poll", "dns", "mail-imap", "mail-pop"];
 
+/// Only the websocket channel carries a raw interactive PTY. Everything else
+/// (poll, dns, mail) runs commands one line at a time: send a message, print
+/// the answer that comes back.
+pub fn transport_supports_pty(name: &str) -> bool {
+    name.eq_ignore_ascii_case("ws")
+}
+
 pub fn is_transport(name: &str) -> bool {
     TRANSPORTS.contains(&name)
 }

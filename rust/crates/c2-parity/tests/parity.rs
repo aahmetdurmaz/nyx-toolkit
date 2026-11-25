@@ -106,6 +106,21 @@ impl Proc {
         }
     }
 
+    fn wait_any(&self, needles: &[&str], timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let text = self.text().to_lowercase();
+            if needles
+                .iter()
+                .any(|needle| text.contains(&needle.to_lowercase()))
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+
     fn wait(&self, needle: &str, timeout: Duration) -> bool {
         let target = needle.to_lowercase();
         let deadline = Instant::now() + timeout;
@@ -269,9 +284,12 @@ fn scenario(name: &str, force_poll: bool) -> (String, Vec<(String, bool)>) {
     checks.push(("all-done-exit0".into(), state_ok));
 
     env.admin.send("use 1");
+    // ws agents attach as a PTY ("type lines"), while a pull agent gets the
+    // line mode session instead.
     checks.push((
         "use-attached".into(),
-        env.admin.wait("type lines", Duration::from_secs(5)),
+        env.admin
+            .wait_any(&["type lines", "line mode"], Duration::from_secs(5)),
     ));
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))

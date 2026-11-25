@@ -57,7 +57,8 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
 
     let conn_id = state.next_conn_id();
     let (pty_tx, mut pty_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    state.register_pty_admin(conn_id, pty_tx);
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    state.register_pty_admin(conn_id, pty_tx, event_tx);
     let mut attached: Option<String> = None;
     let mut authed = false;
     let deadline = sleep(AUTH_TIMEOUT);
@@ -103,6 +104,18 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     _ => {}
+                }
+            }
+            event = event_rx.recv() => {
+                match event {
+                    Some(value) => {
+                        if !send(&out_tx, value).await {
+                            break;
+                        }
+                        attached = None;
+                        state.set_pty_agent(conn_id, None);
+                    }
+                    None => break,
                 }
             }
             out = pty_rx.recv() => {
@@ -163,6 +176,12 @@ fn push_reconfigure(state: &AppState, agent: &str, transport: &str) -> bool {
     };
     let (transport, config) = crate::provision::build_config(agent, transport, &endpoints);
     let _ = state.provision.save_config(agent, &transport, &config);
+    if !crate::provision::transport_supports_pty(&transport) {
+        state.close_pty_for(
+            agent,
+            &format!("transport switched to {transport}; PTY is not available there"),
+        );
+    }
     let frame = json!({
         "type": c2_protocol::msg::RECONFIGURE,
         "transport": transport,
@@ -256,6 +275,24 @@ async fn handle_request(
                     "request": request,
                     "batch": batch.id,
                     "agents": ids.len(),
+                }),
+            )
+            .await
+        }
+        "admin-task" => {
+            let Some(task_id) = value.get("task").and_then(Value::as_u64) else {
+                return true;
+            };
+            let row = state.registry.get_task(task_id);
+            send(
+                out,
+                json!({
+                    "type": "admin-task-result",
+                    "request": request,
+                    "task": task_id,
+                    "state": row.as_ref().map(|task| task.state.as_str()),
+                    "exitCode": row.as_ref().and_then(|task| task.exit_code),
+                    "output": row.map(|task| task.output).unwrap_or_default(),
                 }),
             )
             .await
@@ -425,9 +462,26 @@ async fn handle_request(
             if let Some(agent) = value.get("agent").and_then(Value::as_str) {
                 *attached = Some(agent.to_string());
             }
+            let transport = value
+                .get("agent")
+                .and_then(Value::as_str)
+                .and_then(|agent| state.registry.get_agent(agent))
+                .map(|agent| agent.transport.as_str().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let mode = if crate::provision::transport_supports_pty(&transport) {
+                "pty"
+            } else {
+                "line"
+            };
             send(
                 out,
-                json!({ "type": "admin-attach-result", "request": request, "ok": true }),
+                json!({
+                    "type": "admin-attach-result",
+                    "request": request,
+                    "ok": true,
+                    "transport": transport,
+                    "mode": mode,
+                }),
             )
             .await
         }
@@ -447,6 +501,12 @@ async fn handle_request(
                 return true;
             };
             if STANDARD.decode(data).is_err() {
+                return true;
+            }
+            if !state.transport_supports_pty(agent) {
+                // dns/mail carry tasks and files only; queueing input here
+                // would grow forever and never reach the shell.
+                state.close_pty_for(agent, "PTY is not available on this transport");
                 return true;
             }
             if state.is_connected(agent) {

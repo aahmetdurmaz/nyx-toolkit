@@ -47,7 +47,12 @@ pub struct SocketEntry {
 /// slow terminal never drops or reorders bytes.
 pub struct PtyAdmin {
     pub agent: Option<String>,
+    /// True while the attachment is an interactive PTY (websocket agents).
+    /// Line-mode attachments (poll/dns/mail) survive a transport swap.
+    pub pty_mode: bool,
     pub tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Control frames for this admin connection (e.g. "PTY closed").
+    pub events: mpsc::UnboundedSender<Value>,
 }
 
 pub struct AppState {
@@ -116,17 +121,59 @@ impl AppState {
         self.next_conn.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    pub fn register_pty_admin(&self, conn_id: u64, tx: mpsc::UnboundedSender<Vec<u8>>) {
-        self.pty_admins
-            .lock()
-            .expect("pty admins")
-            .insert(conn_id, PtyAdmin { agent: None, tx });
+    pub fn register_pty_admin(
+        &self,
+        conn_id: u64,
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        events: mpsc::UnboundedSender<Value>,
+    ) {
+        self.pty_admins.lock().expect("pty admins").insert(
+            conn_id,
+            PtyAdmin {
+                agent: None,
+                pty_mode: false,
+                tx,
+                events,
+            },
+        );
+    }
+
+    /// Detaches every admin attached to `agent` and tells it why. Used when
+    /// the agent moves to a transport that cannot carry a PTY.
+    pub fn close_pty_for(&self, agent: &str, reason: &str) {
+        let mut admins = self.pty_admins.lock().expect("pty admins");
+        for entry in admins.values_mut() {
+            if entry.pty_mode && entry.agent.as_deref() == Some(agent) {
+                let _ = entry.events.send(json!({
+                    "type": "admin-pty-closed",
+                    "agent": agent,
+                    "reason": reason,
+                }));
+                entry.agent = None;
+            }
+        }
+    }
+
+    /// True when the agent's current transport can carry an interactive PTY
+    /// (websocket only; poll/dns/mail run commands line by line).
+    pub fn transport_supports_pty(&self, agent: &str) -> bool {
+        let transport = self
+            .registry
+            .get_agent(agent)
+            .map(|value| value.transport.as_str().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        provision::transport_supports_pty(&transport)
     }
 
     pub fn set_pty_agent(&self, conn_id: u64, agent: Option<String>) {
         let mut admins = self.pty_admins.lock().expect("pty admins");
+        let pty_mode = agent
+            .as_deref()
+            .map(|agent| self.transport_supports_pty(agent))
+            .unwrap_or(false);
         if let Some(entry) = admins.get_mut(&conn_id) {
             entry.agent = agent;
+            entry.pty_mode = pty_mode;
         }
     }
 

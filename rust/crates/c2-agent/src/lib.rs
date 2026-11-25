@@ -814,6 +814,18 @@ pub async fn run(args: AgentArgs) {
                                 set_hello(&rt, updated_hello);
                                 rt.download_cap
                                     .store(download_cap(&next.transport), Ordering::SeqCst);
+                                if !transport_supports_pty(&next.transport) {
+                                    // dns/mail cannot carry PTY frames: drop the
+                                    // shell instead of leaving it talking to a
+                                    // channel that discards its output.
+                                    if let Some(mut shell) = rt.pty.lock().await.take() {
+                                        shell.kill();
+                                        eprintln!(
+                                            "-- transport switched to {}; PTY session closed --",
+                                            next.transport
+                                        );
+                                    }
+                                }
                                 eprintln!(
                                     "-- transport switched to {} by server --",
                                     next.transport
@@ -830,6 +842,10 @@ pub async fn run(args: AgentArgs) {
             }
         }
     }
+}
+
+fn transport_supports_pty(transport: &str) -> bool {
+    transport.eq_ignore_ascii_case("ws")
 }
 
 fn download_cap(transport: &str) -> usize {
