@@ -21,6 +21,18 @@ pub fn is_transport(name: &str) -> bool {
     TRANSPORTS.contains(&name)
 }
 
+/// Accepts the short names operators actually type.
+pub fn normalize_transport(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "ws" | "websocket" | "socket" => Some("ws"),
+        "poll" | "http" | "http-poll" | "pull" => Some("poll"),
+        "dns" | "udp" => Some("dns"),
+        "mail" | "mail-imap" | "imap" => Some("mail-imap"),
+        "mail-pop" | "pop" | "pop3" => Some("mail-pop"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Provisioned {
     pub id: String,

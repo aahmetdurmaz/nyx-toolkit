@@ -115,8 +115,10 @@ pub fn set_transport(
     agent_id: &str,
     transport: &str,
 ) -> Result<(), String> {
-    if !provision::is_transport(transport) {
-        return Err(format!("unknown transport {transport}"));
-    }
+    let Some(transport) = provision::normalize_transport(transport) else {
+        return Err(format!(
+            "unknown transport {transport} (ws, poll, dns, mail-imap, mail-pop)"
+        ));
+    };
     store.set_transport(agent_id, transport)
 }

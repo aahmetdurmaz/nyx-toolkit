@@ -113,11 +113,22 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
             event = event_rx.recv() => {
                 match event {
                     Some(value) => {
+                        let kind = value
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         if !send(&out_tx, value).await {
                             break;
                         }
-                        attached = None;
-                        state.set_pty_agent(conn_id, None);
+                        // A mode notice keeps the session; only an explicit
+                        // close ends the attachment.
+                        if kind == "admin-pty-closed" {
+                            attached = None;
+                            state.set_pty_agent(conn_id, None);
+                        } else if kind == "admin-session-mode" {
+                            state.set_pty_agent(conn_id, attached.clone());
+                        }
                     }
                     None => break,
                 }
@@ -141,6 +152,16 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
     tracing::info!(authenticated = authed, "admin connection closed");
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+}
+
+/// What the provisioning record now says (the fallback may differ from the
+/// requested transport).
+fn pushed_transport(state: &AppState, agent: &str) -> String {
+    state
+        .provision
+        .get(agent)
+        .map(|row| row.transport)
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Sends the new transport to a live agent: the config is rebuilt from the
@@ -179,14 +200,22 @@ fn push_reconfigure(state: &AppState, agent: &str, transport: &str) -> bool {
         mail: gateway.mail.as_ref(),
         default_transport: &gateway.default_transport,
     };
-    let (transport, config) = crate::provision::build_config(agent, transport, &endpoints);
-    let _ = state.provision.save_config(agent, &transport, &config);
-    if !crate::provision::transport_supports_pty(&transport) {
-        state.close_pty_for(
-            agent,
-            &format!("transport switched to {transport}; PTY is not available there"),
+    let requested = transport;
+    let (transport, config) = crate::provision::build_config(agent, requested, &endpoints);
+    if transport != requested {
+        tracing::warn!(
+            agent = %agent,
+            requested = %requested,
+            actual = %transport,
+            "requested transport is not served here; falling back"
         );
     }
+    let _ = state.provision.save_config(agent, &transport, &config);
+    state.set_session_mode(
+        agent,
+        &transport,
+        crate::provision::transport_supports_pty(&transport),
+    );
     let frame = json!({
         "type": c2_protocol::msg::RECONFIGURE,
         "transport": transport,
@@ -415,7 +444,8 @@ async fn handle_request(
                             "type": "admin-provision-result",
                             "request": request,
                             "agent": agent,
-                            "transport": transport,
+                            "requested": transport,
+                            "transport": pushed_transport(state, agent),
                             "pushed": pushed,
                         }),
                     )
@@ -472,13 +502,25 @@ async fn handle_request(
                 tracing::info!(agent = %agent, "operator attached (use)");
                 *attached = Some(agent.to_string());
             }
-            let transport = value
+            let viewed = value
                 .get("agent")
                 .and_then(Value::as_str)
-                .and_then(|agent| state.registry.get_agent(agent))
+                .and_then(|agent| state.registry.get_agent(agent));
+            let host = viewed
+                .as_ref()
+                .map(|agent| agent.host.clone())
+                .unwrap_or_default();
+            let transport = viewed
                 .map(|agent| agent.transport.as_str().to_string())
                 .unwrap_or_else(|| "unknown".to_string());
             let mode = if crate::provision::transport_supports_pty(&transport) {
+                // Warm the shell up so the operator's first keystrokes land in
+                // a running console.
+                if let Some(agent) = value.get("agent").and_then(Value::as_str) {
+                    if state.is_connected(agent) {
+                        state.send_to_agent(agent, &json!({ "type": c2_protocol::msg::PTY_OPEN }));
+                    }
+                }
                 "pty"
             } else {
                 "line"
@@ -488,6 +530,8 @@ async fn handle_request(
                 json!({
                     "type": "admin-attach-result",
                     "request": request,
+                    "agent": value.get("agent").cloned().unwrap_or(Value::Null),
+                    "host": host,
                     "ok": true,
                     "transport": transport,
                     "mode": mode,
@@ -516,15 +560,21 @@ async fn handle_request(
             if STANDARD.decode(data).is_err() {
                 return true;
             }
-            if !state.transport_supports_pty(agent) {
-                // dns/mail carry tasks and files only; queueing input here
-                // would grow forever and never reach the shell.
-                state.close_pty_for(agent, "PTY is not available on this transport");
+            let provisioned_pty = state
+                .provision
+                .get(agent)
+                .map(|row| crate::provision::transport_supports_pty(&row.transport))
+                .unwrap_or(false);
+            if !state.transport_supports_pty(agent) && !provisioned_pty {
+                // dns/mail/poll carry no PTY frames; the operator runs
+                // commands line by line instead, so drop raw keystrokes.
                 return true;
             }
             if state.is_connected(agent) {
+                tracing::trace!(agent = %agent, bytes = data.len(), "pty input sent");
                 state.send_to_agent(agent, &json!({ "type": "pty-in", "data": data }));
             } else {
+                tracing::debug!(agent = %agent, bytes = data.len(), "pty input queued (agent not on a socket)");
                 state.registry.push_pty_in(agent, data.to_string());
             }
             true

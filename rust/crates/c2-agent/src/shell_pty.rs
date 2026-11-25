@@ -1,7 +1,9 @@
 //! ConPTY-backed interactive shell (portable-pty), raw bytes in and out.
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
@@ -12,6 +14,10 @@ pub struct PtyShell {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     pid: u32,
+    /// Cleared until the shell has produced its first output; input written
+    /// before that is buffered and flushed by the reader thread.
+    ready: Arc<AtomicBool>,
+    pending: Arc<Mutex<Vec<u8>>>,
 }
 
 impl PtyShell {
@@ -36,6 +42,40 @@ impl PtyShell {
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
             Arc::new(Mutex::new(pair.master.take_writer().map_err(to_io)?));
         let reply_writer = writer.clone();
+        let ready = Arc::new(AtomicBool::new(false));
+        let pending: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let reader_ready = ready.clone();
+        let last_output = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+        let reader_last = last_output.clone();
+
+        // Keystrokes typed while the console was still starting are held back
+        // until it has drawn its prompt and gone quiet; writing them earlier
+        // loses them (ConPTY drops input before the shell reads).
+        {
+            let ready = ready.clone();
+            let pending = pending.clone();
+            let last = last_output.clone();
+            let writer = writer.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if ready.load(Ordering::SeqCst) {
+                        let idle = last.lock().expect("pty activity").elapsed();
+                        let queued = pending.lock().expect("pty pending").len();
+                        if queued > 0 && idle >= Duration::from_millis(250) {
+                            let data = std::mem::take(&mut *pending.lock().expect("pty pending"));
+                            let mut writer = writer.lock().expect("pty writer");
+                            let _ = writer.write_all(&data);
+                            let _ = writer.flush();
+                            return;
+                        }
+                    } else if Instant::now() > deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            });
+        }
 
         std::thread::spawn(move || {
             let mut buffer = [0u8; 8192];
@@ -44,6 +84,8 @@ impl PtyShell {
                     Ok(0) | Err(_) => break,
                     Ok(count) => {
                         let chunk = &buffer[..count];
+                        reader_ready.store(true, Ordering::SeqCst);
+                        *reader_last.lock().expect("pty activity") = Instant::now();
                         if chunk.windows(4).any(|window| window == b"\x1b[6n") {
                             // ConPTY asks the terminal for the cursor position;
                             // portable-pty does not answer it for us, and
@@ -64,6 +106,8 @@ impl PtyShell {
             writer,
             child,
             pid,
+            ready,
+            pending,
         })
     }
 
@@ -72,6 +116,15 @@ impl PtyShell {
     }
 
     pub fn write(&mut self, data: &[u8]) {
+        if !self.ready.load(Ordering::SeqCst) {
+            // The console is still starting up; hold the keystrokes so nothing
+            // typed right after attach is lost.
+            let mut pending = self.pending.lock().expect("pty pending");
+            if pending.len() + data.len() <= 8192 {
+                pending.extend_from_slice(data);
+            }
+            return;
+        }
         let mut writer = self.writer.lock().expect("pty writer");
         let _ = writer.write_all(data);
         let _ = writer.flush();

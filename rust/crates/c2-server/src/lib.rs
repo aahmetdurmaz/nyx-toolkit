@@ -139,20 +139,35 @@ impl AppState {
         );
     }
 
-    /// Detaches every admin attached to `agent` and tells it why. Used when
-    /// the agent moves to a transport that cannot carry a PTY.
-    pub fn close_pty_for(&self, agent: &str, reason: &str) {
+    /// Tells every admin attached to `agent` which session mode the channel
+    /// now supports: a live swap keeps the session, it just changes mode.
+    pub fn set_session_mode(&self, agent: &str, transport: &str, pty: bool) {
         let mut admins = self.pty_admins.lock().expect("pty admins");
         for entry in admins.values_mut() {
-            if entry.pty_mode && entry.agent.as_deref() == Some(agent) {
+            if entry.agent.as_deref() == Some(agent) && entry.pty_mode != pty {
+                entry.pty_mode = pty;
+                let mode = if pty { "pty" } else { "line" };
                 let _ = entry.events.send(json!({
-                    "type": "admin-pty-closed",
+                    "type": "admin-session-mode",
                     "agent": agent,
-                    "reason": reason,
+                    "transport": transport,
+                    "mode": mode,
                 }));
-                entry.agent = None;
+                if pty && self.is_connected(agent) {
+                    // Warm the shell so the operator can type immediately.
+                    self.send_to_agent(agent, &json!({ "type": "pty-open" }));
+                }
             }
         }
+    }
+
+    /// True when an admin is attached to `agent` in interactive mode.
+    pub fn pty_attached(&self, agent: &str) -> bool {
+        self.pty_admins
+            .lock()
+            .expect("pty admins")
+            .values()
+            .any(|entry| entry.pty_mode && entry.agent.as_deref() == Some(agent))
     }
 
     /// True when the agent's current transport can carry an interactive PTY
@@ -176,6 +191,15 @@ impl AppState {
             entry.agent = agent;
             entry.pty_mode = pty_mode;
         }
+        tracing::debug!(
+            conn = conn_id,
+            attached = admins
+                .get(&conn_id)
+                .and_then(|entry| entry.agent.clone())
+                .unwrap_or_default(),
+            admins = admins.len(),
+            "pty attachment updated"
+        );
     }
 
     pub fn unregister_pty_admin(&self, conn_id: u64) {
@@ -185,11 +209,22 @@ impl AppState {
     /// Delivers PTY bytes to every admin currently attached to `agent`.
     pub fn send_pty(&self, agent: &str, bytes: &[u8]) {
         let admins = self.pty_admins.lock().expect("pty admins");
+        let mut delivered = 0usize;
         for entry in admins.values() {
-            if entry.agent.as_deref() == Some(agent) {
-                let _ = entry.tx.send(bytes.to_vec());
+            if entry.agent.as_deref() == Some(agent) && entry.tx.send(bytes.to_vec()).is_ok() {
+                delivered += 1;
             }
         }
+        tracing::trace!(
+            agent = %agent,
+            bytes = bytes.len(),
+            delivered,
+            attached = ?admins
+                .values()
+                .filter_map(|entry| entry.agent.clone())
+                .collect::<Vec<String>>(),
+            "pty output forwarded"
+        );
     }
 }
 

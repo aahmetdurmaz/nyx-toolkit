@@ -192,6 +192,27 @@ fn leave_session_screen(is_tty: bool) {
     }
 }
 
+/// Lines starting with these are operator commands even while attached in
+/// line mode; everything else is a command for the agent.
+const ADMIN_COMMANDS: [&str; 16] = [
+    "list",
+    "use",
+    "run",
+    "all",
+    "tag",
+    "batch",
+    "download",
+    "downloads",
+    "download-status",
+    "provision",
+    "provisioning",
+    "config",
+    "clear",
+    "help",
+    "exit",
+    "quit",
+];
+
 fn prompt(is_tty: bool) {
     if is_tty {
         write_out(b"c2> ");
@@ -545,6 +566,11 @@ pub async fn run(args: AdminArgs) {
     // Line mode: the agent's channel has no PTY, so each entered line is run
     // as a command and its output is printed when it comes back.
     let mut session_line = false;
+    let mut session_pending = false;
+    let mut session_host = String::new();
+    // Lines typed before the server answered the attach are replayed once the
+    // session mode is known, so nothing gets lost.
+    let mut pending_lines: Vec<String> = Vec::new();
     let mut awaiting_task: Option<u64> = None;
     let mut typed_line = String::new();
     let mut request_id: u64 = 0;
@@ -567,7 +593,9 @@ pub async fn run(args: AdminArgs) {
                             is_tty,
                             &in_session,
                             &mut session_line,
+                            &mut session_pending,
                             &mut awaiting_task,
+                            &mut pending_lines,
                         )
                         .await
                         {
@@ -693,6 +721,96 @@ pub async fn run(args: AdminArgs) {
                         let rows = value.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
                         print_rows(&rows);
                         prompt(is_tty);
+                    }
+                    Some("admin-attach-result") => {
+                        let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+                        let host = value.get("host").and_then(Value::as_str).unwrap_or("");
+                        let transport = value
+                            .get("transport")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let mode = value.get("mode").and_then(Value::as_str).unwrap_or("pty");
+                        if session.is_some() {
+                            session_host = host.to_string();
+                            session_pending = false;
+                            let line_mode = mode.eq_ignore_ascii_case("line");
+                            session_line = line_mode;
+                            in_session.store(is_tty && !line_mode, Ordering::SeqCst);
+                            if line_mode {
+                                leave_session_screen(is_tty);
+                                write_out(
+                                    format!(
+                                        "-- attached to {agent} ({host}) [{transport}]: satir modu -- her satir bir komut, .exit ile ayril --\n"
+                                    )
+                                    .as_bytes(),
+                                );
+                            } else {
+                                if is_tty {
+                                    enter_session_screen(true);
+                                }
+                                write_out(
+                                    format!(
+                                        "-- attached to {agent} ({host}) [{transport}]: interaktif mod (PTY). Ctrl+] ile ayril --\n"
+                                    )
+                                    .as_bytes(),
+                                );
+                            }
+                            prompt(is_tty);
+                            let mut queued_lines = std::mem::take(&mut pending_lines);
+                            queued_lines.reverse();
+                            for queued_line in queued_lines {
+                                let _ = handle_line(
+                                    &queued_line,
+                                    &mut session,
+                                    &agents,
+                                    &mut sink,
+                                    &mut request_id,
+                                    is_tty,
+                                    &in_session,
+                                    &mut session_line,
+                                    &mut session_pending,
+                                    &mut awaiting_task,
+                                    &mut pending_lines,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    Some("admin-session-mode") => {
+                        let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+                        let transport = value
+                            .get("transport")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let mode = value.get("mode").and_then(Value::as_str).unwrap_or("line");
+                        if session.is_some() {
+                            let line_mode = mode.eq_ignore_ascii_case("line");
+                            if session_line != line_mode {
+                                session_line = line_mode;
+                                in_session.store(is_tty && !line_mode, Ordering::SeqCst);
+                                if line_mode {
+                                    leave_session_screen(is_tty);
+                                    write_out(
+                                        format!(
+                                            "-- {agent} ({transport}): kanal degisti, satir moduna gecildi -- her satir bir komut --\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                } else {
+                                    if is_tty {
+                                        enter_session_screen(true);
+                                    }
+                                    write_out(
+                                        format!(
+                                            "-- {agent} ({transport}): kanal degisti, interaktif mod (PTY) etkin --\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                }
+                                let _ = session_host;
+                                prompt(is_tty);
+                            }
+                        }
                     }
                     Some("admin-pty-closed") => {
                         let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
@@ -879,7 +997,9 @@ async fn handle_line(
     is_tty: bool,
     in_session: &AtomicBool,
     session_line: &mut bool,
+    session_pending: &mut bool,
     awaiting_task: &mut Option<u64>,
+    #[allow(clippy::ptr_arg)] pending_lines: &mut Vec<String>,
 ) -> bool {
     if let Some(agent) = session.clone() {
         if matches!(line.trim(), ".exit" | "exit" | "quit" | "detach") {
@@ -893,26 +1013,42 @@ async fn handle_line(
             prompt(is_tty);
             return false;
         }
+        if *session_pending {
+            // The attach answer has not arrived yet: hold the line so the
+            // first command the operator types is not lost.
+            if !line.trim().is_empty() {
+                pending_lines.push(line.to_string());
+            }
+            return false;
+        }
         if *session_line {
-            // No PTY on this channel: run the line as a command and print the
-            // answer when it comes back.
-            if line.trim().is_empty() {
-                prompt(is_tty);
+            // Line mode still lets you drive the operator console: commands
+            // like list/provision/use are admin commands, anything else runs
+            // on the agent.
+            let head = line
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !ADMIN_COMMANDS.contains(&head.as_str()) {
+                if line.trim().is_empty() {
+                    prompt(is_tty);
+                    return false;
+                }
+                *request_id += 1;
+                let request = *request_id;
+                let _ = send_frame(
+                    sink,
+                    json!({
+                        "type": "admin-run",
+                        "agent": agent,
+                        "cmd": line,
+                        "request": request,
+                    }),
+                )
+                .await;
                 return false;
             }
-            *request_id += 1;
-            let request = *request_id;
-            let _ = send_frame(
-                sink,
-                json!({
-                    "type": "admin-run",
-                    "agent": agent,
-                    "cmd": line,
-                    "request": request,
-                }),
-            )
-            .await;
-            return false;
         }
         let _ = send_frame(
             sink,
@@ -935,51 +1071,20 @@ async fn handle_line(
         }
         Parsed::Use(target) => match resolve_agent(agents, &target) {
             Some(agent) => {
-                let line_mode = !agent.transport.eq_ignore_ascii_case("ws");
+                // Which kind of session (PTY or line by line) is decided by
+                // the server from the agent's live transport, so a stale
+                // local list cannot pick the wrong one.
                 session.replace(agent.id.clone());
-                *session_line = line_mode;
+                *session_line = false;
+                *session_pending = true;
                 *awaiting_task = None;
-                in_session.store(is_tty && !line_mode, Ordering::SeqCst);
+                in_session.store(false, Ordering::SeqCst);
                 let _ = send_frame(
                     sink,
                     json!({ "type": "admin-attach", "agent": agent.id, "request": request }),
                 )
                 .await;
-                if line_mode {
-                    write_out(
-                        format!(
-                            "-- attached to {} ({}) [{}]: line mode — her satır bir komut olarak çalışır, .exit ile ayrıl --\n",
-                            agent.id, agent.host, agent.transport
-                        )
-                        .as_bytes(),
-                    );
-                    prompt(is_tty);
-                    return false;
-                }
-                if is_tty {
-                    enter_session_screen(true);
-                    write_out(
-                        format!(
-                            "-- attached to {} ({}). Ctrl+] to detach --\n",
-                            agent.id, agent.host
-                        )
-                        .as_bytes(),
-                    );
-                    if let Ok((cols, rows)) = terminal::size() {
-                        let _ = send_frame(
-                            sink,
-                            json!({
-                                "type": "admin-pty-resize",
-                                "agent": agent.id,
-                                "cols": cols,
-                                "rows": rows,
-                            }),
-                        )
-                        .await;
-                    }
-                } else {
-                    write_out(b"-- no tty: type lines, .exit to detach --\n");
-                }
+                write_out(format!("-- attaching to {} ... --\n", agent.id).as_bytes());
             }
             None => write_out(format!("no such agent: {target}\n").as_bytes()),
         },

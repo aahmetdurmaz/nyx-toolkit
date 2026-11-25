@@ -70,6 +70,7 @@ pub(crate) enum Event {
     PtyIn(Vec<u8>),
     Resize { cols: u16, rows: u16 },
     PtyClose,
+    PtyOpen,
     Control(Value),
     Reconfigure(Value),
 }
@@ -224,6 +225,9 @@ pub(crate) fn route_incoming(rt: &Runtime, value: &Value) {
         }
         Some(msg::PTY_CLOSE) => {
             let _ = rt.events.send(Event::PtyClose);
+        }
+        Some(msg::PTY_OPEN) => {
+            let _ = rt.events.send(Event::PtyOpen);
         }
         Some(msg::DOWNLOAD) => {
             let _ = rt.events.send(Event::Control(value.clone()));
@@ -388,6 +392,7 @@ async fn handle_task(rt: Arc<Runtime>, id: u64, cmd: String) {
 fn pty_callback(rt: &Arc<Runtime>) -> DataCallback {
     let out = rt.out.clone();
     Arc::new(move |bytes: Vec<u8>| {
+        tracing::trace!(bytes = bytes.len(), "pty output");
         let value = json!({ "type": msg::PTY_OUT, "data": b64_encode(&bytes) });
         if let Some(tx) = out.lock().expect("out mutex").clone() {
             let _ = tx.send(value);
@@ -399,11 +404,18 @@ async fn pty_write(rt: &Arc<Runtime>, bytes: &[u8]) {
     let mut guard = rt.pty.lock().await;
     if guard.is_none() {
         match PtyShell::spawn(120, 30, pty_callback(rt)) {
-            Ok(shell) => *guard = Some(shell),
-            Err(_) => return,
+            Ok(shell) => {
+                tracing::debug!("pty shell spawned (on input)");
+                *guard = Some(shell);
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "pty spawn failed");
+                return;
+            }
         }
     }
     if let Some(shell) = guard.as_mut() {
+        tracing::debug!(bytes = bytes.len(), "pty input written");
         shell.write(bytes);
     }
 }
@@ -412,6 +424,7 @@ async fn pty_resize(rt: &Arc<Runtime>, cols: u16, rows: u16) {
     let mut guard = rt.pty.lock().await;
     if guard.is_none() {
         if let Ok(shell) = PtyShell::spawn(cols, rows, pty_callback(rt)) {
+            tracing::debug!(cols, rows, "pty shell spawned (open/resize)");
             *guard = Some(shell);
             return;
         }
@@ -798,6 +811,7 @@ pub async fn run(args: AgentArgs) {
                     Event::PtyIn(bytes) => pty_write(&rt, &bytes).await,
                     Event::Resize { cols, rows } => pty_resize(&rt, cols, rows).await,
                     Event::PtyClose => pty_close(&rt).await,
+                    Event::PtyOpen => pty_resize(&rt, 120, 30).await,
                     Event::Control(value) => {
                         tokio::spawn(download::handle(rt.clone(), value));
                     }

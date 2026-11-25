@@ -286,12 +286,12 @@ fn scenario(name: &str, force_poll: bool) -> (String, Vec<(String, bool)>) {
     checks.push(("all-done-exit0".into(), state_ok));
 
     env.admin.send("use 1");
-    // ws agents attach as a PTY ("type lines"), while a pull agent gets the
-    // line mode session instead.
+    // ws agents attach as an interactive PTY, a pull agent gets a line-mode
+    // session; both banners name the agent.
     checks.push((
         "use-attached".into(),
         env.admin
-            .wait_any(&["type lines", "line mode"], Duration::from_secs(5)),
+            .wait_any(&["attached to a1", "satir modu"], Duration::from_secs(5)),
     ));
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))

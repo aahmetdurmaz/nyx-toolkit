@@ -151,6 +151,15 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                     user = %hello_user,
                                     "agent connected (websocket)"
                                 );
+                                if state.pty_attached(&id) {
+                                    // Someone is already watching this agent's
+                                    // terminal: warm the shell up right away.
+                                    let _ = sink
+                                        .send(Message::Text(
+                                            json!({ "type": msg::PTY_OPEN }).to_string().into(),
+                                        ))
+                                        .await;
+                                }
                                 agent_id = Some(id.clone());
                                 hellod = true;
                                 drain(&state, &id, &mut sink).await;
@@ -250,6 +259,13 @@ async fn drain(state: &AppState, agent_id: &str, sink: &mut SplitSink<WebSocket,
         }
     }
     for frame in state.registry.take_control(agent_id) {
+        if sink.send(Message::Text(frame.into())).await.is_err() {
+            return;
+        }
+    }
+    for data in state.registry.take_pty_in(agent_id) {
+        tracing::debug!(agent = %agent_id, "flushing queued pty input");
+        let frame = json!({ "type": msg::PTY_IN, "data": data }).to_string();
         if sink.send(Message::Text(frame.into())).await.is_err() {
             return;
         }

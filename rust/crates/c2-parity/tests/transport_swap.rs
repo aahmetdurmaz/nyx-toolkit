@@ -299,27 +299,18 @@ fn server_swaps_a_live_agents_transport() {
         ),
     ));
 
-    // 2) swap to dns while the terminal is attached: it must be closed with a
-    //    reason, not left silently dead
+    // 2) swap to dns while the terminal is attached: the session does not die,
+    //    it switches to line mode and keeps running commands
     operator.send("provision a1 transport=dns");
-    checks.push((
-        "pty-closed-on-swap",
-        wait_text(&mut admin, "terminal closed", Duration::from_secs(20)),
-    ));
     checks.push((
         "switched-to-dns",
         wait_transport(&mut operator, "dns", Duration::from_secs(25)),
     ));
-    checks.push(("batch-on-dns", run_batch(&mut operator, "SWAPTWO")));
-
-    // 3) dns has no PTY: attach again and run commands line by line
-    wait_transport(&mut admin, "dns", Duration::from_secs(15));
-    wait_listed(&mut admin, Duration::from_secs(5));
-    admin.send("use 1");
     checks.push((
-        "dns-line-mode",
-        wait_text(&mut admin, "line mode", Duration::from_secs(10)),
+        "session-switched-to-line",
+        wait_text(&mut admin, "satir modu", Duration::from_secs(20)),
     ));
+    checks.push(("batch-on-dns", run_batch(&mut operator, "SWAPTWO")));
     checks.push((
         "dns-line-output",
         send_line(
@@ -329,21 +320,12 @@ fn server_swaps_a_live_agents_transport() {
             Duration::from_secs(30),
         ),
     ));
-    admin.send(".exit");
-    std::thread::sleep(Duration::from_millis(500));
 
-    // 4) same over the pull transport
+    // 3) same over the pull transport, same session
     operator.send("provision a1 transport=poll");
     checks.push((
         "switched-to-poll",
         wait_transport(&mut operator, "poll", Duration::from_secs(25)),
-    ));
-    wait_transport(&mut admin, "poll", Duration::from_secs(15));
-    wait_listed(&mut admin, Duration::from_secs(5));
-    admin.send("use 1");
-    checks.push((
-        "poll-line-mode",
-        wait_text(&mut admin, "line mode", Duration::from_secs(10)),
     ));
     checks.push((
         "poll-line-output",
@@ -354,18 +336,34 @@ fn server_swaps_a_live_agents_transport() {
             Duration::from_secs(30),
         ),
     ));
-    admin.send(".exit");
-    std::thread::sleep(Duration::from_millis(500));
 
-    // 5) back to websocket: a real interactive shell again
+    // 4) a dns agent that is attached from the start goes straight to line mode
+    admin.send(".exit");
+    std::thread::sleep(Duration::from_millis(400));
+    wait_transport(&mut admin, "poll", Duration::from_secs(10));
+    wait_listed(&mut admin, Duration::from_secs(5));
+    admin.send("use 1");
+    checks.push((
+        "line-mode-on-attach",
+        wait_text(&mut admin, "satir modu", Duration::from_secs(10)),
+    ));
+    // operator commands keep working while attached in line mode
+    checks.push((
+        "admin-command-while-attached",
+        send_line(&mut admin, "list", "online", Duration::from_secs(10)),
+    ));
+
+    // 5) back to websocket: the same session becomes interactive again
     operator.send("provision a1 transport=ws");
     checks.push((
         "switched-back-to-ws",
         wait_transport(&mut operator, "ws", Duration::from_secs(25)),
     ));
-    wait_transport(&mut admin, "ws", Duration::from_secs(15));
-    wait_listed(&mut admin, Duration::from_secs(5));
-    admin.send("use 1");
+    checks.push((
+        "session-switched-back-to-pty",
+        wait_text(&mut admin, "interaktif mod", Duration::from_secs(15)),
+    ));
+    std::thread::sleep(Duration::from_millis(1200));
     checks.push((
         "pty-again-on-ws",
         send_line(
