@@ -1,0 +1,11 @@
+[package]
+name = "c2-transport"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+thiserror = "2"
+
+[dev-dependencies]
