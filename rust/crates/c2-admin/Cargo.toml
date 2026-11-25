@@ -3,9 +3,6 @@ name = "c2-admin"
 version = "0.1.0"
 edition = "2021"
 
-[[bin]]
-name = "c2-admin"
-path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"

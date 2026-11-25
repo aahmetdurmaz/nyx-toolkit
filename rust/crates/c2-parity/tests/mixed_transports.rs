@@ -28,6 +28,12 @@ fn rust_bin(name: &str) -> PathBuf {
     path
 }
 
+fn bin_command(role: &str) -> Command {
+    let mut command = Command::new(rust_bin("c2"));
+    command.arg(role);
+    command
+}
+
 struct Proc {
     child: Child,
     out: Arc<Mutex<Vec<u8>>>,
@@ -135,7 +141,7 @@ fn one_server_serves_every_transport() {
     // One fixed server command: ws + poll on the TCP port, dns on the UDP
     // port, mail through the mailbox.
     let mut server = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-server"));
+        let mut command = bin_command("server");
         command.args([
             "--port",
             "0",
@@ -145,8 +151,16 @@ fn one_server_serves_every_transport() {
             keys_path.to_str().expect("utf8"),
             "--downloads-dir",
             dir.join("downloads").to_str().expect("utf8"),
+            "--db",
+            dir.join("c2.db").to_str().expect("utf8"),
             "--dns-port",
             "0",
+            "--gateway-port",
+            "0",
+            "--mail-agent-imap",
+            &imap,
+            "--mail-agent-pop",
+            &pop,
             "--mail-smtp",
             &smtp,
             "--mail-read",
@@ -161,107 +175,26 @@ fn one_server_serves_every_transport() {
         command
     });
 
-    let (ws_port, dns_port) = {
+    let (ws_port, gateway_port) = {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let text = server.text();
-            if let (Some(ws), Some(dns)) = (
+            if let (Some(ws), Some(_dns), Some(gateway)) = (
                 port_after(&text, "listening on "),
                 port_after(&text, "dns listening on "),
+                port_after(&text, "gateway listening on "),
             ) {
-                break (ws, dns);
+                break (ws, gateway);
             }
             assert!(Instant::now() < deadline, "server did not start: {text:?}");
             std::thread::sleep(Duration::from_millis(25));
         }
     };
     let ws_url = format!("ws://127.0.0.1:{ws_port}");
-    let http_url = format!("http://127.0.0.1:{ws_port}");
-
-    let mut ws_agent = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-agent"));
-        command.args(["--server", &ws_url, "--token", "mixed-token", "--id", "ws1"]);
-        command
-    });
-    let mut poll_agent = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-agent"));
-        command.env("C2_FORCE_POLL", "1");
-        command.args([
-            "--server",
-            &http_url,
-            "--token",
-            "mixed-token",
-            "--id",
-            "poll1",
-        ]);
-        command
-    });
-    let mut dns_agent = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-agent"));
-        command.args([
-            "--token",
-            "mixed-token",
-            "--id",
-            "dns1",
-            "--transport",
-            "dns",
-            "--dns-server",
-            &format!("127.0.0.1:{dns_port}"),
-        ]);
-        command
-    });
-    let mut mail_agent = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-agent"));
-        command.args([
-            "--token",
-            "mixed-token",
-            "--id",
-            "mail1",
-            "--transport",
-            "mail-imap",
-            "--mail-smtp",
-            &smtp,
-            "--mail-read",
-            &imap,
-            "--mail-user",
-            "mail1@c2.local",
-            "--mail-pass",
-            "secret",
-            "--mail-address",
-            "mail1@c2.local",
-            "--mail-server-address",
-            "server@c2.local",
-        ]);
-        command
-    });
-
-    let mut pop_agent = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-agent"));
-        command.args([
-            "--token",
-            "mixed-token",
-            "--id",
-            "pop1",
-            "--transport",
-            "mail-pop",
-            "--mail-smtp",
-            &smtp,
-            "--mail-read",
-            &pop,
-            "--mail-user",
-            "pop1@c2.local",
-            "--mail-pass",
-            "secret",
-            "--mail-address",
-            "pop1@c2.local",
-            "--mail-server-address",
-            "server@c2.local",
-        ]);
-        command
-    });
+    let gateway = format!("127.0.0.1:{gateway_port}");
 
     let mut admin = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-admin"));
+        let mut command = bin_command("admin");
         command.args([
             "--server",
             &ws_url,
@@ -270,17 +203,59 @@ fn one_server_serves_every_transport() {
         ]);
         command
     });
+    for (agent, transport) in [
+        ("ws1", "ws"),
+        ("poll1", "poll"),
+        ("dns1", "dns"),
+        ("mail1", "mail-imap"),
+        ("pop1", "mail-pop"),
+    ] {
+        admin.send(&format!("provision {agent} transport={transport}"));
+    }
+    let mut provisioned = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        admin.send("provisioning");
+        let text = admin.text();
+        if ["ws1", "poll1", "dns1", "mail1", "pop1"]
+            .iter()
+            .filter(|id| text.contains(*id))
+            .count()
+            == 5
+        {
+            provisioned = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let spawn_agent = |id: &str| {
+        let gateway = gateway.clone();
+        let mut command = bin_command("agent");
+        command.args(["--gateway", &gateway, "--token", "mixed-token", "--id", id]);
+        Proc::spawn(command)
+    };
+    let mut ws_agent = spawn_agent("ws1");
+    let mut poll_agent = spawn_agent("poll1");
+    let mut dns_agent = spawn_agent("dns1");
+    let mut mail_agent = spawn_agent("mail1");
+    let mut pop_agent = spawn_agent("pop1");
 
     let mut checks: Vec<(&str, bool)> = Vec::new();
+    checks.push(("provisioned-before-connect", provisioned));
 
     let mut listed = false;
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         admin.send("list");
         let text = admin.text();
-        if ["ws1", "poll1", "dns1", "mail1", "pop1"]
-            .iter()
-            .all(|id| text.contains(id))
+        // The provisioning table also names the agents; only the newest list
+        // table (after its "#  id" header) proves they actually connected.
+        let latest = text.rsplit("#  id").next().unwrap_or("");
+        if latest.contains("online")
+            && ["ws1", "poll1", "dns1", "mail1", "pop1"]
+                .iter()
+                .all(|id| latest.contains(id))
         {
             listed = true;
             break;
@@ -289,13 +264,18 @@ fn one_server_serves_every_transport() {
     }
     checks.push(("all-agents-listed", listed));
 
-    let text = admin.text();
+    let latest = admin
+        .text()
+        .rsplit("#  id")
+        .next()
+        .unwrap_or("")
+        .to_string();
     checks.push((
         "transports-reported",
-        text.contains("ws")
-            && text.contains("poll")
-            && text.contains("dns")
-            && text.contains("mail"),
+        latest.contains("ws")
+            && latest.contains("poll")
+            && latest.contains("dns")
+            && latest.contains("mail"),
     ));
 
     admin.send("all \"Write-Output ('MIX' + 'OK')\"");

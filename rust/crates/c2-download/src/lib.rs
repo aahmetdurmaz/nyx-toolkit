@@ -214,6 +214,9 @@ impl DownloadInfo {
 struct Job {
     info: DownloadInfo,
     chunks: Vec<Option<Vec<u8>>>,
+    /// Set while one finalize pass is assembling/decompressing; a duplicate
+    /// trigger (last chunk plus dl-end) must not run a second pass.
+    finishing: bool,
 }
 
 #[derive(Default)]
@@ -303,6 +306,7 @@ impl DownloadStore {
             Job {
                 info: info.clone(),
                 chunks: Vec::new(),
+                finishing: false,
             },
         );
         info
@@ -368,13 +372,20 @@ impl DownloadStore {
     /// Assembles, decompresses, verifies and writes the file. Blocking.
     pub fn finalize(&self, id: u64) -> Result<DownloadInfo, String> {
         let (agent, name, expected_sha, total) = {
-            let inner = self.lock();
-            let Some(job) = inner.jobs.get(&id) else {
+            let mut inner = self.lock();
+            let Some(job) = inner.jobs.get_mut(&id) else {
                 return Err("no-such-download".to_string());
             };
             if job.info.state == DownloadState::Done {
                 return Ok(job.info.clone());
             }
+            if job.finishing {
+                return Ok(job.info.clone());
+            }
+            if job.info.state != DownloadState::Receiving {
+                return Err("not-receiving".to_string());
+            }
+            job.finishing = true;
             (
                 job.info.agent.clone(),
                 job.info.name.clone(),
@@ -390,6 +401,7 @@ impl DownloadStore {
             };
             if job.chunks.iter().any(Option::is_none) || total == 0 {
                 let received = job.info.chunks_received;
+                job.finishing = false;
                 job.info.state = DownloadState::Error;
                 job.info.error = Some(format!("incomplete {received}/{total} chunks"));
                 job.info.updated_at = now_ms();
@@ -416,6 +428,7 @@ impl DownloadStore {
         let Some(job) = inner.jobs.get_mut(&id) else {
             return Err("no-such-download".to_string());
         };
+        job.finishing = false;
         job.info.updated_at = now_ms();
         match result {
             Ok(data) => {
@@ -504,6 +517,32 @@ mod tests {
         let restored = decompress(&prepared.compressed).expect("decompress");
         assert_eq!(String::from_utf8(restored).expect("utf8"), payload);
         assert_eq!(sha256_hex(payload.as_bytes()), prepared.sha256);
+    }
+
+    #[test]
+    fn concurrent_finalize_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("c2-dl-race-{}", now_ms()));
+        let store = std::sync::Arc::new(DownloadStore::new(dir.clone()));
+        let job = store.create("a1", "race.bin");
+        let packed = zstd::stream::encode_all(&b"race payload"[..], 3).unwrap();
+        let digest = sha256_hex(b"race payload");
+        assert!(store.begin(job.id, "race.bin", 12, packed.len() as u64, &digest, 1));
+        assert!(store.chunk(job.id, 0, packed.clone()).unwrap());
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let store = store.clone();
+            let id = job.id;
+            handles.push(std::thread::spawn(move || {
+                let _ = store.finalize(id);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("join");
+        }
+        let info = store.get(job.id).expect("job");
+        assert_eq!(info.state, DownloadState::Done, "{:?}", info.error);
+        assert!(info.error.is_none(), "{:?}", info.error);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

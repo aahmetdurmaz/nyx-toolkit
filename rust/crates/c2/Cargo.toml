@@ -1,0 +1,15 @@
+[package]
+name = "c2"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "c2"
+path = "src/main.rs"
+
+[dependencies]
+c2-admin = { path = "../c2-admin" }
+c2-agent = { path = "../c2-agent" }
+c2-server = { path = "../c2-server" }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }

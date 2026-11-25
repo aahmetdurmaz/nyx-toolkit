@@ -302,6 +302,76 @@ async fn handle_request(
                 }
             }
         }
+        "admin-provision" => {
+            let (Some(agent), Some(transport)) = (
+                value.get("agent").and_then(Value::as_str),
+                value.get("transport").and_then(Value::as_str),
+            ) else {
+                return send(
+                    out,
+                    json!({ "type": "admin-error", "request": request, "error": "agent-and-transport-required" }),
+                )
+                .await;
+            };
+            match crate::gateway::set_transport(&state.provision, agent, transport) {
+                Ok(()) => {
+                    send(
+                        out,
+                        json!({
+                            "type": "admin-provision-result",
+                            "request": request,
+                            "agent": agent,
+                            "transport": transport,
+                        }),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-error", "request": request, "error": error }),
+                    )
+                    .await
+                }
+            }
+        }
+        "admin-provisioning" => {
+            let entries: Vec<Value> = state
+                .provision
+                .list()
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "agent": row.id,
+                        "transport": row.transport,
+                        "configured": row.config.is_some(),
+                        "updatedAt": row.updated_at,
+                    })
+                })
+                .collect();
+            send(
+                out,
+                json!({ "type": "admin-provisioning-result", "request": request, "agents": entries }),
+            )
+            .await
+        }
+        "admin-agent-config" => {
+            let Some(agent) = value.get("agent").and_then(Value::as_str) else {
+                return true;
+            };
+            let row = state.provision.get(agent);
+            send(
+                out,
+                json!({
+                    "type": "admin-agent-config-result",
+                    "request": request,
+                    "agent": agent,
+                    "transport": row.as_ref().map(|row| row.transport.clone()),
+                    "config": row.and_then(|row| row.config),
+                }),
+            )
+            .await
+        }
         "admin-attach" => {
             if let Some(agent) = value.get("agent").and_then(Value::as_str) {
                 *attached = Some(agent.to_string());

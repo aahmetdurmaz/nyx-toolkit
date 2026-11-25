@@ -109,6 +109,7 @@ mod tests {
             "t".into(),
             Arc::new(crate::admin_auth::AuthorizedKeys::empty()),
             dir.to_path_buf(),
+            dir.join("c2.db"),
         )
     }
 

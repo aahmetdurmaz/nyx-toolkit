@@ -1,13 +1,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use c2_server::admin_auth::AuthorizedKeys;
-use c2_server::{app, AppState};
-use clap::Parser;
+use crate::admin_auth::AuthorizedKeys;
+use crate::{app, AppState};
 use tokio::io::AsyncBufReadExt;
 
-#[derive(Parser)]
-struct Args {
+#[derive(clap::Args)]
+pub struct ServeArgs {
     #[arg(long, default_value_t = 8080)]
     port: u16,
     #[arg(long)]
@@ -34,11 +33,24 @@ struct Args {
     /// This server's own mailbox address
     #[arg(long)]
     mail_address: Option<String>,
+    /// Inbox endpoint handed to mail-imap agents (default: --mail-read when it is imap)
+    #[arg(long)]
+    mail_agent_imap: Option<String>,
+    /// Inbox endpoint handed to mail-pop agents (default: --mail-read when it is pop)
+    #[arg(long)]
+    mail_agent_pop: Option<String>,
+    /// SQLite database with the provisioning records.
+    #[arg(long, default_value = "c2.db")]
+    db: PathBuf,
+    /// Provisioning gateway TCP port (default: --port + 1).
+    #[arg(long)]
+    gateway_port: Option<u16>,
+    /// Transport handed to agents that have no provisioning record yet.
+    #[arg(long, default_value = "ws")]
+    default_transport: String,
 }
 
-#[tokio::main]
-async fn main() {
-    let args = Args::parse();
+pub async fn run(args: ServeArgs) {
     let token = args
         .token
         .or_else(|| std::env::var("C2_TOKEN").ok())
@@ -60,6 +72,7 @@ async fn main() {
         token,
         admin_keys,
         args.downloads_dir,
+        args.db,
     ));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", args.port))
         .await
@@ -67,8 +80,12 @@ async fn main() {
     let port = listener.local_addr().expect("local addr").port();
     println!("listening on {port}");
 
-    match c2_server::dns::start(state.clone(), args.dns_port).await {
-        Ok(port) => println!("dns listening on {port}"),
+    let mut dns_bound: Option<u16> = None;
+    match crate::dns::start(state.clone(), args.dns_port).await {
+        Ok(port) => {
+            dns_bound = Some(port);
+            println!("dns listening on {port}");
+        }
         Err(error) => {
             // A port already in use must not take the whole daemon down:
             // ws/http/mail keep working without the DNS path.
@@ -76,6 +93,7 @@ async fn main() {
         }
     }
 
+    let mut mail_spec: Option<crate::provision::MailSpec> = None;
     if let Some(smtp) = args.mail_smtp.clone() {
         let (Some(read), Some(user), Some(pass), Some(address)) = (
             args.mail_read.clone(),
@@ -93,8 +111,39 @@ async fn main() {
                 std::process::exit(1);
             }
         };
-        c2_server::mail::start(state.clone(), config, address).await;
+        crate::mail::start(state.clone(), config, address.clone()).await;
+        let is_imap = read.starts_with("imap://");
+        let is_pop = read.starts_with("pop://");
+        mail_spec = Some(crate::provision::MailSpec {
+            smtp,
+            imap: args
+                .mail_agent_imap
+                .clone()
+                .or_else(|| is_imap.then(|| read.clone())),
+            pop: args
+                .mail_agent_pop
+                .clone()
+                .or_else(|| is_pop.then(|| read.clone())),
+            pass,
+            server_address: address,
+        });
         println!("mail transport enabled");
+    }
+
+    let gateway_port =
+        args.gateway_port
+            .unwrap_or(if port != 0 { port.saturating_add(1) } else { 0 });
+    let gateway_config = crate::gateway::GatewayConfig {
+        http_port: port,
+        dns_port: dns_bound,
+        mail: mail_spec,
+        default_transport: args.default_transport,
+    };
+    match crate::gateway::start(state.clone(), gateway_port, gateway_config).await {
+        Ok(bound) => println!("gateway listening on {bound}"),
+        Err(error) => {
+            eprintln!("gateway bind on {gateway_port}: {error} (provisioning disabled)");
+        }
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();

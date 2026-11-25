@@ -3,9 +3,6 @@ name = "c2-server"
 version = "0.1.0"
 edition = "2021"
 
-[[bin]]
-name = "c2-server"
-path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
@@ -26,3 +23,4 @@ tokio = { version = "1", features = ["full"] }
 ssh-key = { version = "0.6", features = ["ed25519", "rand_core"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+rusqlite = { version = "0.32", features = ["bundled"] }

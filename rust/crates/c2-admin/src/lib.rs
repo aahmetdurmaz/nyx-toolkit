@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use clap::Parser;
 use crossterm::terminal;
 use ed25519_dalek::Signer;
 use futures_util::{SinkExt, StreamExt};
@@ -21,8 +20,8 @@ use ssh_key::PrivateKey;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-#[derive(Parser)]
-struct Args {
+#[derive(clap::Args)]
+pub struct AdminArgs {
     /// Sunucu adresi, ör. ws://127.0.0.1:8080
     #[arg(long)]
     server: String,
@@ -55,6 +54,12 @@ pub enum Parsed {
     },
     Downloads,
     DownloadStatus(u64),
+    Provision {
+        target: String,
+        transport: String,
+    },
+    Provisioning,
+    Config(String),
     Directive {
         name: String,
         args: Vec<String>,
@@ -134,6 +139,15 @@ pub fn parse_command(line: &str) -> Parsed {
         "download-status" if rest.len() == 1 => {
             Parsed::DownloadStatus(rest[0].parse().unwrap_or(0))
         }
+        "provision" if rest.len() >= 2 => Parsed::Provision {
+            target: rest[0].clone(),
+            transport: rest[1..]
+                .join(" ")
+                .trim_start_matches("transport=")
+                .to_string(),
+        },
+        "provisioning" => Parsed::Provisioning,
+        "config" if rest.len() == 1 => Parsed::Config(rest[0].clone()),
         _ => Parsed::Unknown(trimmed.to_string()),
     }
 }
@@ -298,6 +312,40 @@ fn print_rows(rows: &[Value]) {
     }
 }
 
+fn print_provisioning(entries: &[Value]) {
+    if entries.is_empty() {
+        write_out(
+            b"no provisioning records
+",
+        );
+        return;
+    }
+    write_out(
+        b"agent                transport   configured  updated
+",
+    );
+    for entry in entries {
+        let agent = entry.get("agent").and_then(Value::as_str).unwrap_or("");
+        let transport = entry.get("transport").and_then(Value::as_str).unwrap_or("");
+        let configured = entry
+            .get("configured")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let updated = entry.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+        write_out(
+            format!(
+                "{:<20} {:<11} {:<11} {}
+",
+                agent,
+                transport,
+                if configured { "yes" } else { "no" },
+                updated
+            )
+            .as_bytes(),
+        );
+    }
+}
+
 fn print_downloads(items: &[Value]) {
     if items.is_empty() {
         write_out(b"no downloads\n");
@@ -369,6 +417,7 @@ fn show_help() {
         b"commands: list | use <n> | run <n> \"<cmd>\" | all \"<cmd>\" | tag <tag> \"<cmd>\" | batch <id>\n\
           download <n> <path> [chunk=4096 interval=100 window=0 level=19 block=262144 delay=200]\n\
           downloads | download-status <id>\n\
+          provision <n|id> <ws|poll|dns|mail-imap|mail-pop> | provisioning | config <n|id>\n\
 directives: .help .exit .reset <n>\n",
     );
 }
@@ -451,9 +500,7 @@ async fn authenticate(
     }
 }
 
-#[tokio::main]
-async fn main() {
-    let args = Args::parse();
+pub async fn run(args: AdminArgs) {
     let identity = args
         .identity
         .or_else(default_identity)
@@ -607,6 +654,58 @@ async fn main() {
                                 write_out(&strip_win32_input_mode(&bytes));
                             }
                         }
+                    }
+                    Some("admin-provision-result") => {
+                        let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+                        let transport = value
+                            .get("transport")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        write_out(
+                            format!(
+                                "provisioned {agent} -> {transport} (applies on the next gateway connect)
+        "
+                            )
+                            .as_bytes(),
+                        );
+                        prompt(is_tty);
+                    }
+                    Some("admin-provisioning-result") => {
+                        let entries = value
+                            .get("agents")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        print_provisioning(&entries);
+                        prompt(is_tty);
+                    }
+                    Some("admin-agent-config-result") => {
+                        let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+                        let transport = value
+                            .get("transport")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        match value.get("config") {
+                            Some(config) if !config.is_null() => {
+                                let text = serde_json::to_string_pretty(config)
+                                    .unwrap_or_else(|_| config.to_string());
+                                write_out(
+                                    format!("config {agent} ({transport}):
+{text}
+").as_bytes(),
+                                );
+                            }
+                            _ => {
+                                write_out(
+                                    format!(
+                                        "config {agent}: not provisioned yet (transport {transport})
+        "
+                                    )
+                                    .as_bytes(),
+                                );
+                            }
+                        }
+                        prompt(is_tty);
                     }
                     Some("admin-download-result") => {
                         let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
@@ -822,6 +921,38 @@ async fn handle_line(
             }
             None => write_out(format!("no such agent: {target}\n").as_bytes()),
         },
+        Parsed::Provision { target, transport } => {
+            let agent = resolve_agent(agents, &target)
+                .map(|agent| agent.id)
+                .unwrap_or(target);
+            let _ = send_frame(
+                sink,
+                json!({
+                    "type": "admin-provision",
+                    "agent": agent,
+                    "transport": transport,
+                    "request": request,
+                }),
+            )
+            .await;
+        }
+        Parsed::Provisioning => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-provisioning", "request": request }),
+            )
+            .await;
+        }
+        Parsed::Config(target) => {
+            let agent = resolve_agent(agents, &target)
+                .map(|agent| agent.id)
+                .unwrap_or(target);
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-agent-config", "agent": agent, "request": request }),
+            )
+            .await;
+        }
         Parsed::Downloads => {
             let _ = send_frame(
                 sink,

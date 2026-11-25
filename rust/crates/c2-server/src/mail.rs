@@ -112,6 +112,12 @@ fn start_ingest(state: Arc<AppState>, config: MailConfig, mailboxes: Mailboxes) 
         loop {
             if let Ok(values) = c2_mail::fetch_all(&config).await {
                 for value in values {
+                    if std::env::var("C2_MAIL_DEBUG").is_ok() {
+                        eprintln!(
+                            "[mail-in] {}",
+                            value.get("type").cloned().unwrap_or_default()
+                        );
+                    }
                     route_frame(&state, &mailboxes, &value);
                 }
             }

@@ -56,6 +56,12 @@ pub(crate) async fn run(
         }
         if let Ok(values) = c2_mail::fetch_all(&config).await {
             for value in values {
+                if std::env::var("C2_MAIL_DEBUG").is_ok() {
+                    eprintln!(
+                        "[agent-mail-in] {}",
+                        value.get("type").cloned().unwrap_or_default()
+                    );
+                }
                 route_incoming(&rt, &value);
             }
         }

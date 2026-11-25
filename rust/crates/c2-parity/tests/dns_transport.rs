@@ -26,6 +26,12 @@ fn rust_bin(name: &str) -> PathBuf {
     path
 }
 
+fn bin_command(role: &str) -> Command {
+    let mut command = Command::new(rust_bin("c2"));
+    command.arg(role);
+    command
+}
+
 struct Proc {
     child: Child,
     out: Arc<Mutex<Vec<u8>>>,
@@ -116,7 +122,7 @@ fn dns_tunnel_carries_tasks_and_results() {
     fs::write(&keys_path, private.public_key().to_openssh().expect("pub")).expect("write keys");
 
     let mut server = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-server"));
+        let mut command = bin_command("server");
         command.args([
             "--port",
             "0",
@@ -128,6 +134,8 @@ fn dns_tunnel_carries_tasks_and_results() {
             "0",
             "--downloads-dir",
             dir.join("downloads").to_str().expect("utf8"),
+            "--db",
+            dir.join("c2.db").to_str().expect("utf8"),
         ]);
         command
     });
@@ -149,7 +157,7 @@ fn dns_tunnel_carries_tasks_and_results() {
 
     let ws_url = format!("ws://127.0.0.1:{ws_port}");
     let mut agent = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-agent"));
+        let mut command = bin_command("agent");
         command.args([
             "--server",
             &ws_url,
@@ -165,7 +173,7 @@ fn dns_tunnel_carries_tasks_and_results() {
         command
     });
     let mut admin = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-admin"));
+        let mut command = bin_command("admin");
         command.args([
             "--server",
             &ws_url,

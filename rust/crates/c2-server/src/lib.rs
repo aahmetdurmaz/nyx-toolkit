@@ -4,7 +4,10 @@ pub mod admin;
 pub mod admin_auth;
 pub mod dns;
 pub mod downloads;
+pub mod gateway;
 pub mod mail;
+pub mod provision;
+pub mod run;
 pub mod ws;
 
 use std::collections::HashMap;
@@ -55,18 +58,27 @@ pub struct AppState {
     pub next_conn: AtomicU64,
     pub pty_admins: Mutex<HashMap<u64, PtyAdmin>>,
     pub downloads: Arc<c2_download::DownloadStore>,
+    pub provision: Arc<provision::ProvisionStore>,
 }
 
 impl AppState {
     pub fn new(token: String, admin_keys: Arc<admin_auth::AuthorizedKeys>) -> Self {
-        Self::with_downloads(token, admin_keys, std::path::PathBuf::from("downloads"))
+        Self::with_downloads(
+            token,
+            admin_keys,
+            std::path::PathBuf::from("downloads"),
+            std::path::PathBuf::from("c2.db"),
+        )
     }
 
     pub fn with_downloads(
         token: String,
         admin_keys: Arc<admin_auth::AuthorizedKeys>,
         downloads_dir: std::path::PathBuf,
+        db_path: std::path::PathBuf,
     ) -> Self {
+        let provision = provision::ProvisionStore::open(&db_path)
+            .unwrap_or_else(|error| panic!("provision db: {error}"));
         Self {
             registry: Arc::new(Registry::new()),
             token,
@@ -75,6 +87,7 @@ impl AppState {
             next_conn: AtomicU64::new(0),
             pty_admins: Mutex::new(HashMap::new()),
             downloads: Arc::new(c2_download::DownloadStore::new(downloads_dir)),
+            provision: Arc::new(provision),
         }
     }
 

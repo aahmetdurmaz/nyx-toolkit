@@ -32,6 +32,12 @@ fn rust_bin(name: &str) -> PathBuf {
     path
 }
 
+fn bin_command(role: &str) -> Command {
+    let mut command = Command::new(rust_bin("c2"));
+    command.arg(role);
+    command
+}
+
 /// Writes an unencrypted ed25519 private key and returns (private, public).
 fn write_identity(dir: &Path, name: &str) -> (PathBuf, String) {
     let mut rng = rand_core::OsRng;
@@ -140,7 +146,7 @@ fn start_environment(name: &str, force_poll: bool, token: &str) -> Env {
     fs::write(&keys_path, public).expect("write authorized keys");
 
     let downloads_dir = dir.join("downloads");
-    let mut server_cmd = Command::new(rust_bin("c2-server"));
+    let mut server_cmd = bin_command("server");
     server_cmd.args([
         "--port",
         "0",
@@ -150,6 +156,8 @@ fn start_environment(name: &str, force_poll: bool, token: &str) -> Env {
         keys_path.to_str().expect("utf8 path"),
         "--downloads-dir",
         downloads_dir.to_str().expect("utf8 path"),
+        "--db",
+        dir.join("c2.db").to_str().expect("utf8 path"),
     ]);
     let server = Proc::spawn(server_cmd);
 
@@ -169,7 +177,7 @@ fn start_environment(name: &str, force_poll: bool, token: &str) -> Env {
     };
 
     let url = format!("ws://127.0.0.1:{port}");
-    let mut agent_cmd = Command::new(rust_bin("c2-agent"));
+    let mut agent_cmd = bin_command("agent");
     agent_cmd.args(["--server", &url, "--token", token, "--id", "a1"]);
     if force_poll {
         agent_cmd.env("C2_FORCE_POLL", "1");
@@ -177,7 +185,7 @@ fn start_environment(name: &str, force_poll: bool, token: &str) -> Env {
     let agent = Proc::spawn(agent_cmd);
 
     let admin_cmd = {
-        let mut command = Command::new(rust_bin("c2-admin"));
+        let mut command = bin_command("admin");
         command.args([
             "--server",
             &url,
@@ -367,7 +375,7 @@ fn unauthorized_key_is_rejected() {
     fs::write(&keys_path, authorized_public).expect("write keys");
 
     let mut server = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-server"));
+        let mut command = bin_command("server");
         command.args([
             "--port",
             "0",
@@ -375,6 +383,8 @@ fn unauthorized_key_is_rejected() {
             "auth-token",
             "--admin-keys",
             keys_path.to_str().expect("utf8 path"),
+            "--db",
+            dir.join("c2.db").to_str().expect("utf8 path"),
         ]);
         command
     });
@@ -394,7 +404,7 @@ fn unauthorized_key_is_rejected() {
     };
     let url = format!("ws://127.0.0.1:{port}");
     let mut rogue = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-admin"));
+        let mut command = bin_command("admin");
         command.args([
             "--server",
             &url,

@@ -27,6 +27,12 @@ fn rust_bin(name: &str) -> PathBuf {
     path
 }
 
+fn bin_command(role: &str) -> Command {
+    let mut command = Command::new(rust_bin("c2"));
+    command.arg(role);
+    command
+}
+
 struct Proc {
     child: Child,
     out: Arc<Mutex<Vec<u8>>>,
@@ -138,7 +144,7 @@ fn scenario(kind: &str) -> Vec<(&'static str, bool)> {
     let transport = format!("mail-{kind}");
 
     let mut server = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-server"));
+        let mut command = bin_command("server");
         command.args([
             "--port",
             "0",
@@ -148,6 +154,8 @@ fn scenario(kind: &str) -> Vec<(&'static str, bool)> {
             keys_path.to_str().expect("utf8"),
             "--downloads-dir",
             dir.join("downloads").to_str().expect("utf8"),
+            "--db",
+            dir.join("c2.db").to_str().expect("utf8"),
             "--mail-smtp",
             &smtp,
             "--mail-read",
@@ -163,7 +171,7 @@ fn scenario(kind: &str) -> Vec<(&'static str, bool)> {
     });
 
     let mut agent = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-agent"));
+        let mut command = bin_command("agent");
         command.args([
             "--token",
             "mail-token",
@@ -203,7 +211,7 @@ fn scenario(kind: &str) -> Vec<(&'static str, bool)> {
     };
     let ws_url = format!("ws://127.0.0.1:{ws_port}");
     let mut admin = Proc::spawn({
-        let mut command = Command::new(rust_bin("c2-admin"));
+        let mut command = bin_command("admin");
         command.args([
             "--server",
             &ws_url,

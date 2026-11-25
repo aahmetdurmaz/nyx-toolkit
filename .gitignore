@@ -10,3 +10,7 @@ claude-evren.cmd
 evren-claude.ps1
 
 c2.zip
+c2.db
+c2.db-journal
+c2.db-wal
+downloads/
