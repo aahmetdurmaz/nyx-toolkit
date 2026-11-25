@@ -1,6 +1,8 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use c2_server::{app, cli, AppState};
+use c2_server::admin_auth::AuthorizedKeys;
+use c2_server::{app, AppState};
 use clap::Parser;
 
 #[derive(Parser)]
@@ -9,6 +11,9 @@ struct Args {
     port: u16,
     #[arg(long)]
     token: Option<String>,
+    /// OpenSSH public keys allowed to connect as admin (`authorized_keys`).
+    #[arg(long)]
+    admin_keys: PathBuf,
 }
 
 #[tokio::main]
@@ -23,7 +28,15 @@ async fn main() {
         std::process::exit(1);
     };
 
-    let state = Arc::new(AppState::new(token));
+    let admin_keys = match AuthorizedKeys::load(&args.admin_keys) {
+        Ok(keys) => Arc::new(keys),
+        Err(error) => {
+            eprintln!("admin keys: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let state = Arc::new(AppState::new(token, admin_keys));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", args.port))
         .await
         .expect("bind");
@@ -31,7 +44,7 @@ async fn main() {
     println!("listening on {port}");
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let router = app(state.clone());
+    let router = app(state);
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, router)
             .with_graceful_shutdown(async {
@@ -40,8 +53,7 @@ async fn main() {
             .await;
     });
 
-    cli::run(state).await;
-
+    let _ = tokio::signal::ctrl_c().await;
     let _ = shutdown_tx.send(());
     let _ = server.await;
 }

@@ -91,6 +91,13 @@ Silme sonrası doğrulama: `cargo build --all-targets --all-features`,
 `cargo test --workspace` (32 test), `cargo clippy -D warnings` (0 uyarı),
 `cargo fmt --check` (temiz).
 
+## Sonraki mimari değişiklik (port sonrası)
+
+Operatör konsolu sunucudan ayrıldı: `c2-admin` ikilisi `/admin` WebSocket'ine
+SSH anahtarı challenge-response ile bağlanıyor (bkz. `docs/admin-client.md`).
+Parite harness'ı buna göre güncellendi: 14 senaryo kontrolü + 1 yetkisiz
+anahtar kontrolü, 0 fark.
+
 Koşulamayanlar:
 
 - VM (`192.168.10.105`) port sırasında ağdan düştüğü için Rust agent'ın VM

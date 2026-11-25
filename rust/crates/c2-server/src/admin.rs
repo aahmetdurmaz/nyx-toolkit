@@ -1,0 +1,295 @@
+//! Admin channel: SSH-key authenticated control socket on `/admin`.
+//!
+//! The operator CLI lives in the separate `c2-admin` binary; the server has
+//! no local terminal.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::ws::{Message, WebSocket};
+use axum::extract::State;
+use axum::extract::WebSocketUpgrade;
+use axum::response::Response;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use futures_util::stream::SplitSink;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::time::sleep;
+
+use crate::admin_auth::{new_nonce, AuthorizedKeys};
+use crate::AppState;
+
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub async fn upgrade(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
+    let keys = state.admin_keys.clone();
+    ws.on_upgrade(move |socket| handle_socket(socket, state, keys))
+}
+
+async fn send(sink: &mut SplitSink<WebSocket, Message>, value: Value) -> bool {
+    sink.send(Message::Text(value.to_string().into()))
+        .await
+        .is_ok()
+}
+
+pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<AuthorizedKeys>) {
+    let (mut sink, mut stream) = socket.split();
+    let nonce = new_nonce();
+    let challenge = json!({
+        "type": "admin-challenge",
+        "nonce": STANDARD.encode(nonce),
+    });
+    if !send(&mut sink, challenge).await {
+        return;
+    }
+
+    let mut pty_rx = state.pty_out.subscribe();
+    let mut attached: Option<String> = None;
+    let mut authed = false;
+    let deadline = sleep(AUTH_TIMEOUT);
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut deadline, if !authed => break,
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
+                            continue;
+                        };
+                        if !authed {
+                            if value.get("type").and_then(Value::as_str) != Some("admin-auth") {
+                                continue;
+                            }
+                            let (Some(public_key), Some(signature)) = (
+                                value.get("public_key").and_then(Value::as_str),
+                                value.get("signature").and_then(Value::as_str),
+                            ) else {
+                                break;
+                            };
+                            if !keys.verify(public_key, signature, &nonce) {
+                                let _ = send(&mut sink, json!({ "type": "admin-auth-failed" })).await;
+                                break;
+                            }
+                            authed = true;
+                            if !send(&mut sink, json!({ "type": "admin-auth-ok" })).await {
+                                break;
+                            }
+                            continue;
+                        }
+                        if !handle_request(&state, &value, &mut attached, &mut sink).await {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = sink.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+            out = pty_rx.recv() => {
+                if let Ok((agent, bytes)) = out {
+                    if attached.as_deref() == Some(agent.as_str()) {
+                        let frame = json!({
+                            "type": "admin-pty-out",
+                            "data": STANDARD.encode(bytes),
+                        });
+                        if !send(&mut sink, frame).await {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = sink.send(Message::Close(None)).await;
+}
+
+async fn handle_request(
+    state: &AppState,
+    value: &Value,
+    attached: &mut Option<String>,
+    sink: &mut SplitSink<WebSocket, Message>,
+) -> bool {
+    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    let request = value.get("request").cloned().unwrap_or(Value::Null);
+
+    match kind {
+        "admin-list" => {
+            let agents: Vec<Value> = state
+                .registry
+                .list_agents()
+                .into_iter()
+                .map(|agent| {
+                    json!({
+                        "id": agent.id,
+                        "host": agent.host,
+                        "user": agent.user,
+                        "os": agent.os,
+                        "tags": agent.tags,
+                        "transport": agent.transport.as_str(),
+                        "online": !state.registry.is_agent_offline(&agent.id),
+                    })
+                })
+                .collect();
+            send(
+                sink,
+                json!({ "type": "admin-list-result", "request": request, "agents": agents }),
+            )
+            .await
+        }
+        "admin-run" => {
+            let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+            let cmd = value.get("cmd").and_then(Value::as_str).unwrap_or("");
+            if state.registry.get_agent(agent).is_none() {
+                return send(
+                    sink,
+                    json!({ "type": "admin-error", "request": request, "error": "no-such-agent" }),
+                )
+                .await;
+            }
+            let task = state.registry.create_task(agent, cmd, None, 300_000);
+            state.registry.enqueue(agent, task.id);
+            state.registry.push_task(agent, task.id);
+            send(
+                sink,
+                json!({ "type": "admin-run-result", "request": request, "task": task.id, "agent": agent }),
+            )
+            .await
+        }
+        "admin-batch" => {
+            let cmd = value.get("cmd").and_then(Value::as_str).unwrap_or("");
+            let target = value.get("target").and_then(Value::as_str).unwrap_or("all");
+            let ids: Vec<String> = state
+                .registry
+                .list_agents()
+                .into_iter()
+                .filter(|agent| {
+                    target == "all"
+                        || value
+                            .get("tag")
+                            .and_then(Value::as_str)
+                            .map(|tag| agent.tags.iter().any(|value| value == tag))
+                            .unwrap_or(false)
+                })
+                .map(|agent| agent.id)
+                .collect();
+            if ids.is_empty() {
+                return send(
+                    sink,
+                    json!({ "type": "admin-batch-result", "request": request, "batch": Value::Null, "agents": 0 }),
+                )
+                .await;
+            }
+            let batch = state.registry.create_batch(&ids, cmd, 300_000);
+            send(
+                sink,
+                json!({
+                    "type": "admin-batch-result",
+                    "request": request,
+                    "batch": batch.id,
+                    "agents": ids.len(),
+                }),
+            )
+            .await
+        }
+        "admin-batch-summary" => {
+            let Some(batch_id) = value.get("batch").and_then(Value::as_u64) else {
+                return true;
+            };
+            let rows: Vec<Value> = state
+                .registry
+                .batch_summary(batch_id)
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "agent": row.agent_id,
+                        "state": row.state.as_str(),
+                        "exitCode": row.exit_code,
+                        "output": row.output,
+                    })
+                })
+                .collect();
+            send(
+                sink,
+                json!({ "type": "admin-batch-summary-result", "request": request, "rows": rows }),
+            )
+            .await
+        }
+        "admin-attach" => {
+            if let Some(agent) = value.get("agent").and_then(Value::as_str) {
+                *attached = Some(agent.to_string());
+            }
+            send(
+                sink,
+                json!({ "type": "admin-attach-result", "request": request, "ok": true }),
+            )
+            .await
+        }
+        "admin-detach" => {
+            *attached = None;
+            send(
+                sink,
+                json!({ "type": "admin-detach-result", "request": request, "ok": true }),
+            )
+            .await
+        }
+        "admin-pty-in" => {
+            let Some(agent) = value.get("agent").and_then(Value::as_str) else {
+                return true;
+            };
+            let Some(data) = value.get("data").and_then(Value::as_str) else {
+                return true;
+            };
+            if STANDARD.decode(data).is_err() {
+                return true;
+            }
+            if state.is_connected(agent) {
+                state.send_to_agent(agent, &json!({ "type": "pty-in", "data": data }));
+            } else {
+                state.registry.push_pty_in(agent, data.to_string());
+            }
+            true
+        }
+        "admin-pty-resize" => {
+            let (Some(agent), Some(cols), Some(rows)) = (
+                value.get("agent").and_then(Value::as_str),
+                value.get("cols").and_then(Value::as_u64),
+                value.get("rows").and_then(Value::as_u64),
+            ) else {
+                return true;
+            };
+            if state.is_connected(agent) {
+                state.send_to_agent(
+                    agent,
+                    &json!({ "type": "pty-resize", "cols": cols, "rows": rows }),
+                );
+            }
+            true
+        }
+        "admin-reset" => {
+            if let Some(agent) = value.get("agent").and_then(Value::as_str) {
+                if state.is_connected(agent) {
+                    state.send_to_agent(agent, &json!({ "type": "pty-close" }));
+                }
+            }
+            send(
+                sink,
+                json!({ "type": "admin-reset-result", "request": request, "ok": true }),
+            )
+            .await
+        }
+        _ => {
+            send(
+                sink,
+                json!({ "type": "admin-error", "request": request, "error": "unknown-request" }),
+            )
+            .await
+        }
+    }
+}

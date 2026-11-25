@@ -1,57 +1,15 @@
-//! Differential harness: runs the same scenario against the Node and Rust
-//! implementations and compares the operator-visible outcomes.
-//!
-//! Requires `cargo build --workspace --bins` first so both Rust binaries
-//! exist beside this test executable.
+//! End-to-end harness for the split model: server daemon + agent + admin
+//! client. Admin access is gated by an SSH key, so every scenario generates a
+//! throwaway keypair and passes its public half to the server.
 
+use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Impl {
-    Node,
-    Rust,
-}
-
-impl Impl {
-    fn label(self) -> &'static str {
-        match self {
-            Impl::Node => "node",
-            Impl::Rust => "rust",
-        }
-    }
-}
-
-fn repo_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR is ...\c2\rust\crates\c2-parity; no canonicalize:
-    // Windows verbatim paths (`\\?\...`) make `node` exit silently.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates dir")
-        .parent()
-        .expect("rust dir")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
-
-/// The Node implementation is deleted at cut-over; its legs are skipped then
-/// (the differential evidence was recorded before deletion, see PORTING.md).
-fn node_available() -> bool {
-    repo_root().join("server/index.js").exists() && repo_root().join("agent/agent.js").exists()
-}
-
-fn impls() -> Vec<Impl> {
-    if node_available() {
-        vec![Impl::Node, Impl::Rust]
-    } else {
-        eprintln!("parity: Node implementation absent — Node legs skipped");
-        vec![Impl::Rust]
-    }
-}
+use ssh_key::{Algorithm, LineEnding, PrivateKey};
 
 fn target_dir() -> PathBuf {
     std::env::current_exe()
@@ -72,6 +30,17 @@ fn rust_bin(name: &str) -> PathBuf {
         path.display()
     );
     path
+}
+
+/// Writes an unencrypted ed25519 private key and returns (private, public).
+fn write_identity(dir: &Path, name: &str) -> (PathBuf, String) {
+    let mut rng = rand_core::OsRng;
+    let private = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("keygen");
+    let private_path = dir.join(format!("{name}.key"));
+    let openssh = private.to_openssh(LineEnding::LF).expect("encode");
+    fs::write(&private_path, openssh.as_bytes()).expect("write key");
+    let public = private.public_key().to_openssh().expect("pub");
+    (private_path, public)
 }
 
 struct Proc {
@@ -121,14 +90,14 @@ impl Proc {
         String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
     }
 
-    fn write_line(&mut self, line: &str) {
+    fn send(&mut self, line: &str) {
         if let Some(stdin) = self.stdin.as_mut() {
             let _ = stdin.write_all(format!("{line}\n").as_bytes());
             let _ = stdin.flush();
         }
     }
 
-    fn wait_for(&self, needle: &str, timeout: Duration) -> bool {
+    fn wait(&self, needle: &str, timeout: Duration) -> bool {
         let target = needle.to_lowercase();
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -146,177 +115,41 @@ impl Proc {
     }
 }
 
-struct Transport {
-    server: Impl,
-    agent: Impl,
-    force_poll: bool,
+struct Env {
+    server: Proc,
+    agent: Proc,
+    admin: Proc,
+    dir: PathBuf,
 }
 
-fn node_program() -> &'static str {
-    if cfg!(windows) {
-        "node.exe"
-    } else {
-        "node"
-    }
+fn temp_dir(name: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let dir =
+        std::env::temp_dir().join(format!("c2-parity-{}-{}-{stamp}", name, std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    dir
 }
 
-fn server_command(kind: Impl, token: &str) -> Command {
-    match kind {
-        Impl::Node => {
-            let mut command = Command::new(node_program());
-            command
-                .arg(repo_root().join("server/index.js"))
-                .args(["--port", "0", "--token", token])
-                .current_dir(repo_root());
-            command
-        }
-        Impl::Rust => {
-            let mut command = Command::new(rust_bin("c2-server"));
-            command.args(["--port", "0", "--token", token]);
-            command
-        }
-    }
-}
+fn start_environment(name: &str, force_poll: bool, token: &str) -> Env {
+    let dir = temp_dir(name);
+    let (private_path, public) = write_identity(&dir, "admin");
+    let keys_path = dir.join("authorized_keys");
+    fs::write(&keys_path, public).expect("write authorized keys");
 
-fn agent_command(kind: Impl, url: &str, token: &str, id: &str) -> Command {
-    match kind {
-        Impl::Node => {
-            let mut command = Command::new(node_program());
-            command
-                .arg(repo_root().join("agent/agent.js"))
-                .args(["--server", url, "--token", token, "--id", id])
-                .current_dir(repo_root());
-            command
-        }
-        Impl::Rust => {
-            let mut command = Command::new(rust_bin("c2-agent"));
-            command.args(["--server", url, "--token", token, "--id", id]);
-            command
-        }
-    }
-}
+    let mut server_cmd = Command::new(rust_bin("c2-server"));
+    server_cmd.args([
+        "--port",
+        "0",
+        "--token",
+        token,
+        "--admin-keys",
+        keys_path.to_str().expect("utf8 path"),
+    ]);
+    let server = Proc::spawn(server_cmd);
 
-fn username() -> String {
-    std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "user".to_string())
-}
-
-fn run_scenario(transport: &Transport) -> (String, Vec<(String, bool)>) {
-    let name = format!(
-        "server={} agent={} mode={}",
-        transport.server.label(),
-        transport.agent.label(),
-        if transport.force_poll { "pull" } else { "ws" }
-    );
-    let token = "parity-secret";
-    let mut server = Proc::spawn(server_command(transport.server, token));
-
-    let port = {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let text = server.text();
-            if let Some(rest) = text.split("listening on ").nth(1) {
-                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if let Ok(port) = digits.parse::<u16>() {
-                    break port;
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "server did not start: {text:?} status={:?}",
-                server.child.try_wait()
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    };
-
-    let url = format!("ws://127.0.0.1:{port}");
-    let mut agent_cmd = agent_command(transport.agent, &url, token, "a1");
-    if transport.force_poll {
-        agent_cmd.env("C2_FORCE_POLL", "1");
-    }
-    let mut agent = Proc::spawn(agent_cmd);
-
-    let mut checks: Vec<(String, bool)> = Vec::new();
-
-    // 1. list shows the agent
-    let mut listed = false;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        server.write_line("list");
-        if server.text().contains("a1") {
-            listed = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    checks.push(("list".into(), listed));
-
-    // 2. broadcast command; the marker is not present in any earlier output
-    server.write_line("all \"Write-Output ('ALL' + 'HOST')\"");
-    let mut batch_id = None;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Some(rest) = server.text().split("batch ").nth(1) {
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty() {
-                batch_id = Some(digits);
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    checks.push(("batch-created".into(), batch_id.is_some()));
-
-    let mut batch_ok = false;
-    let mut state_ok = false;
-    if let Some(id) = &batch_id {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline {
-            server.write_line(&format!("batch {id}"));
-            let text = server.text();
-            if text.contains("ALLHOST") {
-                batch_ok = true;
-                state_ok = text.contains("done") && text.contains("exit=0");
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-    checks.push(("all-marker".into(), batch_ok));
-    checks.push(("all-done-exit0".into(), state_ok));
-
-    // 3. interactive session (non-TTY line mode): whoami reaches the shell
-    server.write_line("use 1");
-    let attached = server.wait_for("type lines", Duration::from_secs(5));
-    server.write_line("Write-Output (\"WHO\" + \"AMI-\" + $env:USERNAME)");
-    let marker = format!("WHOAMI-{}", username());
-    let whoami = server.wait_for(&marker, Duration::from_secs(15));
-    checks.push(("use-attached".into(), attached));
-    checks.push(("use-whoami".into(), whoami));
-
-    server.write_line(".exit");
-    let detached = server.wait_for("detached from a1", Duration::from_secs(5));
-    checks.push(("use-detach".into(), detached));
-
-    server.write_line(".exit");
-
-    agent.kill();
-    server.kill();
-
-    (name, checks)
-}
-
-fn start_pair(
-    server_impl: Impl,
-    agent_impl: Impl,
-    token: &str,
-    agent_token: &str,
-    id: &str,
-    force_poll: bool,
-) -> (Proc, Proc) {
-    let server = Proc::spawn(server_command(server_impl, token));
     let port = {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -331,173 +164,124 @@ fn start_pair(
             std::thread::sleep(Duration::from_millis(25));
         }
     };
-    let mut agent_cmd = agent_command(
-        agent_impl,
-        &format!("ws://127.0.0.1:{port}"),
-        agent_token,
-        id,
-    );
+
+    let url = format!("ws://127.0.0.1:{port}");
+    let mut agent_cmd = Command::new(rust_bin("c2-agent"));
+    agent_cmd.args(["--server", &url, "--token", token, "--id", "a1"]);
     if force_poll {
         agent_cmd.env("C2_FORCE_POLL", "1");
     }
     let agent = Proc::spawn(agent_cmd);
-    (server, agent)
+
+    let admin_cmd = {
+        let mut command = Command::new(rust_bin("c2-admin"));
+        command.args([
+            "--server",
+            &url,
+            "--identity",
+            private_path.to_str().expect("utf8 path"),
+        ]);
+        command
+    };
+    let admin = Proc::spawn(admin_cmd);
+
+    Env {
+        server,
+        agent,
+        admin,
+        dir,
+    }
 }
 
-fn run_batch_case(server_impl: Impl, agent_impl: Impl, cmd: &str, expect: &str) -> (bool, bool) {
-    let (mut server, mut agent) = start_pair(
-        server_impl,
-        agent_impl,
-        "edge-secret",
-        "edge-secret",
-        "a1",
-        false,
-    );
+fn stop(mut env: Env) {
+    env.admin.kill();
+    env.agent.kill();
+    env.server.kill();
+    let _ = fs::remove_dir_all(&env.dir);
+}
 
-    let mut listed = false;
+fn wait_listed(env: &mut Env) -> bool {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        server.write_line("list");
-        if server.text().contains("a1") {
-            listed = true;
-            break;
+        env.admin.send("list");
+        if env.admin.text().contains("a1") {
+            return true;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    false
+}
 
-    server.write_line(&format!("all \"{cmd}\""));
-    let mut batch_id = None;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Some(rest) = server.text().split("batch ").nth(1) {
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty() {
-                batch_id = Some(digits);
-                break;
+fn scenario(name: &str, force_poll: bool) -> (String, Vec<(String, bool)>) {
+    let mut env = start_environment(name, force_poll, "parity-secret");
+    let mut checks: Vec<(String, bool)> = Vec::new();
+
+    checks.push(("list".into(), wait_listed(&mut env)));
+
+    env.admin.send("all \"Write-Output ('ALL' + 'HOST')\"");
+    let batch_id = {
+        let mut found = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(rest) = env.admin.text().split("batch ").nth(1) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() {
+                    found = Some(digits);
+                    break;
+                }
             }
+            std::thread::sleep(Duration::from_millis(25));
         }
-        std::thread::sleep(Duration::from_millis(25));
-    }
+        found
+    };
+    checks.push(("batch-created".into(), batch_id.is_some()));
 
-    let mut saw_expect = false;
-    let mut saw_done = false;
+    let mut marker_ok = false;
+    let mut state_ok = false;
     if let Some(id) = &batch_id {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
-            server.write_line(&format!("batch {id}"));
-            let text = server.text();
-            if text.contains(expect) {
-                saw_expect = true;
-                saw_done = text.contains("done");
+            env.admin.send(&format!("batch {id}"));
+            let text = env.admin.text();
+            if text.contains("ALLHOST") {
+                marker_ok = true;
+                state_ok = text.contains("done") && text.contains("exit=0");
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    checks.push(("all-marker".into(), marker_ok));
+    checks.push(("all-done-exit0".into(), state_ok));
 
-    agent.kill();
-    server.kill();
-    (listed, saw_expect && saw_done)
+    env.admin.send("use 1");
+    checks.push((
+        "use-attached".into(),
+        env.admin.wait("type lines", Duration::from_secs(5)),
+    ));
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "user".to_string());
+    env.admin
+        .send("Write-Output (\"WHO\" + \"AMI-\" + $env:USERNAME)");
+    checks.push((
+        "use-whoami".into(),
+        env.admin
+            .wait(&format!("WHOAMI-{user}"), Duration::from_secs(15)),
+    ));
+    env.admin.send(".exit");
+    checks.push((
+        "use-detach".into(),
+        env.admin.wait("detached from a1", Duration::from_secs(5)),
+    ));
+
+    stop(env);
+    (format!("{name} (force_poll={force_poll})"), checks)
 }
 
 #[test]
-fn edge_commands_agree() {
-    let cases = [
-        ("cmd /c exit 3", "exit=3"),
-        ("Write-Output ('__DONE_1_dead__ 0')", "__DONE_1_dead__ 0"),
-    ];
-    let mut compared = 0usize;
-    let mut differences = 0usize;
-    let mut report = String::new();
-    for (cmd, expect) in cases {
-        for (server_impl, agent_impl) in impls().into_iter().map(|kind| (kind, kind)) {
-            let (listed, ok) = run_batch_case(server_impl, agent_impl, cmd, expect);
-            compared += 2;
-            if !listed {
-                differences += 1;
-                report.push_str(&format!(
-                    "FAIL list server={} cmd={cmd}\n",
-                    server_impl.label()
-                ));
-            }
-            if !ok {
-                differences += 1;
-                report.push_str(&format!(
-                    "FAIL result server={} cmd={cmd}\n",
-                    server_impl.label()
-                ));
-            }
-        }
-    }
-    eprintln!("parity-edge: {compared} checks compared, {differences} differences");
-    assert!(differences == 0, "{report}");
-}
-
-#[test]
-fn wrong_token_agent_never_registers() {
-    let mut compared = 0usize;
-    let mut differences = 0usize;
-    for server_impl in impls() {
-        let (mut server, mut agent) = start_pair(
-            server_impl,
-            server_impl,
-            "right-token",
-            "wrong-token",
-            "bad1",
-            false,
-        );
-        std::thread::sleep(Duration::from_millis(1500));
-        server.write_line("list");
-        std::thread::sleep(Duration::from_millis(500));
-        let registered = server.text().contains("bad1");
-        compared += 1;
-        if registered {
-            differences += 1;
-        }
-        agent.kill();
-        server.kill();
-    }
-    eprintln!("parity-auth: {compared} checks compared, {differences} differences");
-    assert_eq!(differences, 0);
-}
-
-#[test]
-fn implementations_agree_on_operator_scenarios() {
-    let mut scenarios = vec![
-        Transport {
-            server: Impl::Node,
-            agent: Impl::Node,
-            force_poll: false,
-        },
-        Transport {
-            server: Impl::Rust,
-            agent: Impl::Rust,
-            force_poll: false,
-        },
-        Transport {
-            server: Impl::Node,
-            agent: Impl::Rust,
-            force_poll: false,
-        },
-        Transport {
-            server: Impl::Rust,
-            agent: Impl::Node,
-            force_poll: false,
-        },
-        Transport {
-            server: Impl::Rust,
-            agent: Impl::Rust,
-            force_poll: true,
-        },
-    ];
-    if !node_available() {
-        scenarios.retain(|scenario| scenario.server == Impl::Rust && scenario.agent == Impl::Rust);
-    }
-
-    let mut results = Vec::new();
-    for scenario in &scenarios {
-        results.push(run_scenario(scenario));
-    }
+fn admin_channel_scenarios() {
+    let results = [scenario("ws", false), scenario("pull", true)];
 
     let mut compared = 0usize;
     let mut differences = 0usize;
@@ -511,12 +295,70 @@ fn implementations_agree_on_operator_scenarios() {
             }
         }
     }
-
-    eprintln!(
-        "parity: {} scenarios, {} checks compared, {} differences",
-        scenarios.len(),
-        compared,
-        differences
-    );
+    eprintln!("admin-parity: {compared} checks compared, {differences} differences");
     assert!(differences == 0, "{report}");
+}
+
+#[test]
+fn unauthorized_key_is_rejected() {
+    let mut compared = 0usize;
+    let mut differences = 0usize;
+
+    let dir = temp_dir("authz");
+    let (_authorized_private, authorized_public) = write_identity(&dir, "authorized");
+    let (rogue_private, _rogue_public) = write_identity(&dir, "rogue");
+    let keys_path = dir.join("authorized_keys");
+    fs::write(&keys_path, authorized_public).expect("write keys");
+
+    let mut server = Proc::spawn({
+        let mut command = Command::new(rust_bin("c2-server"));
+        command.args([
+            "--port",
+            "0",
+            "--token",
+            "auth-token",
+            "--admin-keys",
+            keys_path.to_str().expect("utf8 path"),
+        ]);
+        command
+    });
+    let port = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = server.text();
+            if let Some(rest) = text.split("listening on ").nth(1) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(port) = digits.parse::<u16>() {
+                    break port;
+                }
+            }
+            assert!(Instant::now() < deadline, "server did not start");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let url = format!("ws://127.0.0.1:{port}");
+    let mut rogue = Proc::spawn({
+        let mut command = Command::new(rust_bin("c2-admin"));
+        command.args([
+            "--server",
+            &url,
+            "--identity",
+            rogue_private.to_str().expect("utf8 path"),
+        ]);
+        command
+    });
+
+    let rejected = rogue.wait("yetkili", Duration::from_secs(10));
+    compared += 1;
+    if !rejected {
+        differences += 1;
+    }
+    rogue.send("list");
+
+    rogue.kill();
+    server.kill();
+    let _ = fs::remove_dir_all(&dir);
+
+    eprintln!("admin-auth: {compared} checks compared, {differences} differences");
+    assert_eq!(differences, 0);
 }

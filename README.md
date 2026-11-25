@@ -1,57 +1,64 @@
 # C2 — Rust
 
-Kendi makinelerini tek terminalden yönetmek için küçük bir araç kutusu:
-seçili makinede gerçek (PTY) interaktif oturum, ya da tüm/etiketli gruba tek
-komut. Server ve agent Rust ikilisidir (Windows v1).
+Kendi makinelerini yönetmek için üç ikili:
+
+- **c2-server** — daemon: agent bağlantıları + SSH anahtarıyla korunan admin kanalı. Yerel terminali yoktur.
+- **c2-agent** — hedefte tek `.exe`; WebSocket (push) / HTTP long-poll (pull) ile server'a bağlanır.
+- **c2-admin** — operatör konsolu; `/admin` kanalına SSH anahtarıyla bağlanır.
+
+Windows v1 (ConPTY).
 
 ## Gereksinimler
 
-- Rust 1.99+ (stable, `x86_64-pc-windows-msvc`).
-- Windows 10/11 hedefler (ConPTY), PowerShell 5.1.
-- Server ve agent aynı LAN'da; agent server'a **dışarı** bağlanır.
+- Rust 1.99+ (stable, `x86_64-pc-windows-msvc`), Windows 10/11, PowerShell 5.1.
+- Admin için ed25519 SSH anahtarı (parolasız).
 
 ## Derleme
 
-```bash
-cargo build --release --manifest-path rust/Cargo.toml
-```
-
-Tek komut (ana dizinden):
-
 ```powershell
-.\build.ps1           # release build
-.\build.ps1 -Test     # release build + testler
+.\build.ps1           # release (üç ikili)
+.\build.ps1 -Test     # release + testler
 ```
 
 ```bash
-./build.sh            # release build
-./build.sh --test     # release build + testler
+./build.sh            # release
+./build.sh --test     # release + testler
 ```
 
-İkililer:
+İkililer: `rust/target/release/c2-server.exe`, `c2-agent.exe`, `c2-admin.exe`.
 
-- `rust/target/release/c2-server.exe`
-- `rust/target/release/c2-agent.exe`
+## Kurulum
+
+Admin anahtarı:
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/c2_admin -C "c2 admin"
+# sunucuya yetkili anahtar listesi (açık anahtar satırı):
+cp ~/.ssh/c2_admin.pub authorized_keys
+```
 
 ## Çalıştırma
 
-Server (komut terminali aynı süreçte açılır):
+Sunucu (terminal yok; istersen servis olarak çalıştır):
 
-```bash
-rust/target/release/c2-server.exe --token <paylasilan-token> --port 8080
+```powershell
+c2-server.exe --token <token> --admin-keys .\authorized_keys --port 8080
 ```
 
-Token zorunlu; `--token` verilmezse `C2_TOKEN` ortam değişkeni okunur.
+Agent (hedef makinede):
 
-Agent (hedef makinede, tek `.exe`):
-
-```bash
-c2-agent.exe --server ws://<server-ip>:8080 --token <paylasilan-token> --id <ad> --tags web,db
+```powershell
+c2-agent.exe --server ws://<server-ip>:8080 --token <token> --id <ad> --tags web,db
 ```
 
-`--id` varsayılan olarak bilgisayar adıdır. Agent önce WebSocket ile
-bağlanır; üç ardışık hatadan sonra HTTP long-poll'a düşer ve WebSocket'i
-yeniden dener. `C2_FORCE_POLL=1` ile doğrudan poll modunda başlatılabilir.
+Admin (operatör makinesinde):
+
+```powershell
+c2-admin.exe --server ws://<server-ip>:8080 --identity $HOME\.ssh\c2_admin
+```
+
+`--admin-keys` verilmezse/boşsa sunucu başlamaz. Dosya satır başına bir
+açık anahtar içerir; yalnızca ed25519 desteklenir.
 
 ## Komutlar
 
@@ -67,33 +74,28 @@ c2> .exit                     # çık
 ```
 
 Canlı oturumda yazdığın her şey karşı tarafa gider (Ctrl+C dahil);
-çıkmak için Ctrl+]. Terminal TTY değilse (ör. betikle besleniyorsa)
-oturum satır bazında çalışır ve `.exit` ile ayrılır.
+çıkmak için Ctrl+]. Terminal TTY değilse oturum satır bazında çalışır.
 
 ## Bilinen sınırlar
 
-- Yalnızca Windows hedefler (v1).
-- TLS yok; token düz metin gider. Güvenilmeyen ağlarda kullanma.
+- Windows hedefler (v1); TLS yok (LAN), token/anahtar düz metin trafikte.
 - Dosya transferi yok.
-- Toplu (batch) komutlar tek satır kabul edilir; açık kalan blok sentinel
-  beklemesine girer ve 300 sn sonra timeout ile shell yeniden başlar.
-- Görev teslimi en-çok-bir-kezdir: bağlantı görev ortasında koparsa görev
-  `unknown` olur ve otomatik yeniden çalıştırılmaz.
-- Büyük çıktı görev başına 8 MB'ta (bayt) kırpılır (`truncated`).
+- Batch komutları tek satır; açık blok 300 sn sonra timeout + shell restart.
+- Teslim en-çok-bir-kez: bağlantı koparsa görev `unknown`, otomatik tekrar yok.
+- Görev çıktısı 8 MB (bayt) ile kırpılır.
 
-## Geliştirme
+## Doğrulama
 
 ```bash
-cargo build --manifest-path rust/Cargo.toml --all-targets
 cargo test --manifest-path rust/Cargo.toml --workspace
 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 ```
 
-Parite harness'ı (`crates/c2-parity`) Node uygulaması silinmeden önce 45
-kontrolü 0 farkla koştu; Node bacakları artık atlanır.
+Harness: `crates/c2-parity` — gerçek server + agent + admin süreçleri,
+üretilen geçici SSH anahtarıyla; WS ve pull modu, komut/batch/PTY ve yetkisiz
+anahtar reddi.
 
-- Tasarım (Node dönemi): [docs/superpowers/specs/2026-11-24-c2-framework-design.md](docs/superpowers/specs/2026-11-24-c2-framework-design.md)
-- Taşıma sözleşmesi: [docs/porting/PARITY-CONTRACT.md](docs/porting/PARITY-CONTRACT.md)
-- Taşıma notları: [docs/porting/PORTING.md](docs/porting/PORTING.md)
+- Admin kanalı: [docs/admin-client.md](docs/admin-client.md)
+- Taşıma sözleşmesi/notları: [docs/porting/](docs/porting/)
 - Mimari çizim: [docs/architecture.svg](docs/architecture.svg)

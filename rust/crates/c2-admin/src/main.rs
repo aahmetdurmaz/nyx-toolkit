@@ -1,0 +1,682 @@
+//! Remote operator console. Authenticates to `/admin` with an SSH key:
+//! the server sends a nonce, the admin signs it with ed25519 and the server
+//! checks the key against its authorized list.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use clap::Parser;
+use crossterm::terminal;
+use ed25519_dalek::Signer;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use ssh_key::private::KeypairData;
+use ssh_key::PrivateKey;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+#[derive(Parser)]
+struct Args {
+    /// Sunucu adresi, ör. ws://127.0.0.1:8080
+    #[arg(long)]
+    server: String,
+    /// OpenSSH özel anahtarı (varsayılan: ~/.ssh/id_ed25519)
+    #[arg(long)]
+    identity: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parsed {
+    Empty,
+    List,
+    Use(String),
+    Run { target: String, cmd: String },
+    All { cmd: String },
+    Tag { tag: String, cmd: String },
+    Batch(u64),
+    Directive { name: String, args: Vec<String> },
+    Unknown(String),
+}
+
+pub fn tokenize(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for ch in line.trim().chars() {
+        if ch == '"' {
+            quoted = !quoted;
+            continue;
+        }
+        if !quoted && ch.is_whitespace() {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+pub fn parse_command(line: &str) -> Parsed {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Parsed::Empty;
+    }
+    if let Some(rest) = trimmed.strip_prefix('.') {
+        let mut parts = rest.split_whitespace();
+        let name = parts.next().unwrap_or("").to_string();
+        let args = parts.map(str::to_string).collect();
+        return Parsed::Directive { name, args };
+    }
+    let tokens = tokenize(trimmed);
+    let Some((head, rest)) = tokens.split_first() else {
+        return Parsed::Empty;
+    };
+    match head.as_str() {
+        "list" => Parsed::List,
+        "use" if rest.len() == 1 => Parsed::Use(rest[0].clone()),
+        "run" if rest.len() >= 2 => Parsed::Run {
+            target: rest[0].clone(),
+            cmd: rest[1..].join(" "),
+        },
+        "all" if !rest.is_empty() => Parsed::All {
+            cmd: rest.join(" "),
+        },
+        "tag" if rest.len() >= 2 => Parsed::Tag {
+            tag: rest[0].clone(),
+            cmd: rest[1..].join(" "),
+        },
+        "batch" if rest.len() == 1 => Parsed::Batch(rest[0].parse().unwrap_or(0)),
+        _ => Parsed::Unknown(trimmed.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AgentView {
+    id: String,
+    host: String,
+    user: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    transport: String,
+    online: bool,
+}
+
+enum InputEvent {
+    Line(String),
+    Bytes(Vec<u8>),
+    Detach,
+}
+
+fn write_out(bytes: &[u8]) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(bytes);
+    let _ = out.flush();
+}
+
+fn prompt(is_tty: bool) {
+    if is_tty {
+        write_out(b"c2> ");
+    }
+}
+
+fn strip_win32_input_mode(bytes: &[u8]) -> Vec<u8> {
+    const NEEDLE: &[u8] = b"\x1b[?9001h";
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(NEEDLE) {
+            index += NEEDLE.len();
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+fn spawn_reader(tx: mpsc::UnboundedSender<InputEvent>, is_tty: bool, in_session: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut handle = stdin.lock();
+        let mut buffer = [0u8; 256];
+        let mut line: Vec<u8> = Vec::new();
+        loop {
+            let count = match handle.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            let chunk = &buffer[..count];
+            if in_session.load(Ordering::SeqCst) {
+                if let Some(pos) = chunk.iter().position(|byte| *byte == 0x1d) {
+                    if pos > 0 {
+                        let _ = tx.send(InputEvent::Bytes(chunk[..pos].to_vec()));
+                    }
+                    let _ = tx.send(InputEvent::Detach);
+                    continue;
+                }
+                let _ = tx.send(InputEvent::Bytes(chunk.to_vec()));
+                continue;
+            }
+            for byte in chunk {
+                match byte {
+                    b'\r' | b'\n' => {
+                        let taken = std::mem::take(&mut line);
+                        if is_tty {
+                            write_out(b"\r\n");
+                        }
+                        let _ = tx.send(InputEvent::Line(
+                            String::from_utf8_lossy(&taken).into_owned(),
+                        ));
+                    }
+                    0x7f | 0x08 => {
+                        line.pop();
+                        if is_tty {
+                            write_out(b"\x08 \x08");
+                        }
+                    }
+                    0x03 => {}
+                    other if *other >= 0x20 => {
+                        line.push(*other);
+                        if is_tty {
+                            write_out(&[*other]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+}
+
+fn print_list(agents: &[AgentView]) {
+    if agents.is_empty() {
+        write_out(b"no agents\n");
+        return;
+    }
+    write_out(b"#  id                 host                 user        transport  state    tags\n");
+    for (index, agent) in agents.iter().enumerate() {
+        let state = if agent.online { "online" } else { "offline" };
+        let line = format!(
+            "{:<2} {:<18} {:<20} {:<11} {:<10} {:<8} {}\n",
+            index + 1,
+            agent.id,
+            agent.host,
+            agent.user,
+            agent.transport,
+            state,
+            agent.tags.join(",")
+        );
+        write_out(line.as_bytes());
+    }
+}
+
+fn print_rows(rows: &[Value]) {
+    for row in rows {
+        let agent = row.get("agent").and_then(Value::as_str).unwrap_or("");
+        let state = row.get("state").and_then(Value::as_str).unwrap_or("");
+        let code = row
+            .get("exitCode")
+            .and_then(Value::as_i64)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let output = row.get("output").and_then(Value::as_str).unwrap_or("");
+        let first_line: String = output
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        write_out(format!("  {agent}  {state}  exit={code}  {first_line}\n").as_bytes());
+    }
+}
+
+fn show_help() {
+    write_out(
+        b"commands: list | use <n> | run <n> \"<cmd>\" | all \"<cmd>\" | tag <tag> \"<cmd>\" | batch <id>\n\
+directives: .help .exit .reset <n>\n",
+    );
+}
+
+fn default_identity() -> Option<PathBuf> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    Some(PathBuf::from(home).join(".ssh").join("id_ed25519"))
+}
+
+fn signing_key(path: &std::path::Path) -> Result<(ed25519_dalek::SigningKey, String), String> {
+    let private = PrivateKey::read_openssh_file(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if private.is_encrypted() {
+        return Err("şifreli SSH anahtarı desteklenmiyor (şifresiz anahtar kullanın)".to_string());
+    }
+    let seed = match private.key_data() {
+        KeypairData::Ed25519(pair) => pair.private.to_bytes(),
+        _ => return Err("yalnızca ed25519 SSH anahtarı destekleniyor".to_string()),
+    };
+    let public = private
+        .public_key()
+        .to_openssh()
+        .map_err(|error| error.to_string())?;
+    Ok((ed25519_dalek::SigningKey::from_bytes(&seed), public))
+}
+
+async fn authenticate(
+    stream: &mut futures_util::stream::SplitStream<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    >,
+    sink: &mut futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Message,
+    >,
+    signing: &ed25519_dalek::SigningKey,
+    public_key: &str,
+) -> Result<(), String> {
+    let challenge = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .map_err(|_| "sunucu challenge göndermedi".to_string())?
+        .ok_or_else(|| "bağlantı kapandı".to_string())?
+        .map_err(|error| error.to_string())?;
+    let Message::Text(text) = challenge else {
+        return Err("beklenmeyen yanıt".to_string());
+    };
+    let value: Value = serde_json::from_str(text.as_str()).map_err(|error| error.to_string())?;
+    let nonce = value
+        .get("nonce")
+        .and_then(Value::as_str)
+        .and_then(|text| STANDARD.decode(text).ok())
+        .ok_or_else(|| "challenge eksik".to_string())?;
+    let signature = STANDARD.encode(signing.sign(&nonce).to_bytes());
+    let auth = json!({
+        "type": "admin-auth",
+        "public_key": public_key,
+        "signature": signature,
+    });
+    sink.send(Message::Text(auth.to_string().into()))
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let reply = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .map_err(|_| "kimlik doğrulama yanıtı gelmedi".to_string())?
+        .ok_or_else(|| "bağlantı kapandı".to_string())?
+        .map_err(|error| error.to_string())?;
+    let Message::Text(text) = reply else {
+        return Err("beklenmeyen yanıt".to_string());
+    };
+    let value: Value = serde_json::from_str(text.as_str()).map_err(|error| error.to_string())?;
+    match value.get("type").and_then(Value::as_str) {
+        Some("admin-auth-ok") => Ok(()),
+        _ => Err("SSH anahtarı yetkili değil".to_string()),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let args = Args::parse();
+    let identity = args
+        .identity
+        .or_else(default_identity)
+        .unwrap_or_else(|| PathBuf::from("id_ed25519"));
+    let (signing, public_key) = match signing_key(&identity) {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("anahtar: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let url = format!(
+        "{}/admin",
+        args.server.trim_end_matches('/').replace("http", "ws")
+    );
+    let socket = match tokio_tungstenite::connect_async(url.as_str()).await {
+        Ok((socket, _)) => socket,
+        Err(error) => {
+            eprintln!("bağlantı hatası: {error}");
+            std::process::exit(1);
+        }
+    };
+    let (mut sink, mut stream) = socket.split();
+    if let Err(error) = authenticate(&mut stream, &mut sink, &signing, &public_key).await {
+        eprintln!("kimlik doğrulama: {error}");
+        std::process::exit(1);
+    }
+
+    let is_tty = crossterm::tty::IsTty::is_tty(&std::io::stdin());
+    if is_tty {
+        let _ = terminal::enable_raw_mode();
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel::<InputEvent>();
+    let in_session = Arc::new(AtomicBool::new(false));
+    spawn_reader(tx.clone(), is_tty, in_session.clone());
+
+    let mut agents: Vec<AgentView> = Vec::new();
+    let mut session: Option<String> = None;
+    let mut request_id: u64 = 0;
+    let mut resize = tokio::time::interval(Duration::from_millis(500));
+    prompt(is_tty);
+
+    loop {
+        tokio::select! {
+            event = rx.recv() => {
+                match event {
+                    Some(InputEvent::Line(line)) => {
+                        if handle_line(&line, &mut session, &agents, &mut sink, &mut request_id, is_tty, &in_session).await {
+                            break;
+                        }
+                    }
+                    Some(InputEvent::Bytes(bytes)) => {
+                        if let Some(agent) = &session {
+                            let _ = send_frame(&mut sink, json!({
+                                "type": "admin-pty-in",
+                                "agent": agent,
+                                "data": STANDARD.encode(&bytes),
+                            })).await;
+                        }
+                    }
+                    Some(InputEvent::Detach) => {
+                        if let Some(agent) = session.take() {
+                            in_session.store(false, Ordering::SeqCst);
+                            let _ = send_frame(&mut sink, json!({ "type": "admin-detach" })).await;
+                            write_out(format!("\n-- detached from {agent} --\n").as_bytes());
+                        }
+                        prompt(is_tty);
+                    }
+                    None => break,
+                }
+            }
+            incoming = stream.next() => {
+                let Some(Ok(Message::Text(text))) = incoming else { break };
+                let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                match value.get("type").and_then(Value::as_str) {
+                    Some("admin-list-result") => {
+                        agents = serde_json::from_value(
+                            value.get("agents").cloned().unwrap_or(Value::Array(Vec::new())),
+                        ).unwrap_or_default();
+                        print_list(&agents);
+                        prompt(is_tty);
+                    }
+                    Some("admin-run-result") => {
+                        let task = value.get("task").and_then(Value::as_u64).unwrap_or(0);
+                        let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+                        write_out(format!("task {task} -> {agent}\n").as_bytes());
+                        prompt(is_tty);
+                    }
+                    Some("admin-batch-result") => {
+                        match value.get("batch").and_then(Value::as_u64) {
+                            Some(batch) => {
+                                let count = value.get("agents").and_then(Value::as_u64).unwrap_or(0);
+                                write_out(format!("batch {batch} ({count} agents)\n").as_bytes());
+                            }
+                            None => write_out(b"no agents\n"),
+                        }
+                        prompt(is_tty);
+                    }
+                    Some("admin-batch-summary-result") => {
+                        let rows = value.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
+                        print_rows(&rows);
+                        prompt(is_tty);
+                    }
+                    Some("admin-pty-out") => {
+                        if let Some(data) = value.get("data").and_then(Value::as_str) {
+                            if let Ok(bytes) = STANDARD.decode(data) {
+                                write_out(&strip_win32_input_mode(&bytes));
+                            }
+                        }
+                    }
+                    Some("admin-error") => {
+                        let error = value.get("error").and_then(Value::as_str).unwrap_or("error");
+                        write_out(format!("error: {error}\n").as_bytes());
+                        prompt(is_tty);
+                    }
+                    Some("admin-auth-failed") => {
+                        write_out(b"SSH anahtari yetkili degil\n");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            _ = resize.tick(), if session.is_some() => {
+                if let Some(agent) = &session {
+                    if let Ok((cols, rows)) = terminal::size() {
+                        let _ = send_frame(&mut sink, json!({
+                            "type": "admin-pty-resize",
+                            "agent": agent,
+                            "cols": cols,
+                            "rows": rows,
+                        })).await;
+                    }
+                }
+            }
+        }
+    }
+
+    if is_tty {
+        let _ = terminal::disable_raw_mode();
+    }
+    write_out(b"\n");
+}
+
+async fn send_frame(
+    sink: &mut futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Message,
+    >,
+    value: Value,
+) -> Result<(), String> {
+    sink.send(Message::Text(value.to_string().into()))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn resolve_agent(agents: &[AgentView], target: &str) -> Option<AgentView> {
+    if let Ok(index) = target.parse::<usize>() {
+        return agents.get(index.saturating_sub(1)).cloned();
+    }
+    agents
+        .iter()
+        .find(|agent| agent.id == target || agent.host == target)
+        .cloned()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_line(
+    line: &str,
+    session: &mut Option<String>,
+    agents: &[AgentView],
+    sink: &mut futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Message,
+    >,
+    request_id: &mut u64,
+    is_tty: bool,
+    in_session: &AtomicBool,
+) -> bool {
+    if let Some(agent) = session.clone() {
+        if line.trim() == ".exit" {
+            session.take();
+            in_session.store(false, Ordering::SeqCst);
+            let _ = send_frame(sink, json!({ "type": "admin-detach" })).await;
+            write_out(format!("\n-- detached from {agent} --\n").as_bytes());
+            prompt(is_tty);
+            return false;
+        }
+        let _ = send_frame(
+            sink,
+            json!({
+                "type": "admin-pty-in",
+                "agent": agent,
+                "data": STANDARD.encode(format!("{line}\r").as_bytes()),
+            }),
+        )
+        .await;
+        return false;
+    }
+
+    *request_id += 1;
+    let request = *request_id;
+    match parse_command(line) {
+        Parsed::Empty => prompt(is_tty),
+        Parsed::List => {
+            let _ = send_frame(sink, json!({ "type": "admin-list", "request": request })).await;
+        }
+        Parsed::Use(target) => match resolve_agent(agents, &target) {
+            Some(agent) => {
+                session.replace(agent.id.clone());
+                in_session.store(is_tty, Ordering::SeqCst);
+                let _ = send_frame(
+                    sink,
+                    json!({ "type": "admin-attach", "agent": agent.id, "request": request }),
+                )
+                .await;
+                if is_tty {
+                    write_out(
+                        format!(
+                            "-- attached to {} ({}). Ctrl+] to detach --\n",
+                            agent.id, agent.host
+                        )
+                        .as_bytes(),
+                    );
+                    if let Ok((cols, rows)) = terminal::size() {
+                        let _ = send_frame(
+                            sink,
+                            json!({
+                                "type": "admin-pty-resize",
+                                "agent": agent.id,
+                                "cols": cols,
+                                "rows": rows,
+                            }),
+                        )
+                        .await;
+                    }
+                } else {
+                    write_out(b"-- no tty: type lines, .exit to detach --\n");
+                }
+            }
+            None => write_out(format!("no such agent: {target}\n").as_bytes()),
+        },
+        Parsed::Run { target, cmd } => match resolve_agent(agents, &target) {
+            Some(agent) => {
+                let _ = send_frame(
+                    sink,
+                    json!({ "type": "admin-run", "agent": agent.id, "cmd": cmd, "request": request }),
+                )
+                .await;
+            }
+            None => write_out(format!("no such agent: {target}\n").as_bytes()),
+        },
+        Parsed::All { cmd } => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-batch", "target": "all", "cmd": cmd, "request": request }),
+            )
+            .await;
+        }
+        Parsed::Tag { tag, cmd } => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-batch", "target": "tag", "tag": tag, "cmd": cmd, "request": request }),
+            )
+            .await;
+        }
+        Parsed::Batch(batch) => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-batch-summary", "batch": batch, "request": request }),
+            )
+            .await;
+        }
+        Parsed::Directive { name, args } => match name.as_str() {
+            "exit" | "quit" => return true,
+            "help" => show_help(),
+            "reset" => {
+                let target = args.first().map(String::as_str).unwrap_or("");
+                match resolve_agent(agents, target) {
+                    Some(agent) => {
+                        let _ = send_frame(
+                            sink,
+                            json!({ "type": "admin-reset", "agent": agent.id, "request": request }),
+                        )
+                        .await;
+                        write_out(format!("reset requested for {}\n", agent.id).as_bytes());
+                    }
+                    None => write_out(b"usage: .reset <n>\n"),
+                }
+            }
+            _ => show_help(),
+        },
+        Parsed::Unknown(raw) => write_out(format!("unknown command: {raw}\n").as_bytes()),
+    }
+    if session.is_none() {
+        prompt(is_tty);
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_commands_like_the_previous_cli() {
+        assert_eq!(parse_command(""), Parsed::Empty);
+        assert_eq!(
+            parse_command(".exit"),
+            Parsed::Directive {
+                name: "exit".into(),
+                args: vec![]
+            }
+        );
+        assert_eq!(parse_command("list"), Parsed::List);
+        assert_eq!(parse_command("use 2"), Parsed::Use("2".into()));
+        assert_eq!(
+            parse_command("all \"hostname\""),
+            Parsed::All {
+                cmd: "hostname".into()
+            }
+        );
+        assert_eq!(
+            parse_command("tag web \"uptime\""),
+            Parsed::Tag {
+                tag: "web".into(),
+                cmd: "uptime".into()
+            }
+        );
+        assert_eq!(
+            parse_command("run 3 \"ipconfig\""),
+            Parsed::Run {
+                target: "3".into(),
+                cmd: "ipconfig".into()
+            }
+        );
+        assert_eq!(parse_command("batch 7"), Parsed::Batch(7));
+    }
+
+    #[test]
+    fn prints_and_strips_sequences() {
+        assert_eq!(strip_win32_input_mode(b"a\x1b[?9001hb"), b"ab".to_vec());
+    }
+}

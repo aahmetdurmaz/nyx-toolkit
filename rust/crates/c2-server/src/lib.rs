@@ -1,6 +1,7 @@
 //! Server: HTTP long-poll + WebSocket push on one port, plus the operator CLI.
 
-pub mod cli;
+pub mod admin;
+pub mod admin_auth;
 pub mod ws;
 
 use std::collections::HashMap;
@@ -38,17 +39,19 @@ pub struct SocketEntry {
 pub struct AppState {
     pub registry: Arc<Registry>,
     pub token: String,
+    pub admin_keys: Arc<admin_auth::AuthorizedKeys>,
     pub sockets: Mutex<HashMap<String, SocketEntry>>,
     pub next_conn: AtomicU64,
     pub pty_out: broadcast::Sender<(String, Vec<u8>)>,
 }
 
 impl AppState {
-    pub fn new(token: String) -> Self {
+    pub fn new(token: String, admin_keys: Arc<admin_auth::AuthorizedKeys>) -> Self {
         let (pty_out, _) = broadcast::channel(1024);
         Self {
             registry: Arc::new(Registry::new()),
             token,
+            admin_keys,
             sockets: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(0),
             pty_out,
@@ -260,6 +263,7 @@ pub fn app(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/", get(ws_upgrade))
+        .route("/admin", get(admin::upgrade))
         .merge(protected)
         .fallback(not_found)
         .with_state(state)
