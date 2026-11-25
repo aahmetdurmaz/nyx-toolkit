@@ -12,9 +12,9 @@ use axum::extract::WebSocketUpgrade;
 use axum::response::Response;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 use tokio::time::sleep;
 
 use crate::admin_auth::{new_nonce, AuthorizedKeys};
@@ -27,24 +27,37 @@ pub async fn upgrade(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -
     ws.on_upgrade(move |socket| handle_socket(socket, state, keys))
 }
 
-async fn send(sink: &mut SplitSink<WebSocket, Message>, value: Value) -> bool {
-    sink.send(Message::Text(value.to_string().into()))
-        .await
-        .is_ok()
+async fn send(out: &mpsc::UnboundedSender<Message>, value: Value) -> bool {
+    out.send(Message::Text(value.to_string().into())).is_ok()
 }
 
 pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<AuthorizedKeys>) {
-    let (mut sink, mut stream) = socket.split();
+    let (sink, mut stream) = socket.split();
+    // A dedicated writer task keeps reads (input, auth) responsive even when
+    // the terminal socket is absorbing a lot of PTY output.
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let writer = tokio::spawn(async move {
+        let mut sink = sink;
+        while let Some(message) = out_rx.recv().await {
+            if sink.send(message).await.is_err() {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    });
+
     let nonce = new_nonce();
     let challenge = json!({
         "type": "admin-challenge",
         "nonce": STANDARD.encode(nonce),
     });
-    if !send(&mut sink, challenge).await {
+    if !send(&out_tx, challenge).await {
         return;
     }
 
-    let mut pty_rx = state.pty_out.subscribe();
+    let conn_id = state.next_conn_id();
+    let (pty_tx, mut pty_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    state.register_pty_admin(conn_id, pty_tx);
     let mut attached: Option<String> = None;
     let mut authed = false;
     let deadline = sleep(AUTH_TIMEOUT);
@@ -70,21 +83,22 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
                                 break;
                             };
                             if !keys.verify(public_key, signature, &nonce) {
-                                let _ = send(&mut sink, json!({ "type": "admin-auth-failed" })).await;
+                                let _ = send(&out_tx, json!({ "type": "admin-auth-failed" })).await;
                                 break;
                             }
                             authed = true;
-                            if !send(&mut sink, json!({ "type": "admin-auth-ok" })).await {
+                            if !send(&out_tx, json!({ "type": "admin-auth-ok" })).await {
                                 break;
                             }
                             continue;
                         }
-                        if !handle_request(&state, &value, &mut attached, &mut sink).await {
+                        if !handle_request(&state, &value, &mut attached, &out_tx).await {
                             break;
                         }
+                        state.set_pty_agent(conn_id, attached.clone());
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = sink.send(Message::Pong(payload)).await;
+                        let _ = out_tx.send(Message::Pong(payload));
                     }
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -92,29 +106,30 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
                 }
             }
             out = pty_rx.recv() => {
-                if let Ok((agent, bytes)) = out {
-                    if attached.as_deref() == Some(agent.as_str()) {
+                match out {
+                    Some(bytes) => {
                         let frame = json!({
                             "type": "admin-pty-out",
                             "data": STANDARD.encode(bytes),
                         });
-                        if !send(&mut sink, frame).await {
-                            break;
-                        }
+                        let _ = out_tx.send(Message::Text(frame.to_string().into()));
                     }
+                    None => break,
                 }
             }
         }
     }
 
-    let _ = sink.send(Message::Close(None)).await;
+    state.unregister_pty_admin(conn_id);
+    drop(out_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
 }
 
 async fn handle_request(
     state: &AppState,
     value: &Value,
     attached: &mut Option<String>,
-    sink: &mut SplitSink<WebSocket, Message>,
+    out: &mpsc::UnboundedSender<Message>,
 ) -> bool {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     let request = value.get("request").cloned().unwrap_or(Value::Null);
@@ -138,7 +153,7 @@ async fn handle_request(
                 })
                 .collect();
             send(
-                sink,
+                out,
                 json!({ "type": "admin-list-result", "request": request, "agents": agents }),
             )
             .await
@@ -148,7 +163,7 @@ async fn handle_request(
             let cmd = value.get("cmd").and_then(Value::as_str).unwrap_or("");
             if state.registry.get_agent(agent).is_none() {
                 return send(
-                    sink,
+                    out,
                     json!({ "type": "admin-error", "request": request, "error": "no-such-agent" }),
                 )
                 .await;
@@ -157,7 +172,7 @@ async fn handle_request(
             state.registry.enqueue(agent, task.id);
             state.registry.push_task(agent, task.id);
             send(
-                sink,
+                out,
                 json!({ "type": "admin-run-result", "request": request, "task": task.id, "agent": agent }),
             )
             .await
@@ -181,14 +196,14 @@ async fn handle_request(
                 .collect();
             if ids.is_empty() {
                 return send(
-                    sink,
+                    out,
                     json!({ "type": "admin-batch-result", "request": request, "batch": Value::Null, "agents": 0 }),
                 )
                 .await;
             }
             let batch = state.registry.create_batch(&ids, cmd, 300_000);
             send(
-                sink,
+                out,
                 json!({
                     "type": "admin-batch-result",
                     "request": request,
@@ -216,7 +231,7 @@ async fn handle_request(
                 })
                 .collect();
             send(
-                sink,
+                out,
                 json!({ "type": "admin-batch-summary-result", "request": request, "rows": rows }),
             )
             .await
@@ -227,14 +242,14 @@ async fn handle_request(
                 value.get("path").and_then(Value::as_str),
             ) else {
                 return send(
-                    sink,
+                    out,
                     json!({ "type": "admin-error", "request": request, "error": "agent-and-path-required" }),
                 )
                 .await;
             };
             if state.registry.get_agent(agent).is_none() {
                 return send(
-                    sink,
+                    out,
                     json!({ "type": "admin-error", "request": request, "error": "no-such-agent" }),
                 )
                 .await;
@@ -242,7 +257,7 @@ async fn handle_request(
             let params = c2_download::DownloadParams::from_value(value);
             let info = crate::downloads::request(state, agent, path, params);
             send(
-                sink,
+                out,
                 json!({
                     "type": "admin-download-result",
                     "request": request,
@@ -261,7 +276,7 @@ async fn handle_request(
                 .map(|info| info.to_value())
                 .collect();
             send(
-                sink,
+                out,
                 json!({ "type": "admin-downloads-result", "request": request, "downloads": items }),
             )
             .await
@@ -273,14 +288,14 @@ async fn handle_request(
             match state.downloads.get(id) {
                 Some(info) => {
                     send(
-                        sink,
+                        out,
                         json!({ "type": "admin-download-status-result", "request": request, "download": info.to_value() }),
                     )
                     .await
                 }
                 None => {
                     send(
-                        sink,
+                        out,
                         json!({ "type": "admin-error", "request": request, "error": "no-such-download" }),
                     )
                     .await
@@ -292,7 +307,7 @@ async fn handle_request(
                 *attached = Some(agent.to_string());
             }
             send(
-                sink,
+                out,
                 json!({ "type": "admin-attach-result", "request": request, "ok": true }),
             )
             .await
@@ -300,7 +315,7 @@ async fn handle_request(
         "admin-detach" => {
             *attached = None;
             send(
-                sink,
+                out,
                 json!({ "type": "admin-detach-result", "request": request, "ok": true }),
             )
             .await
@@ -345,14 +360,14 @@ async fn handle_request(
                 }
             }
             send(
-                sink,
+                out,
                 json!({ "type": "admin-reset-result", "request": request, "ok": true }),
             )
             .await
         }
         _ => {
             send(
-                sink,
+                out,
                 json!({ "type": "admin-error", "request": request, "error": "unknown-request" }),
             )
             .await

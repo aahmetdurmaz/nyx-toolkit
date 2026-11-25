@@ -99,6 +99,10 @@ async fn send_frame(socket: &UdpSocket, server: &str, agent: &str, value: &Value
         // UDP: duplicate once; the server ignores repeats.
         let _ = socket.send_to(&packet, server).await;
         let _ = socket.send_to(&packet, server).await;
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        // Windows timer granularity makes a 2 ms sleep last ~15 ms, so pause
+        // once per burst instead of once per packet.
+        if (seq + 1) % 16 == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
 }

@@ -13,7 +13,7 @@ use tokio::net::UdpSocket;
 
 use crate::AppState;
 
-const MAX_FRAME_CHUNKS: usize = 64;
+const MAX_FRAME_CHUNKS: usize = 128;
 const POLL_BATCH: usize = 5;
 const TXT_CHUNK: usize = 150;
 

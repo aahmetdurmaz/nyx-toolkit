@@ -22,7 +22,7 @@ use axum::{Json, Router};
 use c2_registry::{Agent, Registry, Transport};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 pub const POLL_HOLD: Duration = Duration::from_millis(25_000);
 pub const MAX_BODY: usize = 64 * 1024;
@@ -39,13 +39,21 @@ pub struct SocketEntry {
     pub tx: mpsc::UnboundedSender<Outbound>,
 }
 
+/// One admin connection that may be attached to an agent's PTY. Output is
+/// queued per connection instead of going through a lossy broadcast, so a
+/// slow terminal never drops or reorders bytes.
+pub struct PtyAdmin {
+    pub agent: Option<String>,
+    pub tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
 pub struct AppState {
     pub registry: Arc<Registry>,
     pub token: String,
     pub admin_keys: Arc<admin_auth::AuthorizedKeys>,
     pub sockets: Mutex<HashMap<String, SocketEntry>>,
     pub next_conn: AtomicU64,
-    pub pty_out: broadcast::Sender<(String, Vec<u8>)>,
+    pub pty_admins: Mutex<HashMap<u64, PtyAdmin>>,
     pub downloads: Arc<c2_download::DownloadStore>,
 }
 
@@ -59,14 +67,13 @@ impl AppState {
         admin_keys: Arc<admin_auth::AuthorizedKeys>,
         downloads_dir: std::path::PathBuf,
     ) -> Self {
-        let (pty_out, _) = broadcast::channel(1024);
         Self {
             registry: Arc::new(Registry::new()),
             token,
             admin_keys,
             sockets: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(0),
-            pty_out,
+            pty_admins: Mutex::new(HashMap::new()),
             downloads: Arc::new(c2_download::DownloadStore::new(downloads_dir)),
         }
     }
@@ -88,6 +95,34 @@ impl AppState {
 
     pub fn next_conn_id(&self) -> u64 {
         self.next_conn.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn register_pty_admin(&self, conn_id: u64, tx: mpsc::UnboundedSender<Vec<u8>>) {
+        self.pty_admins
+            .lock()
+            .expect("pty admins")
+            .insert(conn_id, PtyAdmin { agent: None, tx });
+    }
+
+    pub fn set_pty_agent(&self, conn_id: u64, agent: Option<String>) {
+        let mut admins = self.pty_admins.lock().expect("pty admins");
+        if let Some(entry) = admins.get_mut(&conn_id) {
+            entry.agent = agent;
+        }
+    }
+
+    pub fn unregister_pty_admin(&self, conn_id: u64) {
+        self.pty_admins.lock().expect("pty admins").remove(&conn_id);
+    }
+
+    /// Delivers PTY bytes to every admin currently attached to `agent`.
+    pub fn send_pty(&self, agent: &str, bytes: &[u8]) {
+        let admins = self.pty_admins.lock().expect("pty admins");
+        for entry in admins.values() {
+            if entry.agent.as_deref() == Some(agent) {
+                let _ = entry.tx.send(bytes.to_vec());
+            }
+        }
     }
 }
 
@@ -185,7 +220,7 @@ async fn result(State(state): State<Arc<AppState>>, body: axum::body::Body) -> R
         let Some(bytes) = c2_protocol::b64_decode(data) else {
             return bad_request("data-required");
         };
-        let _ = state.pty_out.send((agent.to_string(), bytes));
+        state.send_pty(agent, &bytes);
         return ok();
     }
 

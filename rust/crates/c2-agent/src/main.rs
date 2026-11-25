@@ -78,6 +78,8 @@ pub(crate) struct Runtime {
     batch: tokio::sync::Mutex<BatchShell>,
     pty: tokio::sync::Mutex<Option<PtyShell>>,
     outbox: Outbox,
+    /// Largest download chunk this transport can carry in one frame.
+    download_cap: usize,
 }
 
 fn spawn_ws(rt: Arc<Runtime>) {
@@ -97,9 +99,20 @@ fn spawn_ws(rt: Arc<Runtime>) {
         rt.connected.store(true, Ordering::SeqCst);
         rt.ws_pending.store(false, Ordering::SeqCst);
 
-        if sink
+        // Writes go through their own task so a slow socket can never stall
+        // reading pings, tasks and PTY input.
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Message>();
+        let writer = tokio::spawn(async move {
+            while let Some(message) = write_rx.recv().await {
+                if sink.send(message).await.is_err() {
+                    break;
+                }
+            }
+            let _ = sink.close().await;
+        });
+
+        if write_tx
             .send(Message::Text(rt.hello.to_string().into()))
-            .await
             .is_err()
         {
             rt.connected.store(false, Ordering::SeqCst);
@@ -113,7 +126,10 @@ fn spawn_ws(rt: Arc<Runtime>) {
                 outgoing = rx.recv() => {
                     match outgoing {
                         Some(value) => {
-                            if sink.send(Message::Text(value.to_string().into())).await.is_err() {
+                            if write_tx
+                                .send(Message::Text(value.to_string().into()))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -128,7 +144,7 @@ fn spawn_ws(rt: Arc<Runtime>) {
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
-                            let _ = sink.send(Message::Pong(payload)).await;
+                            let _ = write_tx.send(Message::Pong(payload));
                         }
                         Some(Ok(Message::Pong(_))) => {}
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -138,6 +154,9 @@ fn spawn_ws(rt: Arc<Runtime>) {
             }
         }
 
+        drop(write_tx);
+        drop(rx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
         rt.connected.store(false, Ordering::SeqCst);
         *rt.out.lock().expect("out mutex") = None;
         let _ = rt.events.send(Event::Down);
@@ -497,6 +516,15 @@ async fn main() {
         batch: tokio::sync::Mutex::new(BatchShell::new()),
         pty: tokio::sync::Mutex::new(None),
         outbox,
+        download_cap: if transport_dns {
+            // Query names carry 35 bytes per packet and the server reassembles
+            // at most MAX_FRAME_CHUNKS of them.
+            1000
+        } else if transport_mail {
+            16 * 1024
+        } else {
+            usize::MAX
+        },
     });
 
     if transport_dns {

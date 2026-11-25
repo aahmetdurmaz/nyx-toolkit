@@ -18,7 +18,7 @@ use crate::{AppState, Outbound, SocketEntry};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_EVERY: Duration = Duration::from_secs(15);
-const OFFLINE_AFTER: Duration = Duration::from_secs(45);
+const OFFLINE_AFTER: Duration = Duration::from_secs(90);
 
 pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut sink, mut stream) = socket.split();
@@ -161,7 +161,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                     continue;
                                 };
                                 if let Some(bytes) = c2_protocol::b64_decode(data) {
-                                    let _ = state.pty_out.send((id.clone(), bytes));
+                                    state.send_pty(id, &bytes);
                                 }
                             }
                             Some(msg::DL_BEGIN) | Some(msg::DL_CHUNK) | Some(msg::DL_END)

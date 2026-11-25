@@ -29,9 +29,9 @@ pub struct DownloadParams {
 impl Default for DownloadParams {
     fn default() -> Self {
         Self {
-            chunk_size: 1024,
-            interval_ms: 500,
-            window_ms: 60_000,
+            chunk_size: 4096,
+            interval_ms: 100,
+            window_ms: 0,
             compress_level: 19,
             compress_block: 256 * 1024,
             compress_delay_ms: 200,

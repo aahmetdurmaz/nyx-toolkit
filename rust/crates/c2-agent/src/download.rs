@@ -26,7 +26,8 @@ pub(crate) async fn handle(rt: Arc<Runtime>, request: Value) {
         fail(&rt, id, "path-required");
         return;
     };
-    let params = DownloadParams::from_value(&request);
+    let mut params = DownloadParams::from_value(&request);
+    params.chunk_size = params.chunk_size.min(rt.download_cap).max(16);
 
     let prepared = tokio::task::spawn_blocking(move || {
         c2_download::prepare(std::path::Path::new(&path), &params)
@@ -58,7 +59,9 @@ pub(crate) async fn handle(rt: Arc<Runtime>, request: Value) {
 
     let delay = params.chunk_delay(chunks);
     for (seq, chunk) in prepared.compressed.chunks(params.chunk_size).enumerate() {
-        if !delay.is_zero() {
+        // The first chunk goes out immediately; the window only shapes the
+        // gaps between chunks.
+        if seq > 0 && !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
         let frame = json!({

@@ -162,6 +162,20 @@ fn write_out(bytes: &[u8]) {
     let _ = out.flush();
 }
 
+fn enter_session_screen(is_tty: bool) {
+    if is_tty {
+        // Draw the remote shell on its own screen so its redraws cannot
+        // corrupt the local console.
+        write_out(b"[?1049h[2J[H");
+    }
+}
+
+fn leave_session_screen(is_tty: bool) {
+    if is_tty {
+        write_out(b"[?1049l");
+    }
+}
+
 fn prompt(is_tty: bool) {
     if is_tty {
         write_out(b"c2> ");
@@ -289,7 +303,9 @@ fn print_downloads(items: &[Value]) {
         write_out(b"no downloads\n");
         return;
     }
-    write_out(b"id  agent               state      chunks        orig        comp  name\n");
+    write_out(
+        b"id  agent               state      chunks        pct        orig        comp  name\n",
+    );
     for item in items {
         let id = item.get("id").and_then(Value::as_u64).unwrap_or(0);
         let agent = item.get("agent").and_then(Value::as_str).unwrap_or("");
@@ -310,9 +326,14 @@ fn print_downloads(items: &[Value]) {
             .map(|value| value.to_string())
             .unwrap_or_else(|| "-".to_string());
         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        let pct = if state == "done" {
+            100
+        } else {
+            (received * 100).checked_div(total).unwrap_or(0)
+        };
         let mut line = format!(
-            "{:<3} {:<19} {:<10} {:>5}/{:<5} {:>10} {:>10}  {name}\n",
-            id, agent, state, received, total, orig, comp
+            "{:<3} {:<19} {:<10} {:>5}/{:<5} {:>4}% {:>10} {:>10}  {name}\n",
+            id, agent, state, received, total, pct, orig, comp
         );
         if let Some(saved) = item.get("savedPath").and_then(Value::as_str) {
             line.push_str(&format!("    saved: {saved}\n"));
@@ -346,7 +367,7 @@ fn download_params(opts: &[(String, String)]) -> Value {
 fn show_help() {
     write_out(
         b"commands: list | use <n> | run <n> \"<cmd>\" | all \"<cmd>\" | tag <tag> \"<cmd>\" | batch <id>\n\
-          download <n> <path> [chunk=1024 interval=500 window=60000 level=19 block=262144 delay=200]\n\
+          download <n> <path> [chunk=4096 interval=100 window=0 level=19 block=262144 delay=200]\n\
           downloads | download-status <id>\n\
 directives: .help .exit .reset <n>\n",
     );
@@ -475,6 +496,7 @@ async fn main() {
     let mut typed_line = String::new();
     let mut request_id: u64 = 0;
     let mut resize = tokio::time::interval(Duration::from_millis(500));
+    let mut last_size: Option<(u16, u16)> = None;
     prompt(is_tty);
 
     loop {
@@ -516,7 +538,8 @@ async fn main() {
                             session.take();
                             in_session.store(false, Ordering::SeqCst);
                             let _ = send_frame(&mut sink, json!({ "type": "admin-detach" })).await;
-                            write_out(format!("\n-- detached from {agent} --\n").as_bytes());
+                            leave_session_screen(is_tty);
+                            write_out(format!("-- detached from {agent} --\n").as_bytes());
                             prompt(is_tty);
                         } else if !forward.is_empty() {
                             let _ = send_frame(&mut sink, json!({
@@ -530,7 +553,8 @@ async fn main() {
                         if let Some(agent) = session.take() {
                             in_session.store(false, Ordering::SeqCst);
                             let _ = send_frame(&mut sink, json!({ "type": "admin-detach" })).await;
-                            write_out(format!("\n-- detached from {agent} --\n").as_bytes());
+                            leave_session_screen(is_tty);
+                            write_out(format!("-- detached from {agent} --\n").as_bytes());
                         }
                         prompt(is_tty);
                     }
@@ -589,6 +613,9 @@ async fn main() {
                         let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
                         let path = value.get("path").and_then(Value::as_str).unwrap_or("");
                         write_out(format!("download {id} -> {agent}: {path}\n").as_bytes());
+                        write_out(
+                            format!("  track with: downloads | download-status {id}\n").as_bytes(),
+                        );
                         prompt(is_tty);
                     }
                     Some("admin-downloads-result") => {
@@ -619,7 +646,12 @@ async fn main() {
             }
             _ = resize.tick(), if session.is_some() => {
                 if let Some(agent) = &session {
-                    if let Ok((cols, rows)) = terminal::size() {
+                    if let Ok(size) = terminal::size() {
+                        if last_size == Some(size) {
+                            continue;
+                        }
+                        last_size = Some(size);
+                        let (cols, rows) = size;
                         let _ = send_frame(&mut sink, json!({
                             "type": "admin-pty-resize",
                             "agent": agent,
@@ -682,7 +714,8 @@ async fn handle_line(
             session.take();
             in_session.store(false, Ordering::SeqCst);
             let _ = send_frame(sink, json!({ "type": "admin-detach" })).await;
-            write_out(format!("\n-- detached from {agent} --\n").as_bytes());
+            leave_session_screen(is_tty);
+            write_out(format!("-- detached from {agent} --\n").as_bytes());
             prompt(is_tty);
             return false;
         }
@@ -715,6 +748,7 @@ async fn handle_line(
                 )
                 .await;
                 if is_tty {
+                    enter_session_screen(true);
                     write_out(
                         format!(
                             "-- attached to {} ({}). Ctrl+] to detach --\n",

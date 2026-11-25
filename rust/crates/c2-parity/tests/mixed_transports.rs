@@ -362,6 +362,39 @@ fn one_server_serves_every_transport() {
     }
     checks.push(("every-transport-downloaded", downloaded == 5));
 
+    // Default job parameters, incompressible payload: the agent itself must
+    // clamp the chunk size for dns so the frame stays inside the server's
+    // reassembly budget.
+    let mut seed: u32 = 0x1234_5678;
+    let random: Vec<u8> = (0..8192u32)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed & 0xff) as u8
+        })
+        .collect();
+    let random_path = dir.join("random.bin");
+    fs::write(&random_path, &random).expect("write random");
+    admin.send(&format!("download dns1 {}", random_path.display()));
+    admin.send(&format!("download mail1 {}", random_path.display()));
+    let default_dns = dir.join("downloads").join("dns1-random.bin");
+    let default_mail = dir.join("downloads").join("mail1-random.bin");
+    let mut dns_ok = false;
+    let mut mail_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < deadline && !(dns_ok && mail_ok) {
+        dns_ok = fs::read(&default_dns)
+            .map(|data| data == random)
+            .unwrap_or(false);
+        mail_ok = fs::read(&default_mail)
+            .map(|data| data == random)
+            .unwrap_or(false);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    checks.push(("default-params-dns-download", dns_ok));
+    checks.push(("default-params-mail-download", mail_ok));
+
     admin.kill();
     ws_agent.kill();
     poll_agent.kill();
