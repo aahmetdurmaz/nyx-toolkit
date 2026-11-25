@@ -18,17 +18,19 @@ mod dns_client;
 #[derive(Parser)]
 struct Args {
     #[arg(long)]
-    server: String,
+    /// ws://host:port — ws/http modunda gerekli, dns modunda gerekmez
+    #[arg(long)]
+    server: Option<String>,
     #[arg(long)]
     token: Option<String>,
     #[arg(long)]
     id: Option<String>,
     #[arg(long, value_delimiter = ',')]
     tags: Vec<String>,
-    /// ws | http-poll | dns
-    #[arg(long, default_value = "ws")]
+    /// ws | http-poll | dns (boşsa --dns-server'a göre seçilir)
+    #[arg(long, default_value = "")]
     transport: String,
-    /// DNS tunnel sunucusu, ör. 127.0.0.1:5353 (--transport dns ile)
+    /// DNS tunnel sunucusu, ör. 127.0.0.1:5353; verilirse transport dns olur
     #[arg(long)]
     dns_server: Option<String>,
 }
@@ -369,13 +371,30 @@ async fn main() {
         "tags": args.tags,
     });
 
-    let ws_url = args
-        .server
+    let transport = if args.transport.is_empty() {
+        if args.dns_server.is_some() {
+            "dns"
+        } else {
+            "ws"
+        }
+    } else {
+        args.transport.as_str()
+    };
+    let transport_dns = transport.eq_ignore_ascii_case("dns");
+    if transport_dns && args.dns_server.is_none() {
+        eprintln!("--transport dns icin --dns-server gerekli");
+        std::process::exit(1);
+    }
+    if !transport_dns && args.server.is_none() {
+        eprintln!("ws/http icin --server gerekli (veya --dns-server ile sadece dns)");
+        std::process::exit(1);
+    }
+    let server_url = args.server.as_deref().unwrap_or("");
+    let ws_url = server_url
         .replacen("http", "ws", 1)
         .trim_end_matches('/')
         .to_string();
-    let http_url = args
-        .server
+    let http_url = server_url
         .replacen("ws", "http", 1)
         .trim_end_matches('/')
         .to_string();
@@ -418,17 +437,12 @@ async fn main() {
         outbox,
     });
 
-    if args.transport.eq_ignore_ascii_case("dns") {
-        let Some(server) = args.dns_server.clone() else {
-            eprintln!("--transport dns icin --dns-server gerekli");
-            std::process::exit(1);
-        };
+    if transport_dns {
+        let server = args.dns_server.clone().expect("checked above");
         // The DNS loop only moves frames; task execution stays on the event
         // loop below, exactly like the WS and poll transports.
         tokio::spawn(dns_client::run(rt.clone(), server));
-    }
-
-    if std::env::var("C2_FORCE_POLL").ok().as_deref() == Some("1") {
+    } else if std::env::var("C2_FORCE_POLL").ok().as_deref() == Some("1") {
         let _poll = start_poll(rt.clone());
     } else {
         spawn_ws(rt.clone());

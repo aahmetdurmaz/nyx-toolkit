@@ -113,11 +113,13 @@ pub struct BatchRow {
 pub struct Work {
     pub tasks: Vec<u64>,
     pub pty_in: Vec<String>,
+    /// Serialized control frames (e.g. download requests) for this agent.
+    pub control: Vec<String>,
 }
 
 impl Work {
     pub fn is_empty(&self) -> bool {
-        self.tasks.is_empty() && self.pty_in.is_empty()
+        self.tasks.is_empty() && self.pty_in.is_empty() && self.control.is_empty()
     }
 }
 
@@ -129,6 +131,7 @@ struct Inner {
     tasks: HashMap<u64, Task>,
     queues: HashMap<String, VecDeque<u64>>,
     pty_in: HashMap<String, Vec<String>>,
+    control: HashMap<String, VecDeque<String>>,
     waiters: HashMap<String, Arc<Notify>>,
     batches: HashMap<u64, Batch>,
     next_task_id: u64,
@@ -348,6 +351,29 @@ impl Registry {
         inner.pty_in.remove(agent_id).unwrap_or_default()
     }
 
+    pub fn enqueue_control(&self, agent_id: &str, frame: String) {
+        let notify = {
+            let mut inner = self.lock();
+            inner
+                .control
+                .entry(agent_id.to_string())
+                .or_default()
+                .push_back(frame);
+            self.waiter(&mut inner, agent_id)
+        };
+        notify.notify_one();
+        let _ = self.work_tx.send(agent_id.to_string());
+    }
+
+    pub fn take_control(&self, agent_id: &str) -> Vec<String> {
+        let mut inner = self.lock();
+        inner
+            .control
+            .remove(agent_id)
+            .map(|queue| queue.into_iter().collect())
+            .unwrap_or_default()
+    }
+
     /// Ensures the task is queued, then wakes waiters and work subscribers.
     pub fn push_task(&self, agent_id: &str, task_id: u64) {
         let notify = {
@@ -376,6 +402,7 @@ impl Registry {
         Work {
             tasks,
             pty_in: self.take_pty_in(agent_id),
+            control: self.take_control(agent_id),
         }
     }
 
@@ -562,6 +589,13 @@ mod tests {
         let work = registry
             .wait_for_work("a1", Duration::from_millis(20))
             .await;
-        assert!(work.is_empty());
+        assert_eq!(
+            work,
+            Work {
+                tasks: vec![],
+                pty_in: vec![],
+                control: vec![],
+            }
+        );
     }
 }

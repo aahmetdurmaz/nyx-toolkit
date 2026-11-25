@@ -83,6 +83,10 @@ pub fn parse_command(line: &str) -> Parsed {
         return Parsed::Empty;
     };
     match head.as_str() {
+        "exit" | "quit" => Parsed::Directive {
+            name: "exit".to_string(),
+            args: vec![],
+        },
         "list" => Parsed::List,
         "use" if rest.len() == 1 => Parsed::Use(rest[0].clone()),
         "run" if rest.len() >= 2 => Parsed::Run {
@@ -371,6 +375,7 @@ async fn main() {
 
     let mut agents: Vec<AgentView> = Vec::new();
     let mut session: Option<String> = None;
+    let mut typed_line = String::new();
     let mut request_id: u64 = 0;
     let mut resize = tokio::time::interval(Duration::from_millis(500));
     prompt(is_tty);
@@ -385,11 +390,42 @@ async fn main() {
                         }
                     }
                     Some(InputEvent::Bytes(bytes)) => {
-                        if let Some(agent) = &session {
+                        let Some(agent) = session.clone() else { continue };
+                        let mut forward: Vec<u8> = Vec::new();
+                        let mut detach_now = false;
+                        for byte in bytes.iter().copied() {
+                            if byte == b'\r' || byte == b'\n' {
+                                let word = typed_line.trim().to_string();
+                                typed_line.clear();
+                                if word == "exit" || word == ".exit" {
+                                    detach_now = true;
+                                    break;
+                                }
+                                forward.push(byte);
+                            } else {
+                                if byte >= 0x20 {
+                                    typed_line.push(byte as char);
+                                }
+                                forward.push(byte);
+                            }
+                        }
+                        if detach_now {
+                            // Clear the remote input line, then detach.
                             let _ = send_frame(&mut sink, json!({
                                 "type": "admin-pty-in",
                                 "agent": agent,
-                                "data": STANDARD.encode(&bytes),
+                                "data": STANDARD.encode(b"\x15"),
+                            })).await;
+                            session.take();
+                            in_session.store(false, Ordering::SeqCst);
+                            let _ = send_frame(&mut sink, json!({ "type": "admin-detach" })).await;
+                            write_out(format!("\n-- detached from {agent} --\n").as_bytes());
+                            prompt(is_tty);
+                        } else if !forward.is_empty() {
+                            let _ = send_frame(&mut sink, json!({
+                                "type": "admin-pty-in",
+                                "agent": agent,
+                                "data": STANDARD.encode(&forward),
                             })).await;
                         }
                     }
@@ -516,7 +552,7 @@ async fn handle_line(
     in_session: &AtomicBool,
 ) -> bool {
     if let Some(agent) = session.clone() {
-        if line.trim() == ".exit" {
+        if matches!(line.trim(), ".exit" | "exit" | "quit" | "detach") {
             session.take();
             in_session.store(false, Ordering::SeqCst);
             let _ = send_frame(sink, json!({ "type": "admin-detach" })).await;
