@@ -4,6 +4,7 @@ pub mod admin;
 pub mod admin_auth;
 pub mod dns;
 pub mod downloads;
+pub mod mail;
 pub mod ws;
 
 use std::collections::HashMap;

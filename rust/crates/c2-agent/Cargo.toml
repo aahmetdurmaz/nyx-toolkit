@@ -12,6 +12,7 @@ anyhow = "1"
 base64 = "0.22"
 c2-dns = { path = "../c2-dns" }
 c2-download = { path = "../c2-download" }
+c2-mail = { path = "../c2-mail" }
 c2-protocol = { path = "../c2-protocol" }
 c2-transport = { path = "../c2-transport" }
 clap = { version = "4", features = ["derive"] }

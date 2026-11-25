@@ -217,6 +217,7 @@ dependencies = [
  "base64 0.22.1",
  "c2-dns",
  "c2-download",
+ "c2-mail",
  "c2-protocol",
  "c2-transport",
  "clap",
@@ -248,11 +249,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "c2-mail"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "c2-parity"
 version = "0.1.0"
 dependencies = [
+ "c2-mail",
  "rand_core 0.6.4",
  "ssh-key",
+ "tokio",
 ]
 
 [[package]]
@@ -279,6 +291,7 @@ dependencies = [
  "bytes",
  "c2-dns",
  "c2-download",
+ "c2-mail",
  "c2-protocol",
  "c2-registry",
  "c2-transport",

@@ -20,6 +20,19 @@ struct Args {
     /// Where downloaded files are reassembled.
     #[arg(long, default_value = "downloads")]
     downloads_dir: PathBuf,
+    /// Mail transport: SMTP endpoint for sending, e.g. 127.0.0.1:25
+    #[arg(long)]
+    mail_smtp: Option<String>,
+    /// Mail transport: imap://host:port or pop://host:port for the inbox
+    #[arg(long)]
+    mail_read: Option<String>,
+    #[arg(long)]
+    mail_user: Option<String>,
+    #[arg(long)]
+    mail_pass: Option<String>,
+    /// This server's own mailbox address
+    #[arg(long)]
+    mail_address: Option<String>,
 }
 
 #[tokio::main]
@@ -61,6 +74,27 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    if let Some(smtp) = args.mail_smtp.clone() {
+        let (Some(read), Some(user), Some(pass), Some(address)) = (
+            args.mail_read.clone(),
+            args.mail_user.clone(),
+            args.mail_pass.clone(),
+            args.mail_address.clone(),
+        ) else {
+            eprintln!("mail icin --mail-read, --mail-user, --mail-pass, --mail-address gerekli");
+            std::process::exit(1);
+        };
+        let config = match c2_mail::MailConfig::new(&smtp, &read, &user, &pass) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("mail: {error}");
+                std::process::exit(1);
+            }
+        };
+        c2_server::mail::start(state.clone(), config, address).await;
+        println!("mail transport enabled");
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
