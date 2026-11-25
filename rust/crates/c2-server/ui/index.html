@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>c2 console</title>
+<style>
+  :root { color-scheme: dark; --bg:#0f1115; --panel:#161a21; --line:#242a35; --fg:#e6e9ef; --muted:#8b93a7; --accent:#4da3ff; --ok:#3ddc97; --warn:#ffb454; --err:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 ui-sans-serif,system-ui,Segoe UI,Roboto,sans-serif; }
+  header { display:flex; gap:12px; align-items:center; padding:12px 18px; border-bottom:1px solid var(--line); background:var(--panel); position:sticky; top:0; }
+  header h1 { font-size:15px; margin:0; font-weight:600; letter-spacing:.3px; }
+  header .spacer { flex:1; }
+  input, select, button, textarea { font:inherit; color:var(--fg); background:#0c0e12; border:1px solid var(--line); border-radius:6px; padding:6px 9px; }
+  button { cursor:pointer; background:#1d2430; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#06121f; border-color:var(--accent); font-weight:600; }
+  main { padding:18px; display:grid; gap:18px; grid-template-columns: minmax(420px, 1fr) minmax(360px, 1fr); }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  section h2 { margin:0; padding:10px 14px; font-size:13px; text-transform:uppercase; letter-spacing:.7px; color:var(--muted); border-bottom:1px solid var(--line); }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:7px 12px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  tr:hover td { background:#1b2029; }
+  .pill { padding:1px 7px; border-radius:99px; font-size:12px; border:1px solid var(--line); }
+  .online { color:var(--ok); } .offline { color:var(--muted); }
+  .row-actions { display:flex; gap:6px; flex-wrap:wrap; }
+  pre { margin:0; padding:12px 14px; max-height:320px; overflow:auto; background:#0b0d11; font:12.5px/1.5 ui-monospace,Consolas,monospace; }
+  .bar { display:flex; gap:8px; padding:12px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  .muted { color:var(--muted); }
+  .err { color:var(--err); }
+  .flash { color:var(--warn); }
+</style>
+</head>
+<body>
+<header>
+  <h1>c2 console</h1>
+  <span class="muted" id="status">not connected</span>
+  <span class="spacer"></span>
+  <input id="token" type="password" placeholder="ui token" size="22">
+  <button class="primary" id="connect">connect</button>
+</header>
+
+<main>
+  <section>
+    <h2>agents</h2>
+    <div class="bar">
+      <input id="cmd" placeholder="command for all agents" size="30">
+      <button id="run-all">run on all</button>
+      <button id="refresh">refresh</button>
+    </div>
+    <table id="agents"><thead><tr><th>id</th><th>host</th><th>user</th><th>transport</th><th>state</th><th>tags</th><th></th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section>
+    <h2>output</h2>
+    <pre id="output" class="muted">select an agent and run a command…</pre>
+  </section>
+
+  <section>
+    <h2>downloads</h2>
+    <div class="bar">
+      <input id="dl-agent" placeholder="agent id" size="12">
+      <input id="dl-path" placeholder="C:\\path\\file" size="34">
+      <button id="dl-start">download</button>
+    </div>
+    <table id="downloads"><thead><tr><th>id</th><th>agent</th><th>state</th><th>chunks</th><th>saved</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section>
+    <h2>provisioning</h2>
+    <table id="provisioning"><thead><tr><th>agent</th><th>transport</th><th>config</th><th>updated</th></tr></thead><tbody></tbody></table>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem("c2token") || "";
+$("token").value = token;
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json", ...(options.headers || {}) },
+  });
+  const text = await response.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch { body = text; }
+  if (!response.ok) throw new Error((body && body.error) || response.status);
+  return body;
+}
+
+function setStatus(text, cls = "muted") {
+  $("status").textContent = text;
+  $("status").className = cls;
+}
+
+function cell(row, text, cls) {
+  const td = document.createElement("td");
+  td.textContent = text ?? "";
+  if (cls) td.className = cls;
+  row.appendChild(td);
+  return td;
+}
+
+async function refresh() {
+  try {
+    const [agents, downloads, provisioning] = await Promise.all([
+      api("/api/agents"), api("/api/downloads"), api("/api/provisioning"),
+    ]);
+    const body = $("agents").querySelector("tbody");
+    body.replaceChildren();
+    for (const agent of agents.agents) {
+      const row = document.createElement("tr");
+      cell(row, agent.id);
+      cell(row, agent.host);
+      cell(row, agent.user);
+      cell(row, agent.transport);
+      cell(row, agent.online ? "online" : "offline", agent.online ? "online" : "offline");
+      cell(row, (agent.tags || []).join(","));
+      const actions = document.createElement("td");
+      actions.className = "row-actions";
+      const run = document.createElement("button");
+      run.textContent = "run";
+      run.onclick = () => runOn(agent.id);
+      const toWs = document.createElement("button");
+      toWs.textContent = "→ ws";
+      toWs.onclick = () => reconfigure(agent.id, "ws");
+      const toDns = document.createElement("button");
+      toDns.textContent = "→ dns";
+      toDns.onclick = () => reconfigure(agent.id, "dns");
+      const toPoll = document.createElement("button");
+      toPoll.textContent = "→ poll";
+      toPoll.onclick = () => reconfigure(agent.id, "poll");
+      actions.append(run, toWs, toDns, toPoll);
+      row.appendChild(actions);
+      body.appendChild(row);
+    }
+
+    const dl = $("downloads").querySelector("tbody");
+    dl.replaceChildren();
+    for (const item of downloads.downloads.slice().reverse()) {
+      const row = document.createElement("tr");
+      cell(row, item.id);
+      cell(row, item.agent);
+      cell(row, item.state);
+      cell(row, `${item.chunksReceived}/${item.chunksTotal}`);
+      cell(row, item.savedPath || item.error || "");
+      dl.appendChild(row);
+    }
+
+    const pv = $("provisioning").querySelector("tbody");
+    pv.replaceChildren();
+    for (const item of provisioning.agents) {
+      const row = document.createElement("tr");
+      cell(row, item.agent);
+      cell(row, item.transport);
+      cell(row, item.configured ? "yes" : "no");
+      cell(row, new Date(item.updatedAt).toLocaleTimeString());
+      pv.appendChild(row);
+    }
+    setStatus(`connected — ${agents.agents.length} agents`, "online");
+  } catch (error) {
+    setStatus("error: " + error.message, "err");
+  }
+}
+
+async function runTask(agentId, cmd) {
+  const { task } = await api(`/api/agents/${encodeURIComponent(agentId)}/run`, {
+    method: "POST",
+    body: JSON.stringify({ cmd }),
+  });
+  const output = $("output");
+  output.textContent = `# task ${task} on ${agentId}\n${cmd}\n…`;
+  for (let i = 0; i < 200; i++) {
+    await new Promise((r) => setTimeout(r, 400));
+    const state = await api(`/api/tasks/${task}`);
+    if (["done", "error", "timeout", "unknown"].includes(state.state)) {
+      output.textContent = `# task ${task} on ${agentId} — ${state.state} (exit ${state.exitCode})\n$ ${cmd}\n\n${state.output || ""}`;
+      return;
+    }
+  }
+  output.textContent = `# task ${task}: still running`;
+}
+
+function runOn(agentId) {
+  const cmd = $("cmd").value.trim();
+  if (!cmd) { $("cmd").focus(); return; }
+  runTask(agentId, cmd).catch((error) => { $("output").textContent = "error: " + error.message; });
+}
+
+async function reconfigure(agentId, transport) {
+  try {
+    const result = await api(`/api/agents/${encodeURIComponent(agentId)}/reconfigure`, {
+      method: "POST",
+      body: JSON.stringify({ transport }),
+    });
+    setStatus(`${agentId}: ${result.requested} → ${result.transport}${result.pushed ? " (pushed)" : " (stored)"}`, "flash");
+    refresh();
+  } catch (error) {
+    setStatus("error: " + error.message, "err");
+  }
+}
+
+$("connect").onclick = () => {
+  token = $("token").value.trim();
+  localStorage.setItem("c2token", token);
+  refresh();
+};
+$("refresh").onclick = refresh;
+$("run-all").onclick = async () => {
+  const cmd = $("cmd").value.trim();
+  if (!cmd) { $("cmd").focus(); return; }
+  try {
+    const { batch, agents } = await api("/api/batch", { method: "POST", body: JSON.stringify({ cmd, target: "all" }) });
+    if (!batch) { $("output").textContent = "no agents"; return; }
+    const output = $("output");
+    output.textContent = `# batch ${batch} on ${agents} agents\n$ ${cmd}\n…`;
+    for (let i = 0; i < 200; i++) {
+      await new Promise((r) => setTimeout(r, 500));
+      const summary = await api(`/api/batches/${batch}`);
+      if (summary.rows.every((row) => ["done", "error", "timeout", "unknown"].includes(row.state))) {
+        output.textContent = `# batch ${batch} on ${agents} agents\n$ ${cmd}\n\n` +
+          summary.rows.map((row) => `--- ${row.agent} [${row.state} exit ${row.exitCode}]\n${row.output || ""}`).join("\n");
+        return;
+      }
+    }
+  } catch (error) {
+    $("output").textContent = "error: " + error.message;
+  }
+};
+$("dl-start").onclick = async () => {
+  const agent = $("dl-agent").value.trim();
+  const path = $("dl-path").value.trim();
+  if (!agent || !path) return;
+  try {
+    const job = await api("/api/downloads", { method: "POST", body: JSON.stringify({ agent, path }) });
+    setStatus(`download ${job.id} started (${agent})`, "flash");
+    refresh();
+  } catch (error) {
+    setStatus("error: " + error.message, "err");
+  }
+};
+
+if (token) refresh();
+setInterval(() => { if (token) refresh(); }, 3000);
+</script>
+</body>
+</html>

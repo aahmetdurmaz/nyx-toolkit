@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod admin_auth;
+pub mod api;
 pub mod dns;
 pub mod downloads;
 pub mod gateway;
@@ -69,6 +70,8 @@ pub struct AppState {
     pub agent_ips: Mutex<HashMap<String, String>>,
     /// Endpoints handed out during provisioning (set once at startup).
     pub gateway_config: Mutex<Option<gateway::GatewayConfig>>,
+    /// Bearer token for the REST API / web UI (None disables both).
+    pub ui_token: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -100,6 +103,7 @@ impl AppState {
             provision: Arc::new(provision),
             agent_ips: Mutex::new(HashMap::new()),
             gateway_config: Mutex::new(None),
+            ui_token: Mutex::new(None),
         }
     }
 
@@ -442,6 +446,11 @@ pub fn app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(ws_upgrade))
         .route("/admin", get(admin::upgrade))
+        .route(
+            "/ui",
+            axum::routing::get(|| async { axum::response::Redirect::permanent("/api/ui") }),
+        )
+        .nest("/api", api::router())
         .merge(protected)
         .fallback(not_found)
         .with_state(state)

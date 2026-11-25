@@ -54,6 +54,9 @@ pub struct ServeArgs {
     /// Plain text log file (same events as the terminal output).
     #[arg(long, default_value = "c2-server.log")]
     log_file: PathBuf,
+    /// Bearer token for the REST API and the web UI at /ui (unset = disabled).
+    #[arg(long)]
+    ui_token: Option<String>,
 }
 
 pub async fn run(args: ServeArgs) {
@@ -90,6 +93,7 @@ pub async fn run(args: ServeArgs) {
         args.downloads_dir,
         args.db,
     ));
+    *state.ui_token.lock().expect("ui token") = args.ui_token.clone();
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", args.port))
         .await
         .expect("bind");
@@ -187,6 +191,10 @@ pub async fn run(args: ServeArgs) {
             .await;
     });
 
+    match &args.ui_token {
+        Some(_) => tracing::info!("web ui and rest api enabled at /api/ui"),
+        None => tracing::info!("web ui disabled (start with --ui-token to enable)"),
+    }
     tracing::info!("ready: ws/poll on {port}, gateway on {gateway_bound}");
     println!("stop with Ctrl+C or by typing exit");
     let mut stdin_open = true;

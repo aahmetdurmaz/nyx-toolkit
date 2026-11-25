@@ -168,7 +168,7 @@ fn pushed_transport(state: &AppState, agent: &str) -> String {
 /// current server endpoints and delivered over whatever channel the agent is
 /// already using. Returns false when the agent is not currently reachable
 /// (the change then applies on its next gateway connection).
-fn push_reconfigure(state: &AppState, agent: &str, transport: &str) -> bool {
+pub fn push_reconfigure(state: &AppState, agent: &str, transport: &str) -> bool {
     let gateway = state.gateway_config.lock().expect("gateway config").clone();
     let Some(gateway) = gateway else {
         return false;
