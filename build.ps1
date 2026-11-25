@@ -26,10 +26,12 @@ if ($Test) {
 }
 
 Write-Host ""
-Write-Host "ikili:"
-Write-Host "  $out\c2.exe"
+Write-Host "ikililer:"
+Write-Host "  $out\c2-server.exe"
+Write-Host "  $out\c2-agent.exe"
+Write-Host "  $out\c2-admin.exe"
 Write-Host ""
 Write-Host "calistirma:"
-Write-Host "  $out\c2.exe server --token <token> --admin-keys <authorized_keys>"
-Write-Host "  $out\c2.exe agent --gateway <server-ip>:8081 --token <token> --id <ad>"
-Write-Host "  $out\c2.exe admin --server ws://<server-ip>:8080 --identity <id_ed25519>"
+Write-Host "  $out\c2-server.exe --token <token> --admin-keys <authorized_keys>"
+Write-Host "  $out\c2-agent.exe --gateway <server-ip>:8081 --token <token> --id <ad>"
+Write-Host "  $out\c2-admin.exe --server ws://<server-ip>:8080 --identity <id_ed25519>"

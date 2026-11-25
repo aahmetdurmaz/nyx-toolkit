@@ -40,5 +40,6 @@ echo "  $OUT/c2-server.exe"
 echo "  $OUT/c2-agent.exe"
 echo
 echo "çalıştırma:"
-echo "  $OUT/c2-server.exe --token <token>"
-echo "  $OUT/c2-agent.exe --server ws://<server-ip>:8080 --token <token> --id <ad>"
+echo "  $OUT/c2-server.exe --token <token> --admin-keys <authorized_keys>"
+echo "  $OUT/c2-agent.exe --gateway <server-ip>:8081 --token <token> --id <ad>"
+echo "  $OUT/c2-admin.exe --server ws://<server-ip>:8080 --identity <id_ed25519>"
