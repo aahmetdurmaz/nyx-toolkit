@@ -1,0 +1,279 @@
+//! Server: HTTP long-poll + WebSocket push on one port, plus the operator CLI.
+
+pub mod cli;
+pub mod ws;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{Query, Request, State};
+use axum::http::{header::AUTHORIZATION, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use c2_registry::{Agent, Registry, Transport};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc};
+
+pub const POLL_HOLD: Duration = Duration::from_millis(25_000);
+pub const MAX_BODY: usize = 64 * 1024;
+pub const MAX_RESULT_BODY: usize = 16 * 1024 * 1024;
+
+pub enum Outbound {
+    Text(String),
+    Ping,
+    Close,
+}
+
+pub struct SocketEntry {
+    pub conn_id: u64,
+    pub tx: mpsc::UnboundedSender<Outbound>,
+}
+
+pub struct AppState {
+    pub registry: Arc<Registry>,
+    pub token: String,
+    pub sockets: Mutex<HashMap<String, SocketEntry>>,
+    pub next_conn: AtomicU64,
+    pub pty_out: broadcast::Sender<(String, Vec<u8>)>,
+}
+
+impl AppState {
+    pub fn new(token: String) -> Self {
+        let (pty_out, _) = broadcast::channel(1024);
+        Self {
+            registry: Arc::new(Registry::new()),
+            token,
+            sockets: Mutex::new(HashMap::new()),
+            next_conn: AtomicU64::new(0),
+            pty_out,
+        }
+    }
+
+    pub fn send_to_agent(&self, agent_id: &str, payload: &Value) -> bool {
+        let sockets = self.sockets.lock().expect("sockets mutex");
+        match sockets.get(agent_id) {
+            Some(entry) => entry.tx.send(Outbound::Text(payload.to_string())).is_ok(),
+            None => false,
+        }
+    }
+
+    pub fn is_connected(&self, agent_id: &str) -> bool {
+        self.sockets
+            .lock()
+            .expect("sockets mutex")
+            .contains_key(agent_id)
+    }
+
+    pub fn next_conn_id(&self) -> u64 {
+        self.next_conn.fetch_add(1, Ordering::SeqCst) + 1
+    }
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+        .into_response()
+}
+
+fn bad_request(error: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
+}
+
+fn ok() -> Response {
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub fn check_bearer(header: Option<&str>, token: &str) -> bool {
+    match header {
+        Some(value) if !token.is_empty() => value == format!("Bearer {token}"),
+        _ => false,
+    }
+}
+
+async fn auth(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+    let header = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    if check_bearer(header, &state.token) {
+        next.run(request).await
+    } else {
+        unauthorized()
+    }
+}
+
+async fn health() -> Response {
+    ok()
+}
+
+#[derive(Deserialize)]
+struct PollQuery {
+    agent: Option<String>,
+}
+
+async fn poll(State(state): State<Arc<AppState>>, Query(query): Query<PollQuery>) -> Response {
+    let Some(agent) = query.agent else {
+        return bad_request("agent-required");
+    };
+    state.registry.touch_agent(&agent);
+    let work = state.registry.wait_for_work(&agent, POLL_HOLD).await;
+    let tasks: Vec<Value> = work
+        .tasks
+        .iter()
+        .filter_map(|id| state.registry.get_task(*id))
+        .map(|task| json!({ "id": task.id, "cmd": task.cmd }))
+        .collect();
+    Json(json!({ "tasks": tasks, "ptyIn": work.pty_in })).into_response()
+}
+
+#[allow(clippy::result_large_err)]
+async fn read_body(body: axum::body::Body, limit: usize) -> Result<Bytes, Response> {
+    axum::body::to_bytes(body, limit)
+        .await
+        .map_err(|_| bad_request("body-too-large"))
+}
+
+async fn result(State(state): State<Arc<AppState>>, body: axum::body::Body) -> Response {
+    let body = match read_body(body, MAX_RESULT_BODY).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+        return bad_request("bad-json");
+    };
+    let Some(agent) = value.get("agent").and_then(Value::as_str) else {
+        return bad_request("agent-required");
+    };
+
+    if value.get("kind").and_then(Value::as_str) == Some("pty-out") {
+        let Some(data) = value.get("data").and_then(Value::as_str) else {
+            return bad_request("data-required");
+        };
+        let Some(bytes) = c2_protocol::b64_decode(data) else {
+            return bad_request("data-required");
+        };
+        let _ = state.pty_out.send((agent.to_string(), bytes));
+        return ok();
+    }
+
+    let Some(task_id) = value.get("task").and_then(Value::as_u64) else {
+        return bad_request("task-required");
+    };
+    let Some(state_name) = value.get("state").and_then(Value::as_str) else {
+        return bad_request("state-invalid");
+    };
+    let Some(task_state) = c2_registry::TaskState::parse(state_name) else {
+        return bad_request("state-invalid");
+    };
+    if !matches!(
+        task_state,
+        c2_registry::TaskState::Done
+            | c2_registry::TaskState::Error
+            | c2_registry::TaskState::Timeout
+    ) {
+        return bad_request("state-invalid");
+    }
+    let exit_code = value.get("exitCode").and_then(Value::as_i64);
+    let output = value.get("output").and_then(Value::as_str).unwrap_or("");
+    state
+        .registry
+        .finish_task(task_id, task_state, exit_code, output);
+    ok()
+}
+
+async fn heartbeat(State(state): State<Arc<AppState>>, body: axum::body::Body) -> Response {
+    let body = match read_body(body, MAX_BODY).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&body) else {
+        return bad_request("bad-json");
+    };
+    if let Some(agent_id) = value.get("agent").and_then(Value::as_str) {
+        if state.registry.get_agent(agent_id).is_none() {
+            let tags = value
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            state.registry.upsert_agent(Agent {
+                id: agent_id.to_string(),
+                host: value
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                user: value
+                    .get("user")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                os: value
+                    .get("os")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                tags,
+                transport: Transport::Poll,
+                last_seen: 0,
+                connected: false,
+            });
+            state.registry.set_transport(agent_id, Transport::Poll);
+        }
+        state.registry.touch_agent(agent_id);
+    }
+    ok()
+}
+
+async fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "not-found" }))).into_response()
+}
+
+async fn ws_upgrade(
+    ws: axum::extract::WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    ws.on_upgrade(move |socket| ws::handle_socket(socket, state))
+}
+
+pub fn app(state: Arc<AppState>) -> Router {
+    let protected = Router::new()
+        .route("/health", get(health))
+        .route("/poll", get(poll))
+        .route("/result", post(result))
+        .route("/heartbeat", post(heartbeat))
+        .route_layer(middleware::from_fn_with_state(state.clone(), auth));
+
+    Router::new()
+        .route("/", get(ws_upgrade))
+        .merge(protected)
+        .fallback(not_found)
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bearer_requires_exact_match() {
+        assert!(check_bearer(Some("Bearer secret"), "secret"));
+        assert!(!check_bearer(Some("Bearer secret"), "other"));
+        assert!(!check_bearer(None, "secret"));
+        assert!(!check_bearer(Some("Bearer "), ""));
+    }
+}

@@ -1,0 +1,219 @@
+//! WebSocket push transport, mirroring `server/ws.js`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket};
+use c2_protocol::{msg, validate};
+use c2_registry::{Agent, TaskState, Transport};
+use futures_util::stream::SplitSink;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
+use tokio::time::{interval, sleep, MissedTickBehavior};
+
+use crate::{AppState, Outbound, SocketEntry};
+
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const PING_EVERY: Duration = Duration::from_secs(15);
+const OFFLINE_AFTER: Duration = Duration::from_secs(45);
+
+pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
+    let (mut sink, mut stream) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
+    let conn_id = state.next_conn_id();
+
+    let mut agent_id: Option<String> = None;
+    let mut hellod = false;
+    let hello_deadline = sleep(HELLO_TIMEOUT);
+    tokio::pin!(hello_deadline);
+    let mut ping = interval(PING_EVERY);
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut alive = true;
+    let mut misses: u64 = 0;
+    let mut work_rx = state.registry.subscribe_work();
+
+    loop {
+        tokio::select! {
+            _ = &mut hello_deadline, if !hellod => break,
+
+            _ = ping.tick(), if hellod => {
+                if !alive {
+                    misses += 1;
+                    if misses * PING_EVERY.as_secs() >= OFFLINE_AFTER.as_secs() {
+                        break;
+                    }
+                } else {
+                    misses = 0;
+                }
+                alive = false;
+                if sink.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+
+            out = rx.recv() => {
+                match out {
+                    Some(Outbound::Text(text)) => {
+                        if sink.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Outbound::Ping) => {
+                        if sink.send(Message::Ping(Bytes::new())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Outbound::Close) | None => break,
+                }
+            }
+
+            received = stream.next() => {
+                let Some(Ok(message)) = received else { break };
+                match message {
+                    Message::Ping(payload) => {
+                        let _ = sink.send(Message::Pong(payload)).await;
+                    }
+                    Message::Pong(_) => {
+                        alive = true;
+                        misses = 0;
+                        if let Some(id) = &agent_id {
+                            state.registry.touch_agent(id);
+                        }
+                    }
+                    Message::Text(text) => {
+                        let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
+                            continue;
+                        };
+                        if validate(&value).is_err() {
+                            continue;
+                        }
+                        match value.get("type").and_then(Value::as_str) {
+                            Some(msg::HELLO) => {
+                                if hellod {
+                                    continue;
+                                }
+                                if value.get("token").and_then(Value::as_str)
+                                    != Some(state.token.as_str())
+                                {
+                                    break;
+                                }
+                                let id = value
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                if id.is_empty() {
+                                    break;
+                                }
+                                let tags = value
+                                    .get("tags")
+                                    .and_then(Value::as_array)
+                                    .map(|items| {
+                                        items
+                                            .iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                state.registry.upsert_agent(Agent {
+                                    id: id.clone(),
+                                    host: value.get("host").and_then(Value::as_str).unwrap_or("").to_string(),
+                                    user: value.get("user").and_then(Value::as_str).unwrap_or("").to_string(),
+                                    os: value.get("os").and_then(Value::as_str).unwrap_or("").to_string(),
+                                    tags,
+                                    transport: Transport::Ws,
+                                    last_seen: 0,
+                                    connected: false,
+                                });
+                                state.registry.set_transport(&id, Transport::Ws);
+                                state.registry.set_connected(&id, true);
+                                state.sockets.lock().expect("sockets mutex").insert(
+                                    id.clone(),
+                                    SocketEntry { conn_id, tx: tx.clone() },
+                                );
+                                agent_id = Some(id.clone());
+                                hellod = true;
+                                drain(&state, &id, &mut sink).await;
+                            }
+                            Some(msg::DONE) => {
+                                let Some(id) = &agent_id else { continue };
+                                let _ = id;
+                                let Some(task_id) = value.get("task").and_then(Value::as_u64) else {
+                                    continue;
+                                };
+                                let task_state = value
+                                    .get("state")
+                                    .and_then(Value::as_str)
+                                    .and_then(TaskState::parse)
+                                    .filter(|state| matches!(state, TaskState::Done | TaskState::Error | TaskState::Timeout))
+                                    .unwrap_or(TaskState::Done);
+                                let exit_code = value.get("exitCode").and_then(Value::as_i64);
+                                let output = value.get("output").and_then(Value::as_str).unwrap_or("");
+                                state.registry.finish_task(task_id, task_state, exit_code, output);
+                            }
+                            Some(msg::PTY_OUT) => {
+                                let Some(id) = &agent_id else { continue };
+                                let Some(data) = value.get("data").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                if let Some(bytes) = c2_protocol::b64_decode(data) {
+                                    let _ = state.pty_out.send((id.clone(), bytes));
+                                }
+                            }
+                            Some(msg::PONG) => {
+                                alive = true;
+                                misses = 0;
+                                if let Some(id) = &agent_id {
+                                    state.registry.touch_agent(id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Message::Binary(_) | Message::Close(_) => break,
+                }
+            }
+
+            work = work_rx.recv() => {
+                match work {
+                    Ok(id) => {
+                        if agent_id.as_deref() == Some(id.as_str()) {
+                            drain(&state, &id, &mut sink).await;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        if let Some(id) = agent_id.clone() {
+                            drain(&state, &id, &mut sink).await;
+                        }
+                    }
+                    Err(RecvError::Closed) => {}
+                }
+            }
+        }
+    }
+
+    if let Some(id) = agent_id {
+        let mut sockets = state.sockets.lock().expect("sockets mutex");
+        let is_current = sockets.get(&id).map(|entry| entry.conn_id) == Some(conn_id);
+        if is_current {
+            sockets.remove(&id);
+            drop(sockets);
+            state.registry.set_connected(&id, false);
+            state.registry.expire_agent_tasks(&id);
+        }
+    }
+    let _ = sink.send(Message::Close(None)).await;
+}
+
+async fn drain(state: &AppState, agent_id: &str, sink: &mut SplitSink<WebSocket, Message>) {
+    while let Some(task) = state.registry.take(agent_id) {
+        let frame = json!({ "type": msg::TASK, "id": task.id, "cmd": task.cmd }).to_string();
+        if sink.send(Message::Text(frame.into())).await.is_err() {
+            return;
+        }
+    }
+}

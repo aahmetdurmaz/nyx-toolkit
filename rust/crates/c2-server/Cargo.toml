@@ -1,0 +1,21 @@
+[package]
+name = "c2-server"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "c2-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+bytes = "1"
+c2-protocol = { path = "../c2-protocol" }
+c2-registry = { path = "../c2-registry" }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }

@@ -1,7 +1,7 @@
 # C2 Framework — Tasarım
 
 Tarih: 2026-11-24 (rev. 2 — PTY kararı)
-Durum: Onay bekliyor
+Durum: Onaylandı ve uygulandı (Node). Rust taşıması: `docs/porting/`.
 
 ## Amaç ve gerekçe
 

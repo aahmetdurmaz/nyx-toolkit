@@ -1,4 +1,5 @@
 node_modules/
+rust/target/
 agent-dist/
 logs/
 *.log

@@ -41,7 +41,7 @@
 
   <!-- Server container -->
   <rect x="300" y="72" width="580" height="700" rx="14" class="container"/>
-  <text x="320" y="100" class="t group">server süreci — Node 24, tek port</text>
+  <text x="320" y="100" class="t group">server süreci — Rust (c2-server), tek port</text>
 
   <rect x="320" y="116" width="220" height="104" rx="10" class="accent"/>
   <text x="336" y="142" class="t boxtitle">CLI</text>
@@ -75,7 +75,7 @@
 
   <!-- Agent container -->
   <rect x="920" y="72" width="320" height="700" rx="14" class="container"/>
-  <text x="940" y="100" class="t group">agent — Node ≥22 · tek klasör</text>
+  <text x="940" y="100" class="t group">agent — Rust (c2-agent) · tek .exe</text>
 
   <rect x="940" y="116" width="280" height="110" rx="10" class="box"/>
   <text x="956" y="142" class="t boxtitle">taşıma</text>
@@ -100,7 +100,7 @@
   <text x="956" y="568" class="t line">raw bayt · pencere boyutu · Ctrl+C</text>
   <text x="956" y="594" class="t small">use oturumu; cd ve TUI durumu korunur</text>
 
-  <text x="940" y="656" class="t small">dağıtım: agent/ klasörünü kopyala → node agent.js</text>
+  <text x="940" y="656" class="t small">dağıtım: c2-agent.exe kopyala → çalıştır</text>
   <text x="940" y="674" class="t small">--server ws://&lt;ip&gt;:8080 --token &lt;t&gt; --id &lt;ad&gt; --tags a,b</text>
 
   <!-- Arrows -->
