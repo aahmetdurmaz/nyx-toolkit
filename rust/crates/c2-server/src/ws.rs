@@ -164,6 +164,11 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                     let _ = state.pty_out.send((id.clone(), bytes));
                                 }
                             }
+                            Some(msg::DL_BEGIN) | Some(msg::DL_CHUNK) | Some(msg::DL_END)
+                            | Some(msg::DL_ERROR) => {
+                                let Some(id) = &agent_id else { continue };
+                                crate::downloads::route_frame(&state, id, &value);
+                            }
                             Some(msg::PONG) => {
                                 alive = true;
                                 misses = 0;
@@ -212,6 +217,11 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 async fn drain(state: &AppState, agent_id: &str, sink: &mut SplitSink<WebSocket, Message>) {
     while let Some(task) = state.registry.take(agent_id) {
         let frame = json!({ "type": msg::TASK, "id": task.id, "cmd": task.cmd }).to_string();
+        if sink.send(Message::Text(frame.into())).await.is_err() {
+            return;
+        }
+    }
+    for frame in state.registry.take_control(agent_id) {
         if sink.send(Message::Text(frame.into())).await.is_err() {
             return;
         }

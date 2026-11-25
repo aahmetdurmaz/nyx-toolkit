@@ -13,6 +13,11 @@ pub struct AuthorizedKeys {
 }
 
 impl AuthorizedKeys {
+    /// No keys: every admin connection is refused (used by tests).
+    pub fn empty() -> Self {
+        Self { keys: Vec::new() }
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("{}: {error}", path.display()))?;

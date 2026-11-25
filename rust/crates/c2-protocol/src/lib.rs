@@ -18,9 +18,15 @@ pub mod msg {
     pub const PTY_CLOSE: &str = "pty-close";
     pub const PING: &str = "ping";
     pub const PONG: &str = "pong";
+    pub const DOWNLOAD: &str = "download";
+    pub const DL_BEGIN: &str = "dl-begin";
+    pub const DL_CHUNK: &str = "dl-chunk";
+    pub const DL_END: &str = "dl-end";
+    pub const DL_ERROR: &str = "dl-error";
 
     pub const ALL: &[&str] = &[
         HELLO, TASK, OUT, DONE, PTY_OPEN, PTY_IN, PTY_OUT, PTY_RESIZE, PTY_CLOSE, PING, PONG,
+        DOWNLOAD, DL_BEGIN, DL_CHUNK, DL_END, DL_ERROR,
     ];
 }
 
@@ -101,6 +107,31 @@ pub fn validate(value: &Value) -> Result<(), ValidationError> {
             }
             if !object.get("rows").is_some_and(is_positive_integer) {
                 return Err(ValidationError("rows-required"));
+            }
+        }
+        msg::DL_BEGIN | msg::DL_CHUNK | msg::DL_END | msg::DL_ERROR => {
+            if !object.get("id").is_some_and(is_positive_integer) {
+                return Err(ValidationError("id-required"));
+            }
+            if kind == msg::DL_CHUNK {
+                if !object.get("seq").is_some_and(is_integer) {
+                    return Err(ValidationError("seq-required"));
+                }
+                if !object
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_base64)
+                {
+                    return Err(ValidationError("data-required"));
+                }
+            }
+        }
+        msg::DOWNLOAD => {
+            if !object.get("id").is_some_and(is_positive_integer) {
+                return Err(ValidationError("id-required"));
+            }
+            if !is_non_empty_str(object.get("path")) {
+                return Err(ValidationError("path-required"));
             }
         }
         _ => {}
@@ -223,6 +254,31 @@ mod tests {
         ] {
             assert!(validate(&json!({ "type": kind })).is_ok(), "{kind}");
         }
+    }
+
+    #[test]
+    fn download_frames_require_id_and_chunk_data() {
+        assert!(validate(&json!({ "type": msg::DOWNLOAD, "id": 1, "path": "C:\\x" })).is_ok());
+        assert_eq!(
+            validate(&json!({ "type": msg::DOWNLOAD, "id": 1 }))
+                .unwrap_err()
+                .0,
+            "path-required"
+        );
+        assert!(validate(&json!({ "type": msg::DL_BEGIN, "id": 2 })).is_ok());
+        assert_eq!(
+            validate(&json!({ "type": msg::DL_CHUNK, "id": 2, "seq": 0 }))
+                .unwrap_err()
+                .0,
+            "data-required"
+        );
+        assert!(validate(&json!({
+            "type": msg::DL_CHUNK,
+            "id": 2,
+            "seq": 0,
+            "data": b64_encode(b"hi"),
+        }))
+        .is_ok());
     }
 
     #[test]

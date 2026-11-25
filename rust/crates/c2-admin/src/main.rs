@@ -36,11 +36,29 @@ pub enum Parsed {
     Empty,
     List,
     Use(String),
-    Run { target: String, cmd: String },
-    All { cmd: String },
-    Tag { tag: String, cmd: String },
+    Run {
+        target: String,
+        cmd: String,
+    },
+    All {
+        cmd: String,
+    },
+    Tag {
+        tag: String,
+        cmd: String,
+    },
     Batch(u64),
-    Directive { name: String, args: Vec<String> },
+    Download {
+        target: String,
+        path: String,
+        opts: Vec<(String, String)>,
+    },
+    Downloads,
+    DownloadStatus(u64),
+    Directive {
+        name: String,
+        args: Vec<String>,
+    },
     Unknown(String),
 }
 
@@ -101,6 +119,21 @@ pub fn parse_command(line: &str) -> Parsed {
             cmd: rest[1..].join(" "),
         },
         "batch" if rest.len() == 1 => Parsed::Batch(rest[0].parse().unwrap_or(0)),
+        "download" if rest.len() >= 2 => Parsed::Download {
+            target: rest[0].clone(),
+            path: rest[1].clone(),
+            opts: rest[2..]
+                .iter()
+                .filter_map(|item| {
+                    item.split_once('=')
+                        .map(|(key, value)| (key.to_string(), value.to_string()))
+                })
+                .collect(),
+        },
+        "downloads" => Parsed::Downloads,
+        "download-status" if rest.len() == 1 => {
+            Parsed::DownloadStatus(rest[0].parse().unwrap_or(0))
+        }
         _ => Parsed::Unknown(trimmed.to_string()),
     }
 }
@@ -248,9 +281,70 @@ fn print_rows(rows: &[Value]) {
     }
 }
 
+fn print_downloads(items: &[Value]) {
+    if items.is_empty() {
+        write_out(b"no downloads\n");
+        return;
+    }
+    write_out(b"id  agent               state      chunks        orig        comp  name\n");
+    for item in items {
+        let id = item.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let agent = item.get("agent").and_then(Value::as_str).unwrap_or("");
+        let state = item.get("state").and_then(Value::as_str).unwrap_or("");
+        let received = item
+            .get("chunksReceived")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total = item.get("chunksTotal").and_then(Value::as_u64).unwrap_or(0);
+        let orig = item
+            .get("originalSize")
+            .and_then(Value::as_u64)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let comp = item
+            .get("compressedSize")
+            .and_then(Value::as_u64)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        let mut line = format!(
+            "{:<3} {:<19} {:<10} {:>5}/{:<5} {:>10} {:>10}  {name}\n",
+            id, agent, state, received, total, orig, comp
+        );
+        if let Some(saved) = item.get("savedPath").and_then(Value::as_str) {
+            line.push_str(&format!("    saved: {saved}\n"));
+        }
+        if let Some(error) = item.get("error").and_then(Value::as_str) {
+            line.push_str(&format!("    error: {error}\n"));
+        }
+        write_out(line.as_bytes());
+    }
+}
+
+fn download_params(opts: &[(String, String)]) -> Value {
+    let mut map = serde_json::Map::new();
+    for (key, value) in opts {
+        let target = match key.as_str() {
+            "chunk" | "chunkSize" => "chunkSize",
+            "interval" | "intervalMs" => "intervalMs",
+            "window" | "windowMs" => "windowMs",
+            "level" | "compressLevel" => "compressLevel",
+            "block" | "compressBlock" => "compressBlock",
+            "delay" | "compressDelayMs" => "compressDelayMs",
+            _ => continue,
+        };
+        if let Ok(number) = value.parse::<u64>() {
+            map.insert(target.to_string(), json!(number));
+        }
+    }
+    Value::Object(map)
+}
+
 fn show_help() {
     write_out(
         b"commands: list | use <n> | run <n> \"<cmd>\" | all \"<cmd>\" | tag <tag> \"<cmd>\" | batch <id>\n\
+          download <n> <path> [chunk=1024 interval=500 window=60000 level=19 block=262144 delay=200]\n\
+          downloads | download-status <id>\n\
 directives: .help .exit .reset <n>\n",
     );
 }
@@ -479,6 +573,27 @@ async fn main() {
                             }
                         }
                     }
+                    Some("admin-download-result") => {
+                        let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+                        let path = value.get("path").and_then(Value::as_str).unwrap_or("");
+                        write_out(format!("download {id} -> {agent}: {path}\n").as_bytes());
+                        prompt(is_tty);
+                    }
+                    Some("admin-downloads-result") => {
+                        let items = value
+                            .get("downloads")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        print_downloads(&items);
+                        prompt(is_tty);
+                    }
+                    Some("admin-download-status-result") => {
+                        let item = value.get("download").cloned();
+                        print_downloads(&item.into_iter().collect::<Vec<Value>>());
+                        prompt(is_tty);
+                    }
                     Some("admin-error") => {
                         let error = value.get("error").and_then(Value::as_str).unwrap_or("error");
                         write_out(format!("error: {error}\n").as_bytes());
@@ -645,6 +760,37 @@ async fn handle_line(
             )
             .await;
         }
+        Parsed::Download { target, path, opts } => match resolve_agent(agents, &target) {
+            Some(agent) => {
+                let mut frame = json!({
+                    "type": "admin-download",
+                    "agent": agent.id,
+                    "path": path,
+                    "request": request,
+                });
+                if let (Some(object), Value::Object(extra)) =
+                    (frame.as_object_mut(), download_params(&opts))
+                {
+                    object.extend(extra);
+                }
+                let _ = send_frame(sink, frame).await;
+            }
+            None => write_out(format!("no such agent: {target}\n").as_bytes()),
+        },
+        Parsed::Downloads => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-downloads", "request": request }),
+            )
+            .await;
+        }
+        Parsed::DownloadStatus(id) => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-download-status", "id": id, "request": request }),
+            )
+            .await;
+        }
         Parsed::Directive { name, args } => match name.as_str() {
             "exit" | "quit" => return true,
             "help" => show_help(),
@@ -709,6 +855,19 @@ mod tests {
             }
         );
         assert_eq!(parse_command("batch 7"), Parsed::Batch(7));
+        assert_eq!(
+            parse_command("download 2 C:\\tmp\\a.txt chunk=64 level=3"),
+            Parsed::Download {
+                target: "2".into(),
+                path: "C:\\tmp\\a.txt".into(),
+                opts: vec![("chunk".into(), "64".into()), ("level".into(), "3".into())],
+            }
+        );
+        assert_eq!(parse_command("downloads"), Parsed::Downloads);
+        assert_eq!(
+            parse_command("download-status 4"),
+            Parsed::DownloadStatus(4)
+        );
     }
 
     #[test]

@@ -17,6 +17,9 @@ struct Args {
     /// Enable the DNS TXT tunnel on this UDP port (0 = ephemeral).
     #[arg(long)]
     dns_port: Option<u16>,
+    /// Where downloaded files are reassembled.
+    #[arg(long, default_value = "downloads")]
+    downloads_dir: PathBuf,
 }
 
 #[tokio::main]
@@ -39,7 +42,11 @@ async fn main() {
         }
     };
 
-    let state = Arc::new(AppState::new(token, admin_keys));
+    let state = Arc::new(AppState::with_downloads(
+        token,
+        admin_keys,
+        args.downloads_dir,
+    ));
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", args.port))
         .await
         .expect("bind");

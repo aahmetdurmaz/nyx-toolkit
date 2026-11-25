@@ -139,6 +139,7 @@ fn start_environment(name: &str, force_poll: bool, token: &str) -> Env {
     let keys_path = dir.join("authorized_keys");
     fs::write(&keys_path, public).expect("write authorized keys");
 
+    let downloads_dir = dir.join("downloads");
     let mut server_cmd = Command::new(rust_bin("c2-server"));
     server_cmd.args([
         "--port",
@@ -147,6 +148,8 @@ fn start_environment(name: &str, force_poll: bool, token: &str) -> Env {
         token,
         "--admin-keys",
         keys_path.to_str().expect("utf8 path"),
+        "--downloads-dir",
+        downloads_dir.to_str().expect("utf8 path"),
     ]);
     let server = Proc::spawn(server_cmd);
 
@@ -274,6 +277,59 @@ fn scenario(name: &str, force_poll: bool) -> (String, Vec<(String, bool)>) {
         "use-detach".into(),
         env.admin.wait("detached from a1", Duration::from_secs(5)),
     ));
+
+    // Download: compressed, chunked, spread over a (zero) window and saved
+    // on the server side.
+    let payload = "DOWNLOAD-MARKER-0123456789\n".repeat(40);
+    let payload_path = env.dir.join("payload.txt");
+    fs::write(&payload_path, payload.as_bytes()).expect("write payload");
+    let saved_path = env.dir.join("downloads").join("a1-payload.txt");
+    env.admin.send(&format!(
+        "download a1 {} chunk=64 interval=0 window=0 level=3 block=1024 delay=0",
+        payload_path.display()
+    ));
+    let download_id = {
+        let mut found = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(rest) = env.admin.text().split("download ").nth(1) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(id) = digits.parse::<u64>() {
+                    found = Some(id);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        found
+    };
+    checks.push(("download-requested".into(), download_id.is_some()));
+
+    let mut downloaded = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok(saved) = fs::read(&saved_path) {
+            downloaded = saved == payload.as_bytes();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    checks.push(("download-reassembled".into(), downloaded));
+
+    if let Some(id) = download_id {
+        let before = env.admin.text().matches("saved: ").count();
+        let mut status_done = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            env.admin.send(&format!("download-status {id}"));
+            if env.admin.text().matches("saved: ").count() > before {
+                status_done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        checks.push(("download-status-done".into(), status_done));
+    }
 
     stop(env);
     (format!("{name} (force_poll={force_poll})"), checks)

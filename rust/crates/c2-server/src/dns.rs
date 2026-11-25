@@ -90,7 +90,9 @@ fn route_frame(state: &AppState, agent: &str, value: &Value) {
                 .registry
                 .finish_task(task, state_name, exit_code, output);
         }
-        _ => {}
+        _ => {
+            crate::downloads::route_frame(state, agent, value);
+        }
     }
     state.registry.touch_agent(agent);
 }
@@ -145,16 +147,21 @@ pub async fn start(state: Arc<AppState>, port: u16) -> std::io::Result<u16> {
                 if !is_dns {
                     continue;
                 }
+                let mut frames: Vec<String> = Vec::new();
                 while let Some(task) = registry.take(&agent) {
-                    let frame =
+                    frames.push(
                         serde_json::json!({ "type": "task", "id": task.id, "cmd": task.cmd })
-                            .to_string();
+                            .to_string(),
+                    );
+                }
+                frames.extend(registry.take_control(&agent));
+                let mut queue = pump.outbound.lock().expect("dns outbound");
+                let entry = queue.entry(agent.clone()).or_default();
+                for frame in frames {
                     let id = format!(
                         "{:08x}",
                         pump.next_frame.fetch_add(1, Ordering::SeqCst) as u32
                     );
-                    let mut queue = pump.outbound.lock().expect("dns outbound");
-                    let entry = queue.entry(agent.clone()).or_default();
                     for line in split_frame(&id, frame.as_bytes(), TXT_CHUNK) {
                         entry.push_back(line);
                     }

@@ -221,6 +221,72 @@ async fn handle_request(
             )
             .await
         }
+        "admin-download" => {
+            let (Some(agent), Some(path)) = (
+                value.get("agent").and_then(Value::as_str),
+                value.get("path").and_then(Value::as_str),
+            ) else {
+                return send(
+                    sink,
+                    json!({ "type": "admin-error", "request": request, "error": "agent-and-path-required" }),
+                )
+                .await;
+            };
+            if state.registry.get_agent(agent).is_none() {
+                return send(
+                    sink,
+                    json!({ "type": "admin-error", "request": request, "error": "no-such-agent" }),
+                )
+                .await;
+            }
+            let params = c2_download::DownloadParams::from_value(value);
+            let info = crate::downloads::request(state, agent, path, params);
+            send(
+                sink,
+                json!({
+                    "type": "admin-download-result",
+                    "request": request,
+                    "id": info.id,
+                    "agent": info.agent,
+                    "path": info.path,
+                }),
+            )
+            .await
+        }
+        "admin-downloads" => {
+            let items: Vec<Value> = state
+                .downloads
+                .list()
+                .into_iter()
+                .map(|info| info.to_value())
+                .collect();
+            send(
+                sink,
+                json!({ "type": "admin-downloads-result", "request": request, "downloads": items }),
+            )
+            .await
+        }
+        "admin-download-status" => {
+            let Some(id) = value.get("id").and_then(Value::as_u64) else {
+                return true;
+            };
+            match state.downloads.get(id) {
+                Some(info) => {
+                    send(
+                        sink,
+                        json!({ "type": "admin-download-status-result", "request": request, "download": info.to_value() }),
+                    )
+                    .await
+                }
+                None => {
+                    send(
+                        sink,
+                        json!({ "type": "admin-error", "request": request, "error": "no-such-download" }),
+                    )
+                    .await
+                }
+            }
+        }
         "admin-attach" => {
             if let Some(agent) = value.get("agent").and_then(Value::as_str) {
                 *attached = Some(agent.to_string());

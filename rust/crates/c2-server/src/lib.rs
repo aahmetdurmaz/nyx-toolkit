@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod admin_auth;
 pub mod dns;
+pub mod downloads;
 pub mod ws;
 
 use std::collections::HashMap;
@@ -44,10 +45,19 @@ pub struct AppState {
     pub sockets: Mutex<HashMap<String, SocketEntry>>,
     pub next_conn: AtomicU64,
     pub pty_out: broadcast::Sender<(String, Vec<u8>)>,
+    pub downloads: Arc<c2_download::DownloadStore>,
 }
 
 impl AppState {
     pub fn new(token: String, admin_keys: Arc<admin_auth::AuthorizedKeys>) -> Self {
+        Self::with_downloads(token, admin_keys, std::path::PathBuf::from("downloads"))
+    }
+
+    pub fn with_downloads(
+        token: String,
+        admin_keys: Arc<admin_auth::AuthorizedKeys>,
+        downloads_dir: std::path::PathBuf,
+    ) -> Self {
         let (pty_out, _) = broadcast::channel(1024);
         Self {
             registry: Arc::new(Registry::new()),
@@ -56,6 +66,7 @@ impl AppState {
             sockets: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(0),
             pty_out,
+            downloads: Arc::new(c2_download::DownloadStore::new(downloads_dir)),
         }
     }
 
@@ -135,7 +146,12 @@ async fn poll(State(state): State<Arc<AppState>>, Query(query): Query<PollQuery>
         .filter_map(|id| state.registry.get_task(*id))
         .map(|task| json!({ "id": task.id, "cmd": task.cmd }))
         .collect();
-    Json(json!({ "tasks": tasks, "ptyIn": work.pty_in })).into_response()
+    let control: Vec<Value> = work
+        .control
+        .iter()
+        .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
+        .collect();
+    Json(json!({ "tasks": tasks, "ptyIn": work.pty_in, "control": control })).into_response()
 }
 
 #[allow(clippy::result_large_err)]
@@ -156,6 +172,10 @@ async fn result(State(state): State<Arc<AppState>>, body: axum::body::Body) -> R
     let Some(agent) = value.get("agent").and_then(Value::as_str) else {
         return bad_request("agent-required");
     };
+
+    if downloads::route_frame(&state, agent, &value) {
+        return ok();
+    }
 
     if value.get("kind").and_then(Value::as_str) == Some("pty-out") {
         let Some(data) = value.get("data").and_then(Value::as_str) else {

@@ -126,6 +126,8 @@ fn dns_tunnel_carries_tasks_and_results() {
             keys_path.to_str().expect("utf8"),
             "--dns-port",
             "0",
+            "--downloads-dir",
+            dir.join("downloads").to_str().expect("utf8"),
         ]);
         command
     });
@@ -220,6 +222,44 @@ fn dns_tunnel_carries_tasks_and_results() {
         }
     }
     checks.push(("dns-result", result_ok));
+
+    // DNS exfiltration: the file is compressed on the agent and shipped in
+    // small chunks, then reassembled by the server.
+    let payload = "DNS-DOWNLOAD-MARKER-42\n".repeat(48);
+    let payload_path = dir.join("dns-payload.txt");
+    fs::write(&payload_path, payload.as_bytes()).expect("write payload");
+    let saved_path = dir.join("downloads").join("a1-dns-payload.txt");
+    admin.send(&format!(
+        "download a1 {} chunk=48 interval=0 window=0 level=3 block=1024 delay=0",
+        payload_path.display()
+    ));
+    let download_id = {
+        let mut found = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(rest) = admin.text().split("download ").nth(1) {
+                let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+                if let Ok(id) = digits.parse::<u64>() {
+                    found = Some(id);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        found
+    };
+    checks.push(("dns-download-requested", download_id.is_some()));
+
+    let mut downloaded = false;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        if let Ok(saved) = fs::read(&saved_path) {
+            downloaded = saved == payload.as_bytes();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    checks.push(("dns-download-reassembled", downloaded));
 
     admin.kill();
     agent.kill();

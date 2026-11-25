@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
 mod dns_client;
+mod download;
 
 #[derive(Parser)]
 struct Args {
@@ -42,6 +43,7 @@ pub(crate) enum Event {
     PtyIn(Vec<u8>),
     Resize { cols: u16, rows: u16 },
     PtyClose,
+    Control(Value),
 }
 
 pub(crate) struct Runtime {
@@ -160,6 +162,9 @@ pub(crate) fn route_incoming(rt: &Runtime, value: &Value) {
         Some(msg::PTY_CLOSE) => {
             let _ = rt.events.send(Event::PtyClose);
         }
+        Some(msg::DOWNLOAD) => {
+            let _ = rt.events.send(Event::Control(value.clone()));
+        }
         _ => {}
     }
 }
@@ -253,6 +258,11 @@ fn start_poll(rt: Arc<Runtime>) -> JoinHandle<()> {
                             }
                         }
                     }
+                    if let Some(items) = value.get("control").and_then(Value::as_array) {
+                        for item in items {
+                            let _ = rt.events.send(Event::Control(item.clone()));
+                        }
+                    }
                 }
             }
         }
@@ -277,7 +287,13 @@ fn translate_outbound(agent_id: &str, value: &Value) -> Value {
             "kind": "pty-out",
             "data": value.get("data").cloned().unwrap_or(Value::Null),
         }),
-        _ => value.clone(),
+        _ => {
+            let mut copy = value.clone();
+            if let Some(object) = copy.as_object_mut() {
+                object.insert("agent".to_string(), json!(agent_id));
+            }
+            copy
+        }
     }
 }
 
@@ -491,6 +507,9 @@ async fn main() {
                     Event::PtyIn(bytes) => pty_write(&rt, &bytes).await,
                     Event::Resize { cols, rows } => pty_resize(&rt, cols, rows).await,
                     Event::PtyClose => pty_close(&rt).await,
+                    Event::Control(value) => {
+                        tokio::spawn(download::handle(rt.clone(), value));
+                    }
                 }
             }
         }
