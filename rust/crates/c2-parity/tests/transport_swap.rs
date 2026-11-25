@@ -182,6 +182,8 @@ fn server_swaps_a_live_agents_transport() {
             dir.join("downloads").to_str().expect("utf8"),
             "--db",
             dir.join("c2.db").to_str().expect("utf8"),
+            "--log-file",
+            dir.join("c2-server.log").to_str().expect("utf8"),
             "--dns-port",
             "0",
             "--gateway-port",

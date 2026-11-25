@@ -46,6 +46,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
         let _ = sink.close().await;
     });
 
+    tracing::info!("admin connection opened");
     let nonce = new_nonce();
     let challenge = json!({
         "type": "admin-challenge",
@@ -84,10 +85,13 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
                                 break;
                             };
                             if !keys.verify(public_key, signature, &nonce) {
+                                tracing::warn!("admin login refused: key not authorized");
                                 let _ = send(&out_tx, json!({ "type": "admin-auth-failed" })).await;
                                 break;
                             }
                             authed = true;
+                            let comment = public_key.split_whitespace().last().unwrap_or("-");
+                            tracing::info!(key = %comment, "admin logged in");
                             if !send(&out_tx, json!({ "type": "admin-auth-ok" })).await {
                                 break;
                             }
@@ -134,6 +138,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
     }
 
     state.unregister_pty_admin(conn_id);
+    tracing::info!(authenticated = authed, "admin connection closed");
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
 }
@@ -187,6 +192,7 @@ fn push_reconfigure(state: &AppState, agent: &str, transport: &str) -> bool {
         "transport": transport,
         "config": config,
     });
+    tracing::info!(agent = %agent, transport = %transport, "transport reconfigure pushed");
     state.registry.enqueue_control(agent, frame.to_string());
     state.registry.get_agent(agent).is_some() && !state.registry.is_agent_offline(agent)
 }
@@ -199,6 +205,7 @@ async fn handle_request(
 ) -> bool {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     let request = value.get("request").cloned().unwrap_or(Value::Null);
+    tracing::debug!(request = %kind, "admin request");
 
     match kind {
         "admin-list" => {
@@ -234,6 +241,7 @@ async fn handle_request(
                 )
                 .await;
             }
+            tracing::debug!(agent = %agent, cmd = %cmd, "command (run)");
             let task = state.registry.create_task(agent, cmd, None, 300_000);
             state.registry.enqueue(agent, task.id);
             state.registry.push_task(agent, task.id);
@@ -267,6 +275,7 @@ async fn handle_request(
                 )
                 .await;
             }
+            tracing::debug!(target = %target, agents = ids.len(), cmd = %cmd, "command (batch)");
             let batch = state.registry.create_batch(&ids, cmd, 300_000);
             send(
                 out,
@@ -460,6 +469,7 @@ async fn handle_request(
         }
         "admin-attach" => {
             if let Some(agent) = value.get("agent").and_then(Value::as_str) {
+                tracing::info!(agent = %agent, "operator attached (use)");
                 *attached = Some(agent.to_string());
             }
             let transport = value
@@ -486,6 +496,9 @@ async fn handle_request(
             .await
         }
         "admin-detach" => {
+            if let Some(agent) = attached.as_deref() {
+                tracing::info!(agent = %agent, "operator detached");
+            }
             *attached = None;
             send(
                 out,

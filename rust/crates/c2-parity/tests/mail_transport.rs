@@ -159,6 +159,8 @@ fn scenario(kind: &str) -> Vec<(&'static str, bool)> {
             dir.join("downloads").to_str().expect("utf8"),
             "--db",
             dir.join("c2.db").to_str().expect("utf8"),
+            "--log-file",
+            dir.join("c2-server.log").to_str().expect("utf8"),
             "--mail-smtp",
             &smtp,
             "--mail-read",

@@ -15,7 +15,7 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String) {
     let socket = match UdpSocket::bind("0.0.0.0:0").await {
         Ok(socket) => Arc::new(socket),
         Err(error) => {
-            eprintln!("dns bind: {error}");
+            tracing::error!(error = %error, "dns bind failed");
             std::process::exit(1);
         }
     };
@@ -42,7 +42,7 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String) {
         let query_id = rand::random::<u16>();
         let packet = build_query(query_id, &name);
         if let Err(error) = socket.send_to(&packet, server.as_str()).await {
-            eprintln!("[dns-poll] send failed to {server}: {error}");
+            tracing::debug!(server = %server, error = %error, "dns poll send failed");
         }
 
         let mut buffer = [0u8; 4096];

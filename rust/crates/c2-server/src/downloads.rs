@@ -13,6 +13,7 @@ use crate::AppState;
 /// Creates a job and queues the control frame for the agent.
 pub fn request(state: &AppState, agent: &str, path: &str, params: DownloadParams) -> DownloadInfo {
     let info = state.downloads.create(agent, path);
+    tracing::info!(agent = %agent, download = info.id, path = %path, "download requested");
     let frame = json!({
         "type": "download",
         "id": info.id,
@@ -29,8 +30,22 @@ pub fn request(state: &AppState, agent: &str, path: &str, params: DownloadParams
 }
 
 fn finalize_later(store: Arc<c2_download::DownloadStore>, id: u64) {
-    tokio::task::spawn_blocking(move || {
-        let _ = store.finalize(id);
+    tokio::task::spawn_blocking(move || match store.finalize(id) {
+        // Duplicate triggers (last chunk plus dl-end) also return Ok; only the
+        // pass that actually wrote the file is worth a line.
+        Ok(info) if info.state == c2_download::DownloadState::Done => {
+            if info.saved_path.is_some() {
+                tracing::info!(
+                    download = id,
+                    agent = %info.agent,
+                    bytes = ?info.original_size,
+                    saved = ?info.saved_path,
+                    "download finished"
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(download = id, error = %error, "download failed"),
     });
 }
 

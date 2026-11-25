@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub mod dns_client;
 pub mod download;
+pub mod logging;
 pub mod mail_client;
 pub mod outbox;
 pub mod shell_batch;
@@ -57,6 +58,9 @@ pub struct AgentArgs {
     /// Sunucunun posta adresi (agent buraya gönderir)
     #[arg(long)]
     mail_server_address: Option<String>,
+    /// Kendi terminalinde ayrintili log goster (diske asla yazmaz).
+    #[arg(long)]
+    debug: bool,
 }
 
 pub(crate) enum Event {
@@ -579,7 +583,7 @@ async fn provision_loop(gateway: &str, hello: &Value) -> Value {
         match result {
             Ok(config) => return config,
             Err(error) => {
-                eprintln!("provision: {error} (5 sn sonra tekrar)");
+                tracing::warn!(error = %error, "provision failed, retrying in 5s");
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => std::process::exit(0),
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -633,6 +637,7 @@ async fn try_provision(gateway: &str, hello: &Value) -> Result<Value, String> {
 }
 
 pub async fn run(args: AgentArgs) {
+    crate::logging::init(args.debug || std::env::var("C2_DEBUG").ok().as_deref() == Some("1"));
     let token = args
         .token
         .clone()
@@ -669,7 +674,7 @@ pub async fn run(args: AgentArgs) {
             match resolved_from_config(&config, &mut hello) {
                 Ok(resolved) => resolved,
                 Err(error) => {
-                    eprintln!("provision: {error}");
+                    tracing::error!(error = %error, "provision config rejected");
                     std::process::exit(1);
                 }
             }
@@ -820,21 +825,18 @@ pub async fn run(args: AgentArgs) {
                                     // channel that discards its output.
                                     if let Some(mut shell) = rt.pty.lock().await.take() {
                                         shell.kill();
-                                        eprintln!(
-                                            "-- transport switched to {}; PTY session closed --",
-                                            next.transport
+                                        tracing::info!(
+                                            transport = %next.transport,
+                                            "PTY session closed (transport cannot carry it)"
                                         );
                                     }
                                 }
-                                eprintln!(
-                                    "-- transport switched to {} by server --",
-                                    next.transport
-                                );
+                                                    tracing::info!(transport = %next.transport, "transport switched");
                                 resolved = next;
                                 start_transport(&rt, &resolved, epoch, &mut handles);
                             }
                             Err(error) => {
-                                eprintln!("reconfigure: {error}");
+                                tracing::error!(error = %error, "reconfigure rejected");
                             }
                         }
                     }

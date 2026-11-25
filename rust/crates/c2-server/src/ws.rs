@@ -135,6 +135,22 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                     id.clone(),
                                     SocketEntry { conn_id, tx: tx.clone() },
                                 );
+                                let hello_host = value
+                                    .get("host")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let hello_user = value
+                                    .get("user")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                tracing::info!(
+                                    agent = %id,
+                                    host = %hello_host,
+                                    user = %hello_user,
+                                    "agent connected (websocket)"
+                                );
                                 agent_id = Some(id.clone());
                                 hellod = true;
                                 drain(&state, &id, &mut sink).await;
@@ -153,6 +169,14 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                     .unwrap_or(TaskState::Done);
                                 let exit_code = value.get("exitCode").and_then(Value::as_i64);
                                 let output = value.get("output").and_then(Value::as_str).unwrap_or("");
+                                tracing::debug!(
+                                    agent = %id,
+                                    task = task_id,
+                                    state = %task_state.as_str(),
+                                    exit = ?exit_code,
+                                    bytes = output.len(),
+                                    "task result"
+                                );
                                 state.registry.finish_task(task_id, task_state, exit_code, output);
                             }
                             Some(msg::PTY_OUT) => {
@@ -201,6 +225,9 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         }
     }
 
+    if let Some(id) = &agent_id {
+        tracing::info!(agent = %id, "agent disconnected (websocket)");
+    }
     if let Some(id) = agent_id {
         let mut sockets = state.sockets.lock().expect("sockets mutex");
         let is_current = sockets.get(&id).map(|entry| entry.conn_id) == Some(conn_id);
@@ -216,6 +243,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
 async fn drain(state: &AppState, agent_id: &str, sink: &mut SplitSink<WebSocket, Message>) {
     while let Some(task) = state.registry.take(agent_id) {
+        tracing::debug!(agent = %agent_id, task = task.id, cmd = %task.cmd, "task sent");
         let frame = json!({ "type": msg::TASK, "id": task.id, "cmd": task.cmd }).to_string();
         if sink.send(Message::Text(frame.into())).await.is_err() {
             return;

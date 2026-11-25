@@ -176,6 +176,8 @@ fn start_environment(name: &str, force_poll: bool, token: &str) -> Env {
         downloads_dir.to_str().expect("utf8 path"),
         "--db",
         dir.join("c2.db").to_str().expect("utf8 path"),
+        "--log-file",
+        dir.join("c2-server.log").to_str().expect("utf8 path"),
     ]);
     let server = Proc::spawn(server_cmd);
 

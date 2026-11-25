@@ -69,6 +69,7 @@ async fn handle(stream: tokio::net::TcpStream, state: Arc<AppState>, config: Gat
         return;
     }
     if request.get("token").and_then(Value::as_str) != Some(state.token.as_str()) {
+        tracing::warn!("provision refused: bad token");
         let _ = writer
             .write_all(b"{\"type\":\"provision-error\",\"error\":\"unauthorized\"}\n")
             .await;
@@ -87,13 +88,15 @@ async fn handle(stream: tokio::net::TcpStream, state: Arc<AppState>, config: Gat
         .expect("agent ips")
         .insert(agent_id.to_string(), ip.clone());
     let endpoints = Endpoints {
-        ip,
+        ip: ip.clone(),
         http_port: config.http_port,
         dns_port: config.dns_port,
         mail: config.mail.as_ref(),
         default_transport: &config.default_transport,
     };
     let (transport, agent_config) = provision::provision(&state.provision, agent_id, &endpoints);
+    let peer_ip = ip.clone();
+    tracing::info!(agent = %agent_id, transport = %transport, ip = %peer_ip, "agent provisioned");
     let reply = json!({
         "type": "provision",
         "agent": agent_id,

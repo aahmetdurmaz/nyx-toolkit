@@ -5,6 +5,7 @@ pub mod admin_auth;
 pub mod dns;
 pub mod downloads;
 pub mod gateway;
+pub mod logging;
 pub mod mail;
 pub mod provision;
 pub mod run;
@@ -242,6 +243,15 @@ async fn poll(State(state): State<Arc<AppState>>, Query(query): Query<PollQuery>
     };
     state.registry.touch_agent(&agent);
     let work = state.registry.wait_for_work(&agent, POLL_HOLD).await;
+    if !work.is_empty() {
+        tracing::debug!(
+            agent = %agent,
+            tasks = work.tasks.len(),
+            pty = work.pty_in.len(),
+            control = work.control.len(),
+            "poll delivered work"
+        );
+    }
     let tasks: Vec<Value> = work
         .tasks
         .iter()
@@ -309,6 +319,14 @@ async fn result(State(state): State<Arc<AppState>>, body: axum::body::Body) -> R
     }
     let exit_code = value.get("exitCode").and_then(Value::as_i64);
     let output = value.get("output").and_then(Value::as_str).unwrap_or("");
+    tracing::debug!(
+        agent = %agent,
+        task = task_id,
+        state = %task_state.as_str(),
+        exit = ?exit_code,
+        bytes = output.len(),
+        "task result"
+    );
     state
         .registry
         .finish_task(task_id, task_state, exit_code, output);

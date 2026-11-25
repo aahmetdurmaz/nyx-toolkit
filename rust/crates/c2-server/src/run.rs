@@ -48,6 +48,12 @@ pub struct ServeArgs {
     /// Transport handed to agents that have no provisioning record yet.
     #[arg(long, default_value = "ws")]
     default_transport: String,
+    /// Log every command and frame, not just connections and sessions.
+    #[arg(long)]
+    debug: bool,
+    /// Plain text log file (same events as the terminal output).
+    #[arg(long, default_value = "c2-server.log")]
+    log_file: PathBuf,
 }
 
 pub async fn run(args: ServeArgs) {
@@ -68,6 +74,16 @@ pub async fn run(args: ServeArgs) {
         }
     };
 
+    let debug_enabled = args.debug || std::env::var("C2_DEBUG").ok().as_deref() == Some("1");
+    let _log_guard = crate::logging::init(debug_enabled, &args.log_file);
+    tracing::info!(
+        db = %args.db.display(),
+        downloads = %args.downloads_dir.display(),
+        log = %args.log_file.display(),
+        debug = debug_enabled,
+        "c2-server starting"
+    );
+
     let state = Arc::new(AppState::with_downloads(
         token,
         admin_keys,
@@ -79,12 +95,14 @@ pub async fn run(args: ServeArgs) {
         .expect("bind");
     let port = listener.local_addr().expect("local addr").port();
     println!("listening on {port}");
+    tracing::info!(port, "http/websocket listener up");
 
     let mut dns_bound: Option<u16> = None;
     match crate::dns::start(state.clone(), args.dns_port).await {
         Ok(port) => {
             dns_bound = Some(port);
             println!("dns listening on {port}");
+            tracing::info!(port, "dns tunnel listener up");
         }
         Err(error) => {
             // A port already in use must not take the whole daemon down:
@@ -112,6 +130,7 @@ pub async fn run(args: ServeArgs) {
             }
         };
         crate::mail::start(state.clone(), config, address.clone()).await;
+        tracing::info!(smtp = %smtp, read = %read, address = %address, "mail transport up");
         let is_imap = read.starts_with("imap://");
         let is_pop = read.starts_with("pop://");
         mail_spec = Some(crate::provision::MailSpec {
@@ -137,12 +156,22 @@ pub async fn run(args: ServeArgs) {
         http_port: port,
         dns_port: dns_bound,
         mail: mail_spec,
-        default_transport: args.default_transport,
+        default_transport: args.default_transport.clone(),
     };
     *state.gateway_config.lock().expect("gateway config") = Some(gateway_config.clone());
 
+    let mut gateway_bound = gateway_port;
     match crate::gateway::start(state.clone(), gateway_port, gateway_config).await {
-        Ok(bound) => println!("gateway listening on {bound}"),
+        Ok(bound) => {
+            gateway_bound = bound;
+            println!("gateway listening on {bound}");
+            let default_transport = args.default_transport.clone();
+            tracing::info!(
+                port = bound,
+                default_transport = %default_transport,
+                "provisioning gateway up"
+            );
+        }
         Err(error) => {
             eprintln!("gateway bind on {gateway_port}: {error} (provisioning disabled)");
         }
@@ -158,6 +187,7 @@ pub async fn run(args: ServeArgs) {
             .await;
     });
 
+    tracing::info!("ready: ws/poll on {port}, gateway on {gateway_bound}");
     println!("stop with Ctrl+C or by typing exit");
     let mut stdin_open = true;
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
@@ -177,6 +207,7 @@ pub async fn run(args: ServeArgs) {
         }
     }
 
+    tracing::info!("shutting down");
     let _ = shutdown_tx.send(());
     // Live websocket agents and long-poll waiters would keep graceful
     // shutdown open; give it a moment, then leave.
