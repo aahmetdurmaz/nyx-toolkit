@@ -15,9 +15,9 @@ struct Args {
     /// OpenSSH public keys allowed to connect as admin (`authorized_keys`).
     #[arg(long)]
     admin_keys: PathBuf,
-    /// Enable the DNS TXT tunnel on this UDP port (0 = ephemeral).
-    #[arg(long)]
-    dns_port: Option<u16>,
+    /// DNS TXT tunnel UDP port; on by default (0 = ephemeral).
+    #[arg(long, default_value_t = 5353)]
+    dns_port: u16,
     /// Where downloaded files are reassembled.
     #[arg(long, default_value = "downloads")]
     downloads_dir: PathBuf,
@@ -67,13 +67,12 @@ async fn main() {
     let port = listener.local_addr().expect("local addr").port();
     println!("listening on {port}");
 
-    if let Some(dns_port) = args.dns_port {
-        match c2_server::dns::start(state.clone(), dns_port).await {
-            Ok(port) => println!("dns listening on {port}"),
-            Err(error) => {
-                eprintln!("dns bind: {error}");
-                std::process::exit(1);
-            }
+    match c2_server::dns::start(state.clone(), args.dns_port).await {
+        Ok(port) => println!("dns listening on {port}"),
+        Err(error) => {
+            // A port already in use must not take the whole daemon down:
+            // ws/http/mail keep working without the DNS path.
+            eprintln!("dns bind on {}: {error} (dns disabled)", args.dns_port);
         }
     }
 
