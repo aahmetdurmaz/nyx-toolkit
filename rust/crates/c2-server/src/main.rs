@@ -14,6 +14,9 @@ struct Args {
     /// OpenSSH public keys allowed to connect as admin (`authorized_keys`).
     #[arg(long)]
     admin_keys: PathBuf,
+    /// Enable the DNS TXT tunnel on this UDP port (0 = ephemeral).
+    #[arg(long)]
+    dns_port: Option<u16>,
 }
 
 #[tokio::main]
@@ -42,6 +45,16 @@ async fn main() {
         .expect("bind");
     let port = listener.local_addr().expect("local addr").port();
     println!("listening on {port}");
+
+    if let Some(dns_port) = args.dns_port {
+        match c2_server::dns::start(state.clone(), dns_port).await {
+            Ok(port) => println!("dns listening on {port}"),
+            Err(error) => {
+                eprintln!("dns bind: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let router = app(state);

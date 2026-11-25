@@ -16,6 +16,8 @@ pub enum Transport {
     Unknown,
     Ws,
     Poll,
+    Dns,
+    Mail,
 }
 
 impl Transport {
@@ -24,6 +26,8 @@ impl Transport {
             Transport::Unknown => "unknown",
             Transport::Ws => "ws",
             Transport::Poll => "poll",
+            Transport::Dns => "dns",
+            Transport::Mail => "mail",
         }
     }
 }

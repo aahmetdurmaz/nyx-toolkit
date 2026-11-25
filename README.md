@@ -60,6 +60,11 @@ c2-admin.exe --server ws://<server-ip>:8080 --identity $HOME\.ssh\c2_admin
 `--admin-keys` verilmezse/boşsa sunucu başlamaz. Dosya satır başına bir
 açık anahtar içerir; yalnızca ed25519 desteklenir.
 
+Taşımalar: varsayılan `ws` (kopmada otomatik HTTP long-poll). DNS tüneli
+için sunucuda `--dns-port 5353`, agent'ta
+`--transport dns --dns-server <server-ip>:5353`. Ayrıntı:
+[docs/transports.md](docs/transports.md).
+
 ## Komutlar
 
 ```

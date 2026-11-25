@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod admin_auth;
+pub mod dns;
 pub mod ws;
 
 use std::collections::HashMap;

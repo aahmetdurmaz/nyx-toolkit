@@ -215,7 +215,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "c2-dns",
  "c2-protocol",
+ "c2-transport",
  "clap",
  "futures-util",
  "portable-pty",
@@ -225,6 +227,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "c2-dns"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
 ]
 
 [[package]]
@@ -257,8 +266,10 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "c2-dns",
  "c2-protocol",
  "c2-registry",
+ "c2-transport",
  "clap",
  "crossterm",
  "ed25519-dalek",

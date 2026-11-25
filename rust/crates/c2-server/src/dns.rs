@@ -1,0 +1,207 @@
+//! DNS TXT tunnel ingress: agents push frames in query names and poll for
+//! queued frames in TXT answers. v1 carries tasks/results only (no PTY).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use c2_dns::{build_response, parse_poll_name, parse_query, parse_send_name};
+use c2_registry::{Agent, Transport};
+use c2_transport::split_frame;
+use serde_json::Value;
+use tokio::net::UdpSocket;
+
+use crate::AppState;
+
+const MAX_FRAME_CHUNKS: usize = 64;
+const POLL_BATCH: usize = 5;
+const TXT_CHUNK: usize = 150;
+
+type InboundMap = HashMap<(String, String), (usize, Vec<Option<Vec<u8>>>)>;
+
+#[derive(Default)]
+struct Shared {
+    outbound: Mutex<HashMap<String, VecDeque<String>>>,
+    inbound: Mutex<InboundMap>,
+    next_frame: AtomicU64,
+}
+
+fn route_frame(state: &AppState, agent: &str, value: &Value) {
+    match value.get("type").and_then(Value::as_str) {
+        Some("hello") => {
+            if value.get("token").and_then(Value::as_str) != Some(state.token.as_str()) {
+                return;
+            }
+            let tags = value
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            state.registry.upsert_agent(Agent {
+                id: agent.to_string(),
+                host: value
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                user: value
+                    .get("user")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                os: value
+                    .get("os")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                tags,
+                transport: Transport::Dns,
+                last_seen: 0,
+                connected: false,
+            });
+            state.registry.set_transport(agent, Transport::Dns);
+        }
+        Some("done") => {
+            let Some(task) = value.get("task").and_then(Value::as_u64) else {
+                return;
+            };
+            let state_name = value
+                .get("state")
+                .and_then(Value::as_str)
+                .and_then(c2_registry::TaskState::parse)
+                .filter(|state| {
+                    matches!(
+                        state,
+                        c2_registry::TaskState::Done
+                            | c2_registry::TaskState::Error
+                            | c2_registry::TaskState::Timeout
+                    )
+                })
+                .unwrap_or(c2_registry::TaskState::Done);
+            let exit_code = value.get("exitCode").and_then(Value::as_i64);
+            let output = value.get("output").and_then(Value::as_str).unwrap_or("");
+            state
+                .registry
+                .finish_task(task, state_name, exit_code, output);
+        }
+        _ => {}
+    }
+    state.registry.touch_agent(agent);
+}
+
+fn accept_fragment(shared: &Shared, state: &AppState, fragment: c2_dns::SendFragment) {
+    let mut inbound = shared.inbound.lock().expect("dns inbound");
+    let key = (fragment.agent.clone(), fragment.frame_id.clone());
+    if fragment.total == 0 || fragment.total > MAX_FRAME_CHUNKS {
+        inbound.remove(&key);
+        return;
+    }
+    let entry = inbound
+        .entry(key.clone())
+        .or_insert_with(|| (fragment.total, vec![None; fragment.total]));
+    if entry.0 != fragment.total {
+        entry.0 = fragment.total;
+        entry.1 = vec![None; fragment.total];
+    }
+    if let Some(slot) = entry.1.get_mut(fragment.seq) {
+        *slot = Some(fragment.chunk);
+    }
+    if entry.1.iter().any(Option::is_none) {
+        return;
+    }
+    let parts = std::mem::take(&mut entry.1);
+    inbound.remove(&key);
+    drop(inbound);
+    let mut payload = Vec::new();
+    for bytes in parts.into_iter().flatten() {
+        payload.extend_from_slice(&bytes);
+    }
+    if let Ok(value) = serde_json::from_slice::<Value>(&payload) {
+        route_frame(state, &fragment.agent, &value);
+    }
+}
+
+pub async fn start(state: Arc<AppState>, port: u16) -> std::io::Result<u16> {
+    let socket = Arc::new(UdpSocket::bind(("0.0.0.0", port)).await?);
+    let local_port = socket.local_addr()?.port();
+    let shared = Arc::new(Shared::default());
+
+    {
+        let registry = state.registry.clone();
+        let pump = shared.clone();
+        tokio::spawn(async move {
+            let mut work = registry.subscribe_work();
+            while let Ok(agent) = work.recv().await {
+                let is_dns = registry
+                    .get_agent(&agent)
+                    .map(|value| value.transport == Transport::Dns)
+                    .unwrap_or(false);
+                if !is_dns {
+                    continue;
+                }
+                while let Some(task) = registry.take(&agent) {
+                    let frame =
+                        serde_json::json!({ "type": "task", "id": task.id, "cmd": task.cmd })
+                            .to_string();
+                    let id = format!(
+                        "{:08x}",
+                        pump.next_frame.fetch_add(1, Ordering::SeqCst) as u32
+                    );
+                    let mut queue = pump.outbound.lock().expect("dns outbound");
+                    let entry = queue.entry(agent.clone()).or_default();
+                    for line in split_frame(&id, frame.as_bytes(), TXT_CHUNK) {
+                        entry.push_back(line);
+                    }
+                }
+            }
+        });
+    }
+
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 1500];
+        loop {
+            let (size, peer) = match socket.recv_from(&mut buffer).await {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let Some(query) = parse_query(&buffer[..size]) else {
+                continue;
+            };
+            if let Some(fragment) = parse_send_name(&query.name) {
+                accept_fragment(&shared, &state, fragment);
+                let reply = build_response(query.id, &query.name, &["ok"]);
+                let _ = socket.send_to(&reply, peer).await;
+                continue;
+            }
+            if let Some(agent) = parse_poll_name(&query.name) {
+                state.registry.touch_agent(&agent);
+                let mut lines = Vec::new();
+                {
+                    let mut outbound = shared.outbound.lock().expect("dns outbound");
+                    if let Some(queue) = outbound.get_mut(&agent) {
+                        while lines.len() < POLL_BATCH {
+                            match queue.pop_front() {
+                                Some(line) => lines.push(line),
+                                None => break,
+                            }
+                        }
+                    }
+                }
+                let texts: Vec<&str> = lines.iter().map(String::as_str).collect();
+                let reply = build_response(query.id, &query.name, &texts);
+                let _ = socket.send_to(&reply, peer).await;
+                continue;
+            }
+            let reply = build_response(query.id, &query.name, &[]);
+            let _ = socket.send_to(&reply, peer).await;
+        }
+    });
+
+    Ok(local_port)
+}
