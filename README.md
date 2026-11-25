@@ -58,6 +58,8 @@ Canlı oturumda yazdığın her şey karşı tarafa gider (Ctrl+C dahil);
 çıkmak için Ctrl+]. Terminal TTY değilse (ör. betikle besleniyorsa)
 oturum satır bazında çalışır ve `.exit` ile ayrılır.
 
+Mimari çizim: [docs/architecture.svg](docs/architecture.svg) (tarayıcıda açılır).
+
 ## Bilinen sınırlar
 
 - Yalnızca Windows hedefler (v1).
