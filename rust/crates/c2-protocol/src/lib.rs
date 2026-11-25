@@ -23,10 +23,26 @@ pub mod msg {
     pub const DL_CHUNK: &str = "dl-chunk";
     pub const DL_END: &str = "dl-end";
     pub const DL_ERROR: &str = "dl-error";
+    pub const RECONFIGURE: &str = "reconfigure";
 
     pub const ALL: &[&str] = &[
-        HELLO, TASK, OUT, DONE, PTY_OPEN, PTY_IN, PTY_OUT, PTY_RESIZE, PTY_CLOSE, PING, PONG,
-        DOWNLOAD, DL_BEGIN, DL_CHUNK, DL_END, DL_ERROR,
+        HELLO,
+        TASK,
+        OUT,
+        DONE,
+        PTY_OPEN,
+        PTY_IN,
+        PTY_OUT,
+        PTY_RESIZE,
+        PTY_CLOSE,
+        PING,
+        PONG,
+        DOWNLOAD,
+        DL_BEGIN,
+        DL_CHUNK,
+        DL_END,
+        DL_ERROR,
+        RECONFIGURE,
     ];
 }
 

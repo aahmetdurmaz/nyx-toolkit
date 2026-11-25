@@ -27,9 +27,12 @@ fn rust_bin(name: &str) -> PathBuf {
 }
 
 fn bin_command(role: &str) -> Command {
-    let mut command = Command::new(rust_bin("c2"));
-    command.arg(role);
-    command
+    let name = match role {
+        "server" => "c2-server",
+        "agent" => "c2-agent",
+        _ => "c2-admin",
+    };
+    Command::new(rust_bin(name))
 }
 
 struct Proc {

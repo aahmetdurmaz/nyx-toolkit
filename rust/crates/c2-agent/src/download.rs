@@ -27,7 +27,10 @@ pub(crate) async fn handle(rt: Arc<Runtime>, request: Value) {
         return;
     };
     let mut params = DownloadParams::from_value(&request);
-    params.chunk_size = params.chunk_size.min(rt.download_cap).max(16);
+    params.chunk_size = params
+        .chunk_size
+        .min(rt.download_cap.load(std::sync::atomic::Ordering::SeqCst))
+        .max(16);
 
     let prepared = tokio::task::spawn_blocking(move || {
         c2_download::prepare(std::path::Path::new(&path), &params)

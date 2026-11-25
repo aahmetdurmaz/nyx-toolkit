@@ -661,12 +661,17 @@ pub async fn run(args: AdminArgs) {
                             .get("transport")
                             .and_then(Value::as_str)
                             .unwrap_or("");
+                        let pushed = value
+                            .get("pushed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let note = if pushed {
+                            "pushed to the live agent"
+                        } else {
+                            "stored; applies on the next gateway connect"
+                        };
                         write_out(
-                            format!(
-                                "provisioned {agent} -> {transport} (applies on the next gateway connect)
-        "
-                            )
-                            .as_bytes(),
+                            format!("provisioned {agent} -> {transport} ({note})\n").as_bytes(),
                         );
                         prompt(is_tty);
                     }

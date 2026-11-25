@@ -92,16 +92,6 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         }
                         match value.get("type").and_then(Value::as_str) {
                             Some(msg::HELLO) => {
-                                if std::env::var("C2_WS_DEBUG").is_ok() {
-                                    eprintln!(
-                                        "[ws {}] hello {}",
-                                        std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map(|value| value.as_millis())
-                                            .unwrap_or(0),
-                                        value
-                                    );
-                                }
                                 if hellod {
                                     continue;
                                 }

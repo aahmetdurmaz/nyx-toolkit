@@ -59,6 +59,10 @@ pub struct AppState {
     pub pty_admins: Mutex<HashMap<u64, PtyAdmin>>,
     pub downloads: Arc<c2_download::DownloadStore>,
     pub provision: Arc<provision::ProvisionStore>,
+    /// Address each agent last reached the provisioning gateway on.
+    pub agent_ips: Mutex<HashMap<String, String>>,
+    /// Endpoints handed out during provisioning (set once at startup).
+    pub gateway_config: Mutex<Option<gateway::GatewayConfig>>,
 }
 
 impl AppState {
@@ -88,6 +92,8 @@ impl AppState {
             pty_admins: Mutex::new(HashMap::new()),
             downloads: Arc::new(c2_download::DownloadStore::new(downloads_dir)),
             provision: Arc::new(provision),
+            agent_ips: Mutex::new(HashMap::new()),
+            gateway_config: Mutex::new(None),
         }
     }
 
@@ -308,6 +314,8 @@ async fn heartbeat(State(state): State<Arc<AppState>>, body: axum::body::Body) -
             state.registry.set_transport(agent_id, Transport::Poll);
         }
         state.registry.touch_agent(agent_id);
+        // A heartbeat only ever comes from the pull transport.
+        state.registry.set_transport(agent_id, Transport::Poll);
     }
     ok()
 }

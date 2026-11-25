@@ -15,13 +15,6 @@ use crate::AppState;
 const MAX_REQUEST: u64 = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_millis())
-        .unwrap_or(0)
-}
-
 #[derive(Clone)]
 pub struct GatewayConfig {
     pub http_port: u16,
@@ -52,9 +45,6 @@ pub async fn start(state: Arc<AppState>, port: u16, config: GatewayConfig) -> st
 
 async fn handle(stream: tokio::net::TcpStream, state: Arc<AppState>, config: GatewayConfig) {
     // The address the agent actually reached (not the wildcard bind address).
-    if std::env::var("C2_GATEWAY_DEBUG").is_ok() {
-        eprintln!("[gw {}] connection", now_ms());
-    }
     let ip = stream
         .local_addr()
         .map(|addr| addr.ip().to_string())
@@ -91,6 +81,11 @@ async fn handle(stream: tokio::net::TcpStream, state: Arc<AppState>, config: Gat
         return;
     };
 
+    state
+        .agent_ips
+        .lock()
+        .expect("agent ips")
+        .insert(agent_id.to_string(), ip.clone());
     let endpoints = Endpoints {
         ip,
         http_port: config.http_port,
@@ -98,9 +93,6 @@ async fn handle(stream: tokio::net::TcpStream, state: Arc<AppState>, config: Gat
         mail: config.mail.as_ref(),
         default_transport: &config.default_transport,
     };
-    if std::env::var("C2_GATEWAY_DEBUG").is_ok() {
-        eprintln!("[gw {}] provision {agent_id}", now_ms());
-    }
     let (transport, agent_config) = provision::provision(&state.provision, agent_id, &endpoints);
     let reply = json!({
         "type": "provision",

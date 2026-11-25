@@ -125,6 +125,53 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
 }
 
+/// Sends the new transport to a live agent: the config is rebuilt from the
+/// current server endpoints and delivered over whatever channel the agent is
+/// already using. Returns false when the agent is not currently reachable
+/// (the change then applies on its next gateway connection).
+fn push_reconfigure(state: &AppState, agent: &str, transport: &str) -> bool {
+    let gateway = state.gateway_config.lock().expect("gateway config").clone();
+    let Some(gateway) = gateway else {
+        return false;
+    };
+    let ip = state
+        .agent_ips
+        .lock()
+        .expect("agent ips")
+        .get(agent)
+        .cloned()
+        .or_else(|| {
+            state
+                .provision
+                .get(agent)
+                .and_then(|row| row.config)
+                .and_then(|config| {
+                    config
+                        .get("wsUrl")
+                        .and_then(Value::as_str)
+                        .and_then(|url| url.rsplit_once(':').map(|(host, _)| host.to_string()))
+                        .map(|host| host.trim_start_matches("ws://").to_string())
+                })
+        })
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let endpoints = crate::provision::Endpoints {
+        ip,
+        http_port: gateway.http_port,
+        dns_port: gateway.dns_port,
+        mail: gateway.mail.as_ref(),
+        default_transport: &gateway.default_transport,
+    };
+    let (transport, config) = crate::provision::build_config(agent, transport, &endpoints);
+    let _ = state.provision.save_config(agent, &transport, &config);
+    let frame = json!({
+        "type": c2_protocol::msg::RECONFIGURE,
+        "transport": transport,
+        "config": config,
+    });
+    state.registry.enqueue_control(agent, frame.to_string());
+    state.registry.get_agent(agent).is_some() && !state.registry.is_agent_offline(agent)
+}
+
 async fn handle_request(
     state: &AppState,
     value: &Value,
@@ -315,6 +362,7 @@ async fn handle_request(
             };
             match crate::gateway::set_transport(&state.provision, agent, transport) {
                 Ok(()) => {
+                    let pushed = push_reconfigure(state, agent, transport);
                     send(
                         out,
                         json!({
@@ -322,6 +370,7 @@ async fn handle_request(
                             "request": request,
                             "agent": agent,
                             "transport": transport,
+                            "pushed": pushed,
                         }),
                     )
                     .await

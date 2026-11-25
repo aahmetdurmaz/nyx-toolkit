@@ -8,7 +8,7 @@ use c2_mail::MailConfig;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::{route_incoming, translate_outbound, Runtime};
+use crate::{hello_value, route_incoming, translate_outbound, Runtime};
 
 const POLL_EVERY: Duration = Duration::from_secs(2);
 const HELLO_EVERY: Duration = Duration::from_secs(15);
@@ -28,7 +28,7 @@ pub(crate) async fn run(
         let address = address.clone();
         let server_address = server_address.clone();
         tokio::spawn(async move {
-            let mut pending = Some(rt.hello.clone());
+            let mut pending = Some(hello_value(&rt));
             loop {
                 let value = match pending.take() {
                     Some(value) => value,
@@ -51,17 +51,11 @@ pub(crate) async fn run(
     let mut last_hello = Instant::now();
     loop {
         if last_hello.elapsed() >= HELLO_EVERY {
-            let _ = tx.send(rt.hello.clone());
+            let _ = tx.send(hello_value(&rt));
             last_hello = Instant::now();
         }
         if let Ok(values) = c2_mail::fetch_all(&config).await {
             for value in values {
-                if std::env::var("C2_MAIL_DEBUG").is_ok() {
-                    eprintln!(
-                        "[agent-mail-in] {}",
-                        value.get("type").cloned().unwrap_or_default()
-                    );
-                }
                 route_incoming(&rt, &value);
             }
         }

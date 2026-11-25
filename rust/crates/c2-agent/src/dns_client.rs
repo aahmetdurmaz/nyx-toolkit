@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-use crate::{route_incoming, Runtime};
+use crate::{hello_value, route_incoming, Runtime};
 
 pub(crate) async fn run(rt: Arc<Runtime>, server: String) {
     let socket = match UdpSocket::bind("0.0.0.0:0").await {
@@ -27,7 +27,7 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String) {
         let socket = socket.clone();
         let server = server.clone();
         let agent = rt.agent_id.clone();
-        let hello = rt.hello.clone();
+        let hello = hello_value(&rt);
         tokio::spawn(async move {
             send_frame(&socket, &server, &agent, &hello).await;
             while let Some(value) = rx.recv().await {
@@ -41,7 +41,9 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String) {
         let name = poll_name(&rt.agent_id);
         let query_id = rand::random::<u16>();
         let packet = build_query(query_id, &name);
-        let _ = socket.send_to(&packet, server.as_str()).await;
+        if let Err(error) = socket.send_to(&packet, server.as_str()).await {
+            eprintln!("[dns-poll] send failed to {server}: {error}");
+        }
 
         let mut buffer = [0u8; 4096];
         let deadline = std::time::Instant::now() + Duration::from_millis(700);

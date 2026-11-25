@@ -139,6 +139,8 @@ pub async fn run(args: ServeArgs) {
         mail: mail_spec,
         default_transport: args.default_transport,
     };
+    *state.gateway_config.lock().expect("gateway config") = Some(gateway_config.clone());
+
     match crate::gateway::start(state.clone(), gateway_port, gateway_config).await {
         Ok(bound) => println!("gateway listening on {bound}"),
         Err(error) => {
