@@ -16,6 +16,18 @@ komut. Server ve agent Rust ikilisidir (Windows v1).
 cargo build --release --manifest-path rust/Cargo.toml
 ```
 
+Tek komut (ana dizinden):
+
+```powershell
+.\build.ps1           # release build
+.\build.ps1 -Test     # release build + testler
+```
+
+```bash
+./build.sh            # release build
+./build.sh --test     # release build + testler
+```
+
 İkililer:
 
 - `rust/target/release/c2-server.exe`
