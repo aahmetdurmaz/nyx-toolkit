@@ -491,9 +491,7 @@ fn implementations_agree_on_operator_scenarios() {
         },
     ];
     if !node_available() {
-        scenarios.retain(|scenario| {
-            scenario.server == Impl::Rust && scenario.agent == Impl::Rust
-        });
+        scenarios.retain(|scenario| scenario.server == Impl::Rust && scenario.agent == Impl::Rust);
     }
 
     let mut results = Vec::new();

@@ -96,7 +96,7 @@
 
   <rect x="940" y="500" width="280" height="120" rx="10" class="box"/>
   <text x="956" y="526" class="t boxtitle">PTY shell</text>
-  <text x="956" y="548" class="t line">node-pty (ConPTY)</text>
+  <text x="956" y="548" class="t line">portable-pty (ConPTY)</text>
   <text x="956" y="568" class="t line">raw bayt · pencere boyutu · Ctrl+C</text>
   <text x="956" y="594" class="t small">use oturumu; cd ve TUI durumu korunur</text>
 

@@ -84,7 +84,12 @@ Cut-over öncesi, Node uygulaması hâlâ yerindeyken:
 
 Faz 5 (cut-over): Node uygulaması silindi, `node-impl` etiketiyle git
 geçmişinde duruyor. Silme sonrası parite harness'ının Node bacakları
-otomatik atlanır (Rust bacakları yeşil kalır).
+otomatik atlanır; Rust bacakları **19 kontrol / 0 fark** ile yeşil
+(2 senaryo × ~7 + kenar 4 + auth 1).
+
+Silme sonrası doğrulama: `cargo build --all-targets --all-features`,
+`cargo test --workspace` (32 test), `cargo clippy -D warnings` (0 uyarı),
+`cargo fmt --check` (temiz).
 
 Koşulamayanlar:
 
