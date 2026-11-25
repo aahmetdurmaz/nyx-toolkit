@@ -4,6 +4,7 @@ use std::sync::Arc;
 use c2_server::admin_auth::AuthorizedKeys;
 use c2_server::{app, AppState};
 use clap::Parser;
+use tokio::io::AsyncBufReadExt;
 
 #[derive(Parser)]
 struct Args {
@@ -107,7 +108,29 @@ async fn main() {
             .await;
     });
 
-    let _ = tokio::signal::ctrl_c().await;
+    println!("stop with Ctrl+C or by typing exit");
+    let mut stdin_open = true;
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            line = lines.next_line(), if stdin_open => {
+                match line {
+                    Ok(Some(text)) => {
+                        if matches!(text.trim(), "exit" | "quit") {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => stdin_open = false,
+                }
+            }
+        }
+    }
+
     let _ = shutdown_tx.send(());
-    let _ = server.await;
+    // Live websocket agents and long-poll waiters would keep graceful
+    // shutdown open; give it a moment, then leave.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
+    println!("stopped");
+    std::process::exit(0);
 }

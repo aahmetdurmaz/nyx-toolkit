@@ -9,6 +9,7 @@ use c2_protocol::{b64_decode, b64_encode, msg};
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
@@ -528,12 +529,25 @@ async fn main() {
 
     let mut failures: u32 = 0;
     let mut poll_handle: Option<JoinHandle<()>> = None;
+    let mut stdin_open = true;
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
 
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 pty_close(&rt).await;
                 std::process::exit(0);
+            }
+            line = lines.next_line(), if stdin_open => {
+                match line {
+                    Ok(Some(text)) => {
+                        if matches!(text.trim(), "exit" | "quit") {
+                            pty_close(&rt).await;
+                            std::process::exit(0);
+                        }
+                    }
+                    _ => stdin_open = false,
+                }
             }
             maybe_event = events_rx.recv() => {
                 let Some(event) = maybe_event else { break };

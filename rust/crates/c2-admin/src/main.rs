@@ -153,6 +153,7 @@ enum InputEvent {
     Line(String),
     Bytes(Vec<u8>),
     Detach,
+    Quit,
 }
 
 fn write_out(bytes: &[u8]) {
@@ -223,7 +224,9 @@ fn spawn_reader(tx: mpsc::UnboundedSender<InputEvent>, is_tty: bool, in_session:
                             write_out(b"\x08 \x08");
                         }
                     }
-                    0x03 => {}
+                    0x03 | 0x04 => {
+                        let _ = tx.send(InputEvent::Quit);
+                    }
                     other if *other >= 0x20 => {
                         line.push(*other);
                         if is_tty {
@@ -530,6 +533,14 @@ async fn main() {
                             write_out(format!("\n-- detached from {agent} --\n").as_bytes());
                         }
                         prompt(is_tty);
+                    }
+                    Some(InputEvent::Quit) => {
+                        if let Some(agent) = session.take() {
+                            in_session.store(false, Ordering::SeqCst);
+                            let _ = send_frame(&mut sink, json!({ "type": "admin-detach" })).await;
+                            let _ = agent;
+                        }
+                        break;
                     }
                     None => break,
                 }
