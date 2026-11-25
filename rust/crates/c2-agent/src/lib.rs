@@ -310,23 +310,25 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
                                 task.get("id").and_then(Value::as_u64),
                                 task.get("cmd").and_then(Value::as_str),
                             ) {
-                                let _ = rt.events.send(Event::Task {
-                                    id,
-                                    cmd: cmd.to_string(),
-                                });
+                                route_incoming(
+                                    &rt,
+                                    &json!({ "type": msg::TASK, "id": id, "cmd": cmd }),
+                                );
                             }
                         }
                     }
                     if let Some(chunks) = value.get("ptyIn").and_then(Value::as_array) {
                         for chunk in chunks {
-                            if let Some(bytes) = chunk.as_str().and_then(b64_decode) {
-                                let _ = rt.events.send(Event::PtyIn(bytes));
+                            if let Some(data) = chunk.as_str() {
+                                route_incoming(&rt, &json!({ "type": msg::PTY_IN, "data": data }));
                             }
                         }
                     }
                     if let Some(items) = value.get("control").and_then(Value::as_array) {
                         for item in items {
-                            let _ = rt.events.send(Event::Control(item.clone()));
+                            // Reconfigure and download frames arrive here over
+                            // the pull transport; route them like any other.
+                            route_incoming(&rt, item);
                         }
                     }
                 }

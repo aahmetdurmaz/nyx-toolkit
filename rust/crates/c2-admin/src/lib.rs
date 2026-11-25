@@ -54,6 +54,7 @@ pub enum Parsed {
     },
     Downloads,
     DownloadStatus(u64),
+    Clear,
     Provision {
         target: String,
         transport: String,
@@ -146,6 +147,7 @@ pub fn parse_command(line: &str) -> Parsed {
                 .trim_start_matches("transport=")
                 .to_string(),
         },
+        "clear" => Parsed::Clear,
         "provisioning" => Parsed::Provisioning,
         "config" if rest.len() == 1 => Parsed::Config(rest[0].clone()),
         _ => Parsed::Unknown(trimmed.to_string()),
@@ -1029,6 +1031,10 @@ async fn handle_line(
             }
             None => write_out(format!("no such agent: {target}\n").as_bytes()),
         },
+        Parsed::Clear => {
+            write_out(b"[2J[H");
+            prompt(is_tty);
+        }
         Parsed::Provision { target, transport } => {
             let agent = resolve_agent(agents, &target)
                 .map(|agent| agent.id)

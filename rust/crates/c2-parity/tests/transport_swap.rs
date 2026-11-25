@@ -406,3 +406,138 @@ fn server_swaps_a_live_agents_transport() {
     );
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
+
+/// An agent that starts on the pull transport must still follow a
+/// reconfigure: the frame arrives inside the poll response, not over a socket.
+#[test]
+fn pull_agent_follows_reconfigure() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("c2-pullswap-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).expect("tmp");
+
+    let mut rng = rand_core::OsRng;
+    let private = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("keygen");
+    let key_path = dir.join("id_ed25519");
+    fs::write(
+        &key_path,
+        private
+            .to_openssh(LineEnding::LF)
+            .expect("encode")
+            .as_bytes(),
+    )
+    .expect("write key");
+    let keys_path = dir.join("authorized_keys");
+    fs::write(&keys_path, private.public_key().to_openssh().expect("pub")).expect("write keys");
+
+    let mut server = Proc::spawn({
+        let mut command = Command::new(rust_bin("c2-server"));
+        command.args([
+            "--port",
+            "0",
+            "--token",
+            "pull-token",
+            "--admin-keys",
+            keys_path.to_str().expect("utf8"),
+            "--downloads-dir",
+            dir.join("downloads").to_str().expect("utf8"),
+            "--db",
+            dir.join("c2.db").to_str().expect("utf8"),
+            "--log-file",
+            dir.join("c2-server.log").to_str().expect("utf8"),
+            "--dns-port",
+            "0",
+            "--gateway-port",
+            "0",
+        ]);
+        command
+    });
+
+    let (ws_port, gateway_port) = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = server.text();
+            if let (Some(ws), Some(_dns), Some(gateway)) = (
+                port_after(&text, "listening on "),
+                port_after(&text, "dns listening on "),
+                port_after(&text, "gateway listening on "),
+            ) {
+                break (ws, gateway);
+            }
+            assert!(Instant::now() < deadline, "server did not start: {text:?}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let ws_url = format!("ws://127.0.0.1:{ws_port}");
+
+    let mut operator = Proc::spawn({
+        let mut command = Command::new(rust_bin("c2-admin"));
+        command.args([
+            "--server",
+            &ws_url,
+            "--identity",
+            key_path.to_str().expect("utf8"),
+        ]);
+        command
+    });
+
+    // The agent is provisioned as pull before it ever connects.
+    operator.send("provision a1 transport=poll");
+    std::thread::sleep(Duration::from_millis(600));
+    let mut agent = Proc::spawn({
+        let mut command = Command::new(rust_bin("c2-agent"));
+        command.args([
+            "--gateway",
+            &format!("127.0.0.1:{gateway_port}"),
+            "--token",
+            "pull-token",
+            "--id",
+            "a1",
+        ]);
+        command
+    });
+
+    let mut checks: Vec<(&str, bool)> = Vec::new();
+    checks.push((
+        "starts-on-poll",
+        wait_transport(&mut operator, "poll", Duration::from_secs(20)),
+    ));
+
+    operator.send("provision a1 transport=ws");
+    checks.push((
+        "poll-to-ws",
+        wait_transport(&mut operator, "ws", Duration::from_secs(20)),
+    ));
+    checks.push(("batch-after-poll-to-ws", run_batch(&mut operator, "PULLWS")));
+
+    operator.send("provision a1 transport=dns");
+    checks.push((
+        "ws-to-dns",
+        wait_transport(&mut operator, "dns", Duration::from_secs(20)),
+    ));
+
+    operator.send("provision a1 transport=poll");
+    checks.push((
+        "dns-back-to-poll",
+        wait_transport(&mut operator, "poll", Duration::from_secs(20)),
+    ));
+
+    operator.kill();
+    agent.kill();
+    server.kill();
+    let _ = fs::remove_dir_all(&dir);
+
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(name, _)| *name)
+        .collect();
+    eprintln!(
+        "pull-reconfigure: {} checks compared, {} differences",
+        checks.len(),
+        failed.len()
+    );
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
