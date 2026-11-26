@@ -13,6 +13,8 @@ dns_bind = "0.0.0.0"
 db = "c2.db"
 downloads_dir = "downloads"
 log_file = "c2-server.log"
+# "New agent" icin staging'de sunulacak agent ikilisi (bos = staging kapali)
+agent_binary = "rust/target/release/c2-agent.exe"
 token = "degistir-beni"
 # Yol, bu dosyanin bulundugu klasore gore cozulur.
 admin_keys = "authorized_keys"

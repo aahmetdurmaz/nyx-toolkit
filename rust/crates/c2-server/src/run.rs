@@ -73,6 +73,9 @@ pub struct ServeArgs {
     /// UDP port for the tiny offline beacon (0 = ephemeral).
     #[arg(long)]
     beacon_port: Option<u16>,
+    /// Agent binary served for fileless launches (empty disables staging).
+    #[arg(long)]
+    agent_binary: Option<PathBuf>,
     /// This node's name in the mesh (default: hostname).
     #[arg(long)]
     mesh_node: Option<String>,
@@ -146,6 +149,7 @@ struct Settings {
     public_host: String,
     dns_suffix: String,
     beacon_port: u16,
+    agent_binary: Option<PathBuf>,
     mesh_node: String,
     mesh_secret: String,
     mesh_port: u16,
@@ -327,6 +331,14 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             .clone()
             .unwrap_or_else(|| file.server.dns_suffix.clone()),
         beacon_port: args.beacon_port.unwrap_or(file.server.beacon_port),
+        agent_binary: args.agent_binary.clone().or_else(|| {
+            let configured = file.server.agent_binary.trim();
+            if configured.is_empty() {
+                None
+            } else {
+                Some(from_base(&base, configured))
+            }
+        }),
         mesh_node: args
             .mesh_node
             .clone()
@@ -469,6 +481,10 @@ pub async fn run(args: ServeArgs) {
         &settings.campaign,
     ));
     println!("noise public key: {}", state.noise_keys.public_hex());
+    *state.agent_binary.lock().expect("agent binary") = settings
+        .agent_binary
+        .clone()
+        .filter(|path| path.exists());
     if let Ok(mut suffix) = state.dns_suffix.lock() {
         *suffix = settings.dns_suffix.clone();
     }

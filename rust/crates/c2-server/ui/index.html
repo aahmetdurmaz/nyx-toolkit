@@ -671,7 +671,12 @@ function startPty(term, fit, agent, button, badge) {
             <div style="margin-left:auto"><button class="btn primary" id="enroll-new">New agent</button></div>
           </div>
           <div id="enroll-token" style="display:none;padding:14px 16px;border-bottom:1px solid var(--border)">
-            <div class="muted" style="margin-bottom:6px">Run this on the target machine. One-time enrollment token, the server's pinned key, nothing else.</div>
+            <div class="segmented" id="enroll-mode" style="margin-bottom:8px">
+              <button class="on" data-mode="windows">Windows · staged</button>
+              <button data-mode="linux">Linux · memfd</button>
+              <button data-mode="plain">Binary</button>
+            </div>
+            <div class="muted" style="margin-bottom:6px">One-time token, the server's pinned key, nothing else. The staged launchers download the agent and delete it from disk.</div>
             <div class="cmd-box" id="enroll-command"></div>
             <div style="display:flex;gap:8px;margin-top:10px">
               <button class="btn" id="enroll-copy">Copy command</button>
@@ -1845,10 +1850,23 @@ function renderSessions() {
   $("sessions-empty").style.display = state.sessions.length ? "none" : "";
 }
 
+let enrollmentCommands = { windows: "", linux: "", plain: "" };
+$("enroll-mode").onclick = (event) => {
+  const button = event.target.closest("button[data-mode]");
+  if (!button) return;
+  for (const option of $("enroll-mode").querySelectorAll("button")) option.className = "";
+  button.className = "on";
+  $("enroll-command").textContent = enrollmentCommands[button.dataset.mode] || "";
+};
 $("enroll-new").onclick = async () => {
   try {
     const result = await api("/api/enrollments", { method: "POST", body: JSON.stringify({}) });
-    $("enroll-command").textContent = result.command;
+    enrollmentCommands = {
+      windows: result.bootstrapWindows || result.command,
+      linux: result.bootstrapLinux || result.command,
+      plain: result.command,
+    };
+    $("enroll-command").textContent = enrollmentCommands.windows;
     $("enroll-note").textContent = "token expires in " + result.ttl + "s · single use";
     $("enroll-token").style.display = "";
     toast("New agent command ready", "ok");

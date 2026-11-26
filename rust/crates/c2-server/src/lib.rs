@@ -14,6 +14,7 @@ pub mod mail;
 pub mod mesh;
 pub mod provision;
 pub mod run;
+pub mod stage;
 pub mod ws;
 
 pub use c2_identity as session;
@@ -103,6 +104,8 @@ pub struct AppState {
     pub dns_suffix: Mutex<String>,
     /// This node's mesh (None when no shared key is configured).
     pub mesh: Mutex<Option<Arc<mesh::Mesh>>>,
+    /// Agent binary handed to `/stage/<token>` (None = staging disabled).
+    pub agent_binary: Mutex<Option<std::path::PathBuf>>,
 }
 
 /// Durable file locations owned by the server.
@@ -176,6 +179,7 @@ impl AppState {
             dns_routes: Mutex::new(HashMap::new()),
             dns_suffix: Mutex::new(c2_dns::DEFAULT_SUFFIX.to_string()),
             mesh: Mutex::new(None),
+            agent_binary: Mutex::new(None),
         }
     }
 
@@ -733,6 +737,7 @@ pub fn app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(ws_upgrade))
         .route("/admin", get(admin::upgrade))
+        .route("/stage/{token}", get(crate::stage::download))
         .merge(protected)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(

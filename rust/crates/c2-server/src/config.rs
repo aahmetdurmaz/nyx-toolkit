@@ -69,6 +69,9 @@ pub struct Server {
     pub dns_suffix: String,
     /// UDP port of the offline health beacon (0 = ephemeral).
     pub beacon_port: u16,
+    /// Agent binary served from `/stage/<enrollment-token>` for fileless
+    /// launches (empty disables staging).
+    pub agent_binary: String,
     /// Agent/admin shared secret (`C2_TOKEN` also works).
     pub token: Option<String>,
     /// OpenSSH `authorized_keys` of admins (default `authorized_keys`).
@@ -97,6 +100,7 @@ impl Default for Server {
             session_ttl_secs: 12 * 60 * 60,
             enroll_ttl_secs: 60 * 60,
             token: None,
+            agent_binary: "c2-agent.exe".to_string(),
             public_host: String::new(),
             dns_suffix: c2_dns::DEFAULT_SUFFIX.to_string(),
             beacon_port: 0,

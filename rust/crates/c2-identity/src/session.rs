@@ -402,6 +402,28 @@ impl Sessions {
         Ok(())
     }
 
+    /// True while the token could still authorize a first check-in. Used to
+    /// gate the staged agent download; it consumes nothing.
+    pub fn enrollment_valid(&self, token: &str) -> bool {
+        let key = hash(token);
+        let Ok(txn) = self.db.begin_read() else {
+            return false;
+        };
+        let Ok(table) = txn.open_table(ENROLLMENTS) else {
+            return false;
+        };
+        let Ok(Some(value)) = table.get(key.as_str()) else {
+            return false;
+        };
+        let record: Result<EnrollmentRecord, _> = serde_json::from_slice(value.value());
+        match record {
+            Ok(record) => {
+                record.expires_at > now_ms() && record.uses_left.map(|left| left > 0).unwrap_or(true)
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Consumes one use of an enrollment token.
     pub fn redeem_enrollment(&self, token: &str) -> Result<(), String> {
         let key = hash(token);
