@@ -52,6 +52,18 @@ pub struct ServeArgs {
     /// SQLite database with the provisioning records.
     #[arg(long)]
     db: Option<PathBuf>,
+    /// redb file with enrollment + session tokens.
+    #[arg(long)]
+    session_db: Option<PathBuf>,
+    /// Session token lifetime in seconds (refreshed on every check-in).
+    #[arg(long)]
+    session_ttl: Option<u64>,
+    /// Lifetime of a new enrollment token, in seconds.
+    #[arg(long)]
+    enroll_ttl: Option<u64>,
+    /// Register this enrollment token at startup (automation / first boot).
+    #[arg(long = "enroll-token", value_name = "TOKEN")]
+    enroll_token: Vec<String>,
     /// Provisioning gateway TCP port (default: --port + 1).
     #[arg(long)]
     gateway_port: Option<u16>,
@@ -97,6 +109,10 @@ struct Settings {
     admin_keys: PathBuf,
     downloads_dir: PathBuf,
     db: PathBuf,
+    session_db: PathBuf,
+    session_ttl: u64,
+    enroll_ttl: u64,
+    enroll_tokens: Vec<String>,
     log_file: PathBuf,
     debug: bool,
     dns_bind: String,
@@ -171,6 +187,24 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
         Rules::parse(&args.ui_allow)?
     };
 
+    let db = args
+        .db
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&file.server.db));
+    let session_db = args
+        .session_db
+        .clone()
+        .or_else(|| file.server.session_db.clone().map(PathBuf::from))
+        .unwrap_or_else(|| {
+            // Next to the provisioning db, so two instances never share a
+            // redb file (and its lock).
+            let stem = db
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().to_string())
+                .unwrap_or_else(|| "c2".to_string());
+            db.with_file_name(format!("{stem}-sessions.redb"))
+        });
+
     Ok(Settings {
         http_bind: args.bind.clone().unwrap_or_else(|| file.server.bind.clone()),
         http_port: args.port.unwrap_or(file.server.port),
@@ -183,10 +217,11 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             .downloads_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(&file.server.downloads_dir)),
-        db: args
-            .db
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(&file.server.db)),
+        db,
+        session_db,
+        session_ttl: args.session_ttl.unwrap_or(file.server.session_ttl_secs),
+        enroll_ttl: args.enroll_ttl.unwrap_or(file.server.enroll_ttl_secs),
+        enroll_tokens: args.enroll_token.clone(),
         log_file: args
             .log_file
             .clone()
@@ -279,7 +314,30 @@ pub async fn run(args: ServeArgs) {
         admin_keys,
         settings.downloads_dir,
         settings.db,
+        settings.session_db,
     ));
+    state
+        .session_ttl
+        .store(settings.session_ttl, std::sync::atomic::Ordering::Relaxed);
+    state
+        .enroll_ttl
+        .store(settings.enroll_ttl, std::sync::atomic::Ordering::Relaxed);
+    for token in &settings.enroll_tokens {
+        match state.sessions.register_enrollment(
+            token,
+            std::time::Duration::from_secs(settings.enroll_ttl),
+            None,
+        ) {
+            Ok(()) => {
+                println!("enrollment token hazir: {token}");
+                tracing::info!(ttl = settings.enroll_ttl, "enrollment token registered");
+            }
+            Err(error) => {
+                eprintln!("enrollment token: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     *state.ui_token.lock().expect("ui token") = settings.ui_token.clone();
     // Set the policy before the first listener accepts a connection.
     *state.access.lock().expect("access") = AccessPolicy {

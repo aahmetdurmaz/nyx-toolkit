@@ -60,6 +60,12 @@ pub enum Parsed {
         transport: String,
     },
     Provisioning,
+    Enroll {
+        ttl: Option<u64>,
+        uses: Option<u32>,
+    },
+    Sessions,
+    Revoke(String),
     Config(String),
     Publish {
         topic: String,
@@ -164,6 +170,12 @@ pub fn parse_command(line: &str) -> Parsed {
         },
         "clear" => Parsed::Clear,
         "provisioning" => Parsed::Provisioning,
+        "enroll" => Parsed::Enroll {
+            ttl: rest.first().and_then(|value| value.parse().ok()),
+            uses: rest.get(1).and_then(|value| value.parse().ok()),
+        },
+        "sessions" => Parsed::Sessions,
+        "revoke" if rest.len() == 1 => Parsed::Revoke(rest[0].clone()),
         "pub" | "publish" if rest.len() >= 2 => Parsed::Publish {
             topic: rest[0].clone(),
             body: rest[1..].join(" "),
@@ -232,7 +244,7 @@ fn leave_session_screen(is_tty: bool) {
 
 /// Lines starting with these are operator commands even while attached in
 /// line mode; everything else is a command for the agent.
-const ADMIN_COMMANDS: [&str; 16] = [
+const ADMIN_COMMANDS: [&str; 19] = [
     "list",
     "use",
     "run",
@@ -244,6 +256,9 @@ const ADMIN_COMMANDS: [&str; 16] = [
     "download-status",
     "provision",
     "provisioning",
+    "enroll",
+    "sessions",
+    "revoke",
     "config",
     "clear",
     "help",
@@ -538,6 +553,7 @@ fn show_help() {
           download <n> <path> [chunk=4096 interval=100 window=0 level=19 block=262144 delay=200]\n\
           downloads | download-status <id>\n\
           provision <n|id> <ws|poll|dns|mail-imap|mail-pop> | provisioning | config <n|id>
+          enroll [ttl_secs] [uses] | sessions | revoke <n|id>\n\
           pub <topic> <cmd|json> | topics | history <topic> [n] | sub <n|id> <topic> | unsub <n|id> <topic> | subs <n|id>\n\
 directives: .help .exit .reset <n>\n",
     );
@@ -1010,6 +1026,57 @@ pub async fn run(args: AdminArgs) {
                         print_provisioning(&entries);
                         prompt(is_tty);
                     }
+                    Some("admin-enroll-result") => {
+                        let token = value.get("token").and_then(Value::as_str).unwrap_or("");
+                        let ttl = value.get("ttl").and_then(Value::as_u64).unwrap_or(0);
+                        let uses = value.get("uses").and_then(Value::as_u64);
+                        let uses = match uses {
+                            Some(uses) => uses.to_string(),
+                            None => "sinirsiz".to_string(),
+                        };
+                        write_out(
+                            format!(
+                                "enrollment token: {token}\n  ttl: {ttl}s   kullanim: {uses}\n  agent: --enroll {token}\n"
+                            )
+                            .as_bytes(),
+                        );
+                        prompt(is_tty);
+                    }
+                    Some("admin-sessions-result") => {
+                        let sessions = value
+                            .get("sessions")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        if sessions.is_empty() {
+                            write_out(b"no live sessions\n");
+                        }
+                        for session in sessions {
+                            let agent =
+                                session.get("agent").and_then(Value::as_str).unwrap_or("");
+                            let machine =
+                                session.get("machine").and_then(Value::as_str).unwrap_or("");
+                            let expires =
+                                session.get("expiresAt").and_then(Value::as_u64).unwrap_or(0);
+                            write_out(
+                                format!("{agent}  {machine}  expires {expires}\n").as_bytes(),
+                            );
+                        }
+                        prompt(is_tty);
+                    }
+                    Some("admin-revoke-result") => {
+                        let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+                        let revoked = value
+                            .get("revoked")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if revoked {
+                            write_out(format!("session revoked: {agent}\n").as_bytes());
+                        } else {
+                            write_out(format!("no live session for {agent}\n").as_bytes());
+                        }
+                        prompt(is_tty);
+                    }
                     Some("admin-agent-config-result") => {
                         let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
                         let transport = value
@@ -1363,6 +1430,26 @@ async fn handle_line(
             let _ = send_frame(
                 sink,
                 json!({ "type": "admin-provisioning", "request": request }),
+            )
+            .await;
+        }
+        Parsed::Enroll { ttl, uses } => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-enroll", "ttl": ttl, "uses": uses, "request": request }),
+            )
+            .await;
+        }
+        Parsed::Sessions => {
+            let _ = send_frame(sink, json!({ "type": "admin-sessions", "request": request })).await;
+        }
+        Parsed::Revoke(target) => {
+            let agent = resolve_agent(agents, &target)
+                .map(|agent| agent.id)
+                .unwrap_or(target);
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-revoke", "agent": agent, "request": request }),
             )
             .await;
         }

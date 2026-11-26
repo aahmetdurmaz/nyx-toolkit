@@ -15,6 +15,13 @@ downloads_dir = "downloads"
 log_file = "c2-server.log"
 # token = "..."        # ya burada ya --token ya da C2_TOKEN
 
+# Kayıt / oturum tokenları. Session token'lar moka'da (RAM, TTL'li) tutulur,
+# her yazma/iptal redb'ye de yansır ve açılışta redb'den geri yüklenir.
+# session_db dosyası verilmezse db ile aynı klasöre yazılır.
+# session_db = "c2-sessions.redb"
+# session_ttl_secs = 43200   # 12 saat; her check-in'de yenilenir
+# enroll_ttl_secs = 3600     # enrollment token ömrü
+
 [ui]
 # Operatör arayüzü AYRI bir dinleyicidir ve varsayılan olarak sadece
 # loopback'tedir; uzaktan erişim ssh tüneli ile yapılır:

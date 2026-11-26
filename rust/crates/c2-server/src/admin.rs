@@ -615,6 +615,77 @@ async fn handle_request(
             )
             .await
         }
+        "admin-enroll" => {
+            let ttl = value
+                .get("ttl")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| state.enroll_ttl.load(std::sync::atomic::Ordering::Relaxed));
+            let uses = match value.get("uses").and_then(Value::as_u64) {
+                Some(0) => None,
+                Some(uses) => Some(uses as u32),
+                None => Some(1),
+            };
+            match state
+                .sessions
+                .create_enrollment(Duration::from_secs(ttl), uses)
+            {
+                Ok(token) => {
+                    tracing::info!(ttl, uses = ?uses, "enrollment token created");
+                    send(
+                        out,
+                        json!({
+                            "type": "admin-enroll-result",
+                            "request": request,
+                            "token": token,
+                            "ttl": ttl,
+                            "uses": uses,
+                        }),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-error", "request": request, "error": error }),
+                    )
+                    .await
+                }
+            }
+        }
+        "admin-sessions" => {
+            let sessions: Vec<Value> = state
+                .sessions
+                .list()
+                .into_iter()
+                .map(|session| {
+                    json!({
+                        "agent": session.agent,
+                        "machine": session.machine,
+                        "expiresAt": session.expires_at,
+                    })
+                })
+                .collect();
+            send(
+                out,
+                json!({ "type": "admin-sessions-result", "request": request, "sessions": sessions }),
+            )
+            .await
+        }
+        "admin-revoke" => {
+            let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+            let revoked = state.sessions.revoke_agent(agent);
+            tracing::info!(agent = %agent, revoked, "session revoked");
+            send(
+                out,
+                json!({
+                    "type": "admin-revoke-result",
+                    "request": request,
+                    "agent": agent,
+                    "revoked": revoked,
+                }),
+            )
+            .await
+        }
         "admin-agent-config" => {
             let Some(agent) = value.get("agent").and_then(Value::as_str) else {
                 return true;

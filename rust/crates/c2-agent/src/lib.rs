@@ -17,8 +17,10 @@ use tokio_tungstenite::tungstenite::Message;
 pub mod dns_client;
 pub mod download;
 pub mod logging;
+pub mod machine;
 pub mod mail_client;
 pub mod outbox;
+pub mod session;
 pub mod shell_batch;
 pub mod shell_pty;
 
@@ -28,6 +30,12 @@ pub struct AgentArgs {
     /// endpoint bilgileri sunucudan alınır; diğer endpoint argümanları gerekmez.
     #[arg(long)]
     gateway: Option<String>,
+    /// İlk kayıt için enrollment token (diske yazılmaz, sadece bu süreçte).
+    #[arg(long)]
+    enroll: Option<String>,
+    /// Sunucunun verdiği id + session token'ın tutulduğu dosya.
+    #[arg(long, default_value = "c2-agent.state")]
+    state: std::path::PathBuf,
     /// ws://host:port — ws/http modunda gerekli, dns modunda gerekmez
     #[arg(long)]
     server: Option<String>,
@@ -683,11 +691,11 @@ fn resolved_from_config(config: &Value, hello: &mut Value) -> Result<Resolved, S
     })
 }
 
-async fn provision_loop(gateway: &str, hello: &Value) -> Value {
+async fn provision_loop(gateway: &str, hello: &Value, enroll: Option<&str>) -> Value {
     loop {
         let result = tokio::select! {
             _ = tokio::signal::ctrl_c() => std::process::exit(0),
-            result = try_provision(gateway, hello) => result,
+            result = try_provision(gateway, hello, enroll) => result,
         };
         match result {
             Ok(config) => return config,
@@ -702,7 +710,11 @@ async fn provision_loop(gateway: &str, hello: &Value) -> Value {
     }
 }
 
-async fn try_provision(gateway: &str, hello: &Value) -> Result<Value, String> {
+async fn try_provision(
+    gateway: &str,
+    hello: &Value,
+    enroll: Option<&str>,
+) -> Result<Value, String> {
     let mut stream = tokio::time::timeout(
         Duration::from_secs(10),
         tokio::net::TcpStream::connect(gateway),
@@ -718,6 +730,9 @@ async fn try_provision(gateway: &str, hello: &Value) -> Result<Value, String> {
         "user": hello.get("user").cloned().unwrap_or(Value::Null),
         "os": hello.get("os").cloned().unwrap_or(Value::Null),
         "tags": hello.get("tags").cloned().unwrap_or(Value::Null),
+        "machineid": hello.get("machineid").cloned().unwrap_or(Value::Null),
+        "session": hello.get("session").cloned().unwrap_or(Value::Null),
+        "enroll": enroll,
     });
     let mut line = request.to_string();
     line.push('\n');
@@ -742,7 +757,7 @@ async fn try_provision(gateway: &str, hello: &Value) -> Result<Value, String> {
             .unwrap_or("provision failed")
             .to_string());
     }
-    Ok(value.get("config").cloned().unwrap_or(value))
+    Ok(value)
 }
 
 pub async fn run(args: AgentArgs) {
@@ -753,33 +768,68 @@ pub async fn run(args: AgentArgs) {
         .or_else(|| std::env::var("C2_TOKEN").ok())
         .filter(|value| !value.is_empty());
     let Some(token) = token else {
-        eprintln!("usage: c2 agent --gateway <host:port> --token <t> [--id name] [--tags a,b]");
+        eprintln!(
+            "usage: c2 agent --gateway <host:port> --token <t> --enroll <token> [--id name] [--tags a,b]"
+        );
         std::process::exit(1);
     };
 
-    let agent_id = args
+    let saved = session::load(&args.state);
+    let mut agent_id = args
         .id
         .clone()
-        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| saved.id.clone())
         .unwrap_or_else(|| "agent".to_string());
-    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| agent_id.clone());
-    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string());
+    let host = machine::hostname();
+    let machineid = machine::machine_id();
+    let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "user".to_string());
     let mut hello = json!({
         "type": msg::HELLO,
         "token": token,
-        "id": agent_id.clone(),
         "host": host,
+        "machineid": machineid,
         "user": user,
         "os": std::env::consts::OS,
         "tags": args.tags.clone(),
     });
+    if args.id.is_some() || saved.id.is_some() {
+        hello["id"] = json!(agent_id);
+    }
+    if let Some(saved_session) = &saved.session {
+        if agent_id != "agent" {
+            hello["session"] = json!(saved_session);
+        }
+    }
     if let Some(mailbox) = &args.mail_address {
         hello["mailbox"] = json!(mailbox);
     }
 
     let mut resolved = match args.gateway.clone() {
         Some(gateway) => {
-            let config = provision_loop(&gateway, &hello).await;
+            let reply = provision_loop(&gateway, &hello, args.enroll.as_deref()).await;
+            if let Some(id) = reply
+                .get("agent")
+                .or_else(|| reply.get("id"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                agent_id = id.to_string();
+                hello["id"] = json!(agent_id);
+            }
+            if let Some(token) = reply.get("session").and_then(Value::as_str) {
+                hello["session"] = json!(token);
+                session::save(
+                    &args.state,
+                    &session::AgentState {
+                        id: Some(agent_id.clone()),
+                        session: Some(token.to_string()),
+                    },
+                );
+                tracing::debug!(agent = %agent_id, "session token stored");
+            }
+            let config = reply.get("config").cloned().unwrap_or_else(|| reply.clone());
             match resolved_from_config(&config, &mut hello) {
                 Ok(resolved) => resolved,
                 Err(error) => {
@@ -842,6 +892,56 @@ pub async fn run(args: AgentArgs) {
     let mut epoch = 0u64;
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     start_transport(&rt, &resolved, epoch, &mut handles);
+
+    // Keep the short-lived session alive while this process runs. If the
+    // session was revoked or expired, fall back to the enrollment token when
+    // one was supplied at startup.
+    if let Some(gateway) = args.gateway.clone() {
+        let rt = rt.clone();
+        let enroll = args.enroll.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                let hello = hello_value(&rt);
+                if hello.get("session").is_none() {
+                    continue;
+                }
+                match try_provision(&gateway, &hello, None).await {
+                    Ok(reply) => {
+                        if let Some(token) = reply.get("session").and_then(Value::as_str) {
+                            let mut updated = hello_value(&rt);
+                            updated["session"] = json!(token);
+                            set_hello(&rt, updated);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(error = %error, "session refresh failed");
+                        let Some(enroll) = enroll.as_deref() else {
+                            continue;
+                        };
+                        let mut retry = hello_value(&rt);
+                        if let Some(object) = retry.as_object_mut() {
+                            object.remove("session");
+                        }
+                        match try_provision(&gateway, &retry, Some(enroll)).await {
+                            Ok(reply) => {
+                                if let Some(token) =
+                                    reply.get("session").and_then(Value::as_str)
+                                {
+                                    let mut updated = hello_value(&rt);
+                                    updated["session"] = json!(token);
+                                    set_hello(&rt, updated);
+                                }
+                            }
+                            Err(error) => {
+                                tracing::debug!(error = %error, "re-enrollment failed");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     let mut failures: u32 = 0;
     let mut poll_handle: Option<JoinHandle<()>> = None;

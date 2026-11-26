@@ -1,0 +1,437 @@
+//! Enrollment and session tokens end to end: one-time enrollment, the
+//! snowflake id the server composes, sliding sessions that survive a restart,
+//! and revocation.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use ssh_key::{Algorithm, PrivateKey};
+
+fn target_dir() -> PathBuf {
+    std::env::current_exe()
+        .expect("exe")
+        .parent()
+        .expect("deps")
+        .parent()
+        .expect("target")
+        .to_path_buf()
+}
+
+fn rust_bin(name: &str) -> PathBuf {
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    let path = target_dir().join(format!("{name}{suffix}"));
+    assert!(path.exists(), "{} missing", path.display());
+    path
+}
+
+struct Proc {
+    child: Child,
+    out: Arc<Mutex<Vec<u8>>>,
+    #[allow(dead_code)]
+    stdin: Option<ChildStdin>,
+}
+
+impl Proc {
+    fn spawn(mut command: Command) -> Self {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn");
+        let out = Arc::new(Mutex::new(Vec::new()));
+        for stream in [
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let sink = out.clone();
+            let mut stream = stream;
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => sink.lock().unwrap().extend_from_slice(&buffer[..count]),
+                    }
+                }
+            });
+        }
+        let stdin = child.stdin.take();
+        Self { child, out, stdin }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn http(port: u16, method: &str, path: &str, token: &str, body: Option<&str>) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+    request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    if let Some(body) = body {
+        request.push_str("Content-Type: application/json\r\n");
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    request.push_str("\r\n");
+    if let Some(body) = body {
+        request.push_str(body);
+    }
+    stream.write_all(request.as_bytes()).expect("write");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("read");
+    let text = String::from_utf8_lossy(&response).into_owned();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    (
+        status,
+        text.split("\r\n\r\n").nth(1).unwrap_or("").to_string(),
+    )
+}
+
+/// One provisioning check-in, exactly as an agent would send it.
+fn check_in(port: u16, request: Value) -> Value {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let mut line = request.to_string();
+    line.push('\n');
+    stream.write_all(line.as_bytes()).expect("write");
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    reader.read_line(&mut reply).expect("read");
+    serde_json::from_str(reply.trim()).unwrap_or(Value::Null)
+}
+
+fn port_after(text: &str, marker: &str) -> Option<u16> {
+    let rest = text.split(marker).nth(1)?;
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn wait_for(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if check() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    false
+}
+
+struct Server {
+    proc: Proc,
+    gateway: u16,
+    ui: u16,
+}
+
+fn start_server(dir: &Path, keys: &Path) -> Server {
+    let proc = Proc::spawn({
+        let mut command = Command::new(rust_bin("c2-server"));
+        command.args([
+            "--port",
+            "0",
+            "--token",
+            "enroll-token-shared",
+            "--admin-keys",
+            keys.to_str().expect("utf8"),
+            "--downloads-dir",
+            dir.join("downloads").to_str().expect("utf8"),
+            "--db",
+            dir.join("c2.db").to_str().expect("utf8"),
+            "--log-file",
+            dir.join("c2-server.log").to_str().expect("utf8"),
+            "--dns-port",
+            "0",
+            "--gateway-port",
+            "0",
+            "--ui-token",
+            "uisecret",
+        ]);
+        command
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = proc.text();
+        if let (Some(gateway), Some(ui)) = (
+            port_after(&text, "gateway listening on "),
+            port_after(&text, "ui listening on "),
+        ) {
+            return Server { proc, gateway, ui };
+        }
+        assert!(Instant::now() < deadline, "server did not start: {text:?}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn enrollment_grants_a_session_that_survives_restarts() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("c2-enroll-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).expect("tmp");
+
+    let mut rng = rand_core::OsRng;
+    let private = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("keygen");
+    let keys_path = dir.join("authorized_keys");
+    fs::write(&keys_path, private.public_key().to_openssh().expect("pub")).expect("write keys");
+
+    let mut checks: Vec<(&str, bool)> = Vec::new();
+
+    let mut server = start_server(&dir, &keys_path);
+
+    // no enrollment token, no session: refused
+    let refused = check_in(
+        server.gateway,
+        json!({"type": "provision", "host": "box", "machineid": "mb-1"}),
+    );
+    checks.push((
+        "check-in-without-token-refused",
+        refused.get("type").and_then(Value::as_str) == Some("provision-error"),
+    ));
+
+    // the operator mints a one-time enrollment token over the API
+    let (status, body) = http(
+        server.ui,
+        "POST",
+        "/api/enrollments",
+        "uisecret",
+        Some("{\"uses\":1}"),
+    );
+    let enrollment = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| value["token"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    checks.push((
+        "enrollment-created",
+        status == 200 && !enrollment.is_empty(),
+    ));
+
+    // first check-in: the server composes the id from host + machine + snowflake
+    let reply = check_in(
+        server.gateway,
+        json!({
+            "type": "provision",
+            "host": "box",
+            "machineid": "mb-1",
+            "enroll": enrollment,
+        }),
+    );
+    let id = reply
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let session = reply
+        .get("session")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let snowflake = id.rsplit('-').next().unwrap_or("");
+    checks.push((
+        "id-is-composed",
+        id.starts_with("box-mb-1-") && snowflake.len() == 16,
+    ));
+    checks.push((
+        "session-issued",
+        reply.get("type").and_then(Value::as_str) == Some("provision")
+            && session.len() == 64,
+    ));
+
+    // the token was one-time
+    let reused = check_in(
+        server.gateway,
+        json!({"type": "provision", "host": "box2", "machineid": "mb-2", "enroll": enrollment}),
+    );
+    checks.push((
+        "enrollment-is-single-use",
+        reused.get("type").and_then(Value::as_str) == Some("provision-error"),
+    ));
+
+    // the session is the fast path
+    let repeat = check_in(
+        server.gateway,
+        json!({
+            "type": "provision",
+            "host": "box",
+            "machineid": "mb-1",
+            "id": id,
+            "session": session,
+        }),
+    );
+    checks.push((
+        "session-check-in",
+        repeat.get("id").and_then(Value::as_str) == Some(id.as_str()),
+    ));
+
+    // bound to the machine: another board cannot borrow it
+    let stolen = check_in(
+        server.gateway,
+        json!({
+            "type": "provision",
+            "host": "other",
+            "machineid": "mb-9",
+            "id": id,
+            "session": session,
+        }),
+    );
+    checks.push((
+        "session-bound-to-machine",
+        stolen.get("type").and_then(Value::as_str) == Some("provision-error"),
+    ));
+
+    let (_, body) = http(server.ui, "GET", "/api/sessions", "uisecret", None);
+    checks.push(("session-listed", body.contains(&id)));
+
+    // ---- restart the server: the session comes back from redb ----
+    server.proc.kill();
+    let mut server = start_server(&dir, &keys_path);
+    let after_restart = check_in(
+        server.gateway,
+        json!({
+            "type": "provision",
+            "host": "box",
+            "machineid": "mb-1",
+            "id": id,
+            "session": session,
+        }),
+    );
+    checks.push((
+        "session-survives-restart",
+        after_restart.get("type").and_then(Value::as_str) == Some("provision"),
+    ));
+
+    // ---- revoke: gone from the hot cache and from disk ----
+    let (_, body) = http(
+        server.ui,
+        "DELETE",
+        &format!("/api/sessions/{id}"),
+        "uisecret",
+        None,
+    );
+    checks.push(("revoke-reported", body.contains("\"revoked\":true")));
+    let revoked = check_in(
+        server.gateway,
+        json!({
+            "type": "provision",
+            "host": "box",
+            "machineid": "mb-1",
+            "id": id,
+            "session": session,
+        }),
+    );
+    checks.push((
+        "revoked-session-refused",
+        revoked.get("type").and_then(Value::as_str) == Some("provision-error"),
+    ));
+
+    server.proc.kill();
+    let mut server = start_server(&dir, &keys_path);
+    let still_revoked = check_in(
+        server.gateway,
+        json!({
+            "type": "provision",
+            "host": "box",
+            "machineid": "mb-1",
+            "id": id,
+            "session": session,
+        }),
+    );
+    checks.push((
+        "revoke-survives-restart",
+        still_revoked.get("type").and_then(Value::as_str) == Some("provision-error"),
+    ));
+
+    // ---- a real agent enrolls and shows up in the fleet ----
+    let (_, body) = http(
+        server.ui,
+        "POST",
+        "/api/enrollments",
+        "uisecret",
+        Some("{}"),
+    );
+    let agent_enrollment = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| value["token"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    let state_path = dir.join("agent.state");
+    let mut agent = Proc::spawn({
+        let mut command = Command::new(rust_bin("c2-agent"));
+        command.args([
+            "--gateway",
+            &format!("127.0.0.1:{}", server.gateway),
+            "--token",
+            "enroll-token-shared",
+            "--enroll",
+            &agent_enrollment,
+            "--state",
+            state_path.to_str().expect("utf8"),
+        ]);
+        command
+    });
+    let online = wait_for(Duration::from_secs(30), || {
+        let (_, body) = http(server.ui, "GET", "/api/agents", "uisecret", None);
+        body.contains("\"online\":true")
+    });
+    checks.push(("agent-enrolled-and-online", online));
+    let saved: Option<Value> = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok());
+    checks.push((
+        "agent-kept_its_session",
+        saved
+            .as_ref()
+            .and_then(|value| value["session"].as_str())
+            .map(|session| session.len() == 64)
+            .unwrap_or(false),
+    ));
+    checks.push((
+        "enrollment-not-on-agent-disk",
+        !fs::read_to_string(&state_path)
+            .unwrap_or_default()
+            .contains(&agent_enrollment),
+    ));
+
+    agent.kill();
+    server.proc.kill();
+    let _ = fs::remove_dir_all(&dir);
+
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(name, _)| *name)
+        .collect();
+    eprintln!(
+        "enrollment: {} checks compared, {} differences",
+        checks.len(),
+        failed.len()
+    );
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}

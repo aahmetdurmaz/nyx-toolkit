@@ -15,3 +15,5 @@ c2.db-journal
 c2.db-wal
 downloads/
 c2.toml
+c2-agent*.state
+*.redb

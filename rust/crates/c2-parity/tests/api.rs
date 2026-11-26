@@ -182,6 +182,8 @@ fn rest_api_drives_an_agent_end_to_end() {
             "0",
             "--token",
             "api-token",
+            "--enroll-token",
+            "api-enroll",
             "--admin-keys",
             keys_path.to_str().expect("utf8"),
             "--downloads-dir",
@@ -216,6 +218,7 @@ fn rest_api_drives_an_agent_end_to_end() {
         }
     };
 
+    let state_path = dir.join("agent.state");
     let mut agent = Proc::spawn({
         let mut command = Command::new(rust_bin("c2-agent"));
         command.args([
@@ -223,6 +226,10 @@ fn rest_api_drives_an_agent_end_to_end() {
             &format!("127.0.0.1:{gateway_port}"),
             "--token",
             "api-token",
+            "--enroll",
+            "api-enroll",
+            "--state",
+            state_path.to_str().expect("utf8"),
             "--id",
             "a1",
         ]);

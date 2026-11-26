@@ -150,6 +150,8 @@ fn one_server_serves_every_transport() {
             "0",
             "--token",
             "mixed-token",
+            "--enroll-token",
+            "mixed-enroll",
             "--admin-keys",
             keys_path.to_str().expect("utf8"),
             "--downloads-dir",
@@ -236,8 +238,20 @@ fn one_server_serves_every_transport() {
 
     let spawn_agent = |id: &str| {
         let gateway = gateway.clone();
+        let state_path = dir.join(format!("agent-{id}.state"));
         let mut command = bin_command("agent");
-        command.args(["--gateway", &gateway, "--token", "mixed-token", "--id", id]);
+        command.args([
+            "--gateway",
+            &gateway,
+            "--token",
+            "mixed-token",
+            "--enroll",
+            "mixed-enroll",
+            "--state",
+            state_path.to_str().expect("utf8"),
+            "--id",
+            id,
+        ]);
         Proc::spawn(command)
     };
     let mut ws_agent = spawn_agent("ws1");

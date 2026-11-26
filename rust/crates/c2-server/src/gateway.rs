@@ -2,6 +2,7 @@
 //! the first TCP connection the agent sends a hello-like request and receives
 //! its full transport configuration from the SQLite provisioning table.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use crate::provision::{self, Endpoints, MailSpec, ProvisionStore};
+use crate::session;
 use crate::AppState;
 
 const MAX_REQUEST: u64 = 64 * 1024;
@@ -82,18 +84,75 @@ async fn handle(stream: tokio::net::TcpStream, state: Arc<AppState>, config: Gat
             .await;
         return;
     }
-    if request.get("token").and_then(Value::as_str) != Some(state.token.as_str()) {
-        tracing::warn!("provision refused: bad token");
-        let _ = writer
-            .write_all(b"{\"type\":\"provision-error\",\"error\":\"unauthorized\"}\n")
-            .await;
-        return;
-    }
-    let Some(agent_id) = request.get("id").and_then(Value::as_str) else {
-        let _ = writer
-            .write_all(b"{\"type\":\"provision-error\",\"error\":\"id-required\"}\n")
-            .await;
-        return;
+    // Check-in authentication: a live session token, or the one-time
+    // enrollment token for the very first connection.
+    let host = request
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or("agent")
+        .to_string();
+    let machineid = request
+        .get("machineid")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let binding = format!("{host}|{machineid}");
+    let presented_session = request
+        .get("session")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let presented_enroll = request
+        .get("enroll")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let requested_id = request
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    let verified = presented_session
+        .and_then(|token| state.sessions.verify(token, &binding).map(|live| (live, token)));
+
+    let (agent_id, session_token) = if let Some((live, token)) = verified {
+        state.sessions.touch(&live);
+        (live.agent, token.to_string())
+    } else {
+        // No usable session: an enrollment token can (re)open the door.
+        let Some(enroll) = presented_enroll else {
+            let reason = if presented_session.is_some() {
+                "session-invalid"
+            } else {
+                "enrollment-required"
+            };
+            tracing::warn!(ip = %ip, reason, "provision refused");
+            deny(&mut writer, reason).await;
+            return;
+        };
+        if let Err(error) = state.sessions.redeem_enrollment(enroll) {
+            tracing::warn!(ip = %ip, error = %error, "provision refused: enrollment");
+            deny(&mut writer, &error).await;
+            return;
+        }
+        let agent_id = match requested_id {
+            Some(id) => id,
+            None => {
+                let snowflake = state.snowflake.lock().expect("snowflake").next_id();
+                session::compose_agent_id(&host, &machineid, snowflake)
+            }
+        };
+        let ttl = Duration::from_secs(state.session_ttl.load(Ordering::Relaxed));
+        match state.sessions.issue(&agent_id, &binding, ttl) {
+            Ok(token) => {
+                tracing::info!(agent = %agent_id, "agent enrolled");
+                (agent_id, token)
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "session issue failed");
+                deny(&mut writer, "session-error").await;
+                return;
+            }
+        }
     };
 
     state
@@ -108,16 +167,27 @@ async fn handle(stream: tokio::net::TcpStream, state: Arc<AppState>, config: Gat
         mail: config.mail.as_ref(),
         default_transport: &config.default_transport,
     };
-    let (transport, agent_config) = provision::provision(&state.provision, agent_id, &endpoints);
+    let (transport, agent_config) =
+        provision::provision(&state.provision, &agent_id, &endpoints);
     let peer_ip = ip.clone();
     tracing::info!(agent = %agent_id, transport = %transport, ip = %peer_ip, "agent provisioned");
     let reply = json!({
         "type": "provision",
         "agent": agent_id,
+        "id": agent_id,
+        // The agent keeps this (or its hash) and presents it next time.
+        "session": session_token,
         "transport": transport,
         "config": agent_config,
     });
     let mut text = reply.to_string();
+    text.push('\n');
+    let _ = writer.write_all(text.as_bytes()).await;
+    let _ = writer.flush().await;
+}
+
+async fn deny(writer: &mut tokio::net::tcp::OwnedWriteHalf, reason: &str) {
+    let mut text = json!({ "type": "provision-error", "error": reason }).to_string();
     text.push('\n');
     let _ = writer.write_all(text.as_bytes()).await;
     let _ = writer.flush().await;

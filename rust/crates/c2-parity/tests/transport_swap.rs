@@ -176,6 +176,8 @@ fn server_swaps_a_live_agents_transport() {
             "0",
             "--token",
             "swap-token",
+            "--enroll-token",
+            "swap-enroll",
             "--admin-keys",
             keys_path.to_str().expect("utf8"),
             "--downloads-dir",
@@ -224,9 +226,21 @@ fn server_swaps_a_live_agents_transport() {
     std::thread::sleep(Duration::from_millis(600));
 
     // Only the gateway address is configured on the agent.
+    let agent_state = dir.join("agent.state");
     let mut agent = Proc::spawn({
         let mut command = Command::new(rust_bin("c2-agent"));
-        command.args(["--gateway", &gateway, "--token", "swap-token", "--id", "a1"]);
+        command.args([
+            "--gateway",
+            &gateway,
+            "--token",
+            "swap-token",
+            "--enroll",
+            "swap-enroll",
+            "--state",
+            agent_state.to_str().expect("utf8"),
+            "--id",
+            "a1",
+        ]);
         command
     });
 
@@ -437,6 +451,8 @@ fn pull_agent_follows_reconfigure() {
             "0",
             "--token",
             "pull-token",
+            "--enroll-token",
+            "pull-enroll",
             "--admin-keys",
             keys_path.to_str().expect("utf8"),
             "--downloads-dir",
@@ -484,6 +500,7 @@ fn pull_agent_follows_reconfigure() {
     // The agent is provisioned as pull before it ever connects.
     operator.send("provision a1 transport=poll");
     std::thread::sleep(Duration::from_millis(600));
+    let agent_state = dir.join("agent.state");
     let mut agent = Proc::spawn({
         let mut command = Command::new(rust_bin("c2-agent"));
         command.args([
@@ -491,6 +508,10 @@ fn pull_agent_follows_reconfigure() {
             &format!("127.0.0.1:{gateway_port}"),
             "--token",
             "pull-token",
+            "--enroll",
+            "pull-enroll",
+            "--state",
+            agent_state.to_str().expect("utf8"),
             "--id",
             "a1",
         ]);

@@ -143,6 +143,8 @@ fn start_server(dir: &std::path::Path, keys_path: &std::path::Path) -> Server {
             "0",
             "--token",
             "broker-token",
+            "--enroll-token",
+            "broker-enroll",
             "--admin-keys",
             keys_path.to_str().expect("utf8"),
             "--downloads-dir",
@@ -180,7 +182,7 @@ fn start_server(dir: &std::path::Path, keys_path: &std::path::Path) -> Server {
     }
 }
 
-fn spawn_agent(gateway: u16) -> Proc {
+fn spawn_agent(gateway: u16, state: &std::path::Path) -> Proc {
     Proc::spawn({
         let mut command = Command::new(rust_bin("c2-agent"));
         command.args([
@@ -188,6 +190,10 @@ fn spawn_agent(gateway: u16) -> Proc {
             &format!("127.0.0.1:{gateway}"),
             "--token",
             "broker-token",
+            "--enroll",
+            "broker-enroll",
+            "--state",
+            state.to_str().expect("utf8"),
             "--id",
             "a1",
         ]);
@@ -236,7 +242,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     ));
 
     // ---- the agent finally comes online ----
-    let mut agent = spawn_agent(server.gateway);
+    let mut agent = spawn_agent(server.gateway, &dir.join("agent.state"));
 
     let delivered = wait_for(Duration::from_secs(60), || {
         let (_, body) = http(
@@ -305,7 +311,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     );
     checks.push(("publish-after-restart", status == 200));
 
-    let mut agent = spawn_agent(server.gateway);
+    let mut agent = spawn_agent(server.gateway, &dir.join("agent.state"));
     let delivered_after = wait_for(Duration::from_secs(60), || {
         let (_, body) = http(
             server.ui,
@@ -353,7 +359,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     );
     checks.push(("publish-while-offline-on-dns", status == 200));
 
-    let mut agent = spawn_agent(server.gateway);
+    let mut agent = spawn_agent(server.gateway, &dir.join("agent.state"));
     let on_dns = wait_for(Duration::from_secs(30), || {
         let (_, body) = http(server.ui, "GET", "/api/agents", "uisecret", None);
         body.contains("\"transport\":\"dns\"")

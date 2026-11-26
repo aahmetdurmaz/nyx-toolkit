@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use c2_download::DownloadParams;
 use serde::Deserialize;
@@ -431,6 +431,72 @@ async fn agent_subscriptions(
     Json(json!({ "agent": agent_id, "topics": topics })).into_response()
 }
 
+#[derive(Deserialize, Default)]
+struct EnrollRequest {
+    #[serde(default)]
+    ttl: Option<u64>,
+    #[serde(default)]
+    uses: Option<u32>,
+}
+
+async fn create_enrollment(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<EnrollRequest>,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let ttl = request.ttl.unwrap_or_else(|| {
+        state
+            .enroll_ttl
+            .load(std::sync::atomic::Ordering::Relaxed)
+    });
+    let uses = request.uses.or(Some(1)).filter(|uses| *uses > 0);
+    match state
+        .sessions
+        .create_enrollment(std::time::Duration::from_secs(ttl), uses)
+    {
+        Ok(token) => {
+            tracing::info!(ttl, uses = ?uses, "enrollment token created (api)");
+            Json(json!({ "token": token, "ttl": ttl, "uses": uses })).into_response()
+        }
+        Err(error) => bad_request(&error),
+    }
+}
+
+async fn list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let sessions: Vec<Value> = state
+        .sessions
+        .list()
+        .into_iter()
+        .map(|session| {
+            json!({
+                "agent": session.agent,
+                "machine": session.machine,
+                "expiresAt": session.expires_at,
+            })
+        })
+        .collect();
+    Json(json!({ "sessions": sessions })).into_response()
+}
+
+async fn revoke_session(
+    State(state): State<Arc<AppState>>,
+    Path(agent): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let revoked = state.sessions.revoke_agent(&agent);
+    tracing::info!(agent = %agent, revoked, "session revoked (api)");
+    Json(json!({ "agent": agent, "revoked": revoked })).into_response()
+}
+
 async fn ui() -> Response {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX).into_response()
 }
@@ -452,5 +518,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/topics/{topic}/messages", get(topic_messages))
         .route("/agents/{id}/subscribe", post(subscribe_agent))
         .route("/agents/{id}/subscriptions", get(agent_subscriptions))
+        .route("/enrollments", post(create_enrollment))
+        .route("/sessions", get(list_sessions))
+        .route("/sessions/{agent}", delete(revoke_session))
         .route("/ui", get(ui))
 }

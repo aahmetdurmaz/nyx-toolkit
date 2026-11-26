@@ -34,6 +34,12 @@ pub struct Server {
     pub db: String,
     pub downloads_dir: String,
     pub log_file: String,
+    /// redb file holding enrollment + session tokens (default: next to `db`).
+    pub session_db: Option<String>,
+    /// Lifetime of a session token, refreshed on every check-in.
+    pub session_ttl_secs: u64,
+    /// Lifetime of a freshly created enrollment token.
+    pub enroll_ttl_secs: u64,
     /// Agent/admin shared secret (`C2_TOKEN` also works).
     pub token: Option<String>,
 }
@@ -51,6 +57,9 @@ impl Default for Server {
             db: "c2.db".to_string(),
             downloads_dir: "downloads".to_string(),
             log_file: "c2-server.log".to_string(),
+            session_db: None,
+            session_ttl_secs: 12 * 60 * 60,
+            enroll_ttl_secs: 60 * 60,
             token: None,
         }
     }

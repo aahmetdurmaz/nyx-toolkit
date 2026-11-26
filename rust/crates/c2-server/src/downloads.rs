@@ -125,6 +125,7 @@ mod tests {
             Arc::new(crate::admin_auth::AuthorizedKeys::empty()),
             dir.to_path_buf(),
             dir.join("c2.db"),
+            dir.join("sessions.redb"),
         )
     }
 

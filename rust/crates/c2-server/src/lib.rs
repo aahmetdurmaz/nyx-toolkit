@@ -12,6 +12,7 @@ pub mod logging;
 pub mod mail;
 pub mod provision;
 pub mod run;
+pub mod session;
 pub mod ws;
 
 use std::collections::HashMap;
@@ -79,6 +80,12 @@ pub struct AppState {
     pub broker: Arc<c2_broker::Broker>,
     /// Operator-surface allow list and the network firewall.
     pub access: Mutex<access::AccessPolicy>,
+    /// Enrollment + session tokens (moka hot cache, redb persistence).
+    pub sessions: Arc<session::Sessions>,
+    pub snowflake: Mutex<session::Snowflake>,
+    /// Default lifetimes, in seconds (set once at startup).
+    pub session_ttl: AtomicU64,
+    pub enroll_ttl: AtomicU64,
 }
 
 impl AppState {
@@ -88,6 +95,7 @@ impl AppState {
             admin_keys,
             std::path::PathBuf::from("downloads"),
             std::path::PathBuf::from("c2.db"),
+            std::path::PathBuf::from("c2-sessions.redb"),
         )
     }
 
@@ -96,9 +104,12 @@ impl AppState {
         admin_keys: Arc<admin_auth::AuthorizedKeys>,
         downloads_dir: std::path::PathBuf,
         db_path: std::path::PathBuf,
+        sessions_path: std::path::PathBuf,
     ) -> Self {
         let provision = provision::ProvisionStore::open(&db_path)
             .unwrap_or_else(|error| panic!("provision db: {error}"));
+        let sessions = session::Sessions::open(&sessions_path, 1_000_000)
+            .unwrap_or_else(|error| panic!("session db: {error}"));
         let db_path_for_broker = db_path.clone();
         Self {
             registry: Arc::new(Registry::new()),
@@ -117,6 +128,10 @@ impl AppState {
                     .unwrap_or_else(|error| panic!("broker db: {error}")),
             ),
             access: Mutex::new(access::AccessPolicy::default()),
+            sessions: Arc::new(sessions),
+            snowflake: Mutex::new(session::Snowflake::new()),
+            session_ttl: AtomicU64::new(12 * 60 * 60),
+            enroll_ttl: AtomicU64::new(60 * 60),
         }
     }
 

@@ -399,6 +399,23 @@
           <h1>Provisioning</h1>
           <div class="meta">Transport assigned to each agent. A change pushes to a live agent immediately.</div>
         </div>
+        <div class="tile" style="margin-bottom:16px">
+          <div class="tile-head">
+            <h2>Enrollment</h2>
+            <div style="margin-left:auto"><button class="btn primary" id="enroll-new">New token</button></div>
+          </div>
+          <div id="enroll-token" style="display:none;padding:14px 16px;border-bottom:1px solid var(--border)">
+            <div class="muted" style="margin-bottom:6px">Start the agent with this once — it is never written to the agent's disk.</div>
+            <div class="mono" id="enroll-token-value" style="word-break:break-all"></div>
+          </div>
+          <table id="sessions-table">
+            <thead><tr>
+              <th>Agent</th><th>Machine</th><th>Expires</th><th class="right">Actions</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+          <div class="empty" id="sessions-empty" style="display:none">No live sessions.</div>
+        </div>
         <div class="tile">
           <table id="prov-table">
             <thead><tr>
@@ -484,6 +501,7 @@ const state = {
   topics: [],
   downloads: [],
   provisioning: [],
+  sessions: [],
   timer: null,
 };
 
@@ -632,17 +650,19 @@ $("search").addEventListener("input", (event) => {
 /* ---------- data ---------- */
 async function refreshAll() {
   try {
-    const [agents, topics, downloads, provisioning, health] = await Promise.all([
+    const [agents, topics, downloads, provisioning, sessions, health] = await Promise.all([
       api("/api/agents"),
       api("/api/topics"),
       api("/api/downloads"),
       api("/api/provisioning"),
+      api("/api/sessions"),
       api("/api/health"),
     ]);
     state.agents = agents.agents || [];
     state.topics = topics.topics || [];
     state.downloads = downloads.downloads || [];
     state.provisioning = provisioning.agents || [];
+    state.sessions = sessions.sessions || [];
     setConnection(true);
     $("nav-agents").textContent = state.agents.length;
     $("nav-topics").textContent = state.topics.length;
@@ -655,6 +675,7 @@ async function refreshAll() {
     renderTopics();
     renderDownloads();
     renderProvisioning();
+    renderSessions();
   } catch (error) {
     setConnection(false);
   }
@@ -693,9 +714,14 @@ async function refreshDownloads() {
 }
 async function refreshProvisioning() {
   try {
-    const provisioning = await api("/api/provisioning");
+    const [provisioning, sessions] = await Promise.all([
+      api("/api/provisioning"),
+      api("/api/sessions"),
+    ]);
     state.provisioning = provisioning.agents || [];
+    state.sessions = sessions.sessions || [];
     renderProvisioning();
+    renderSessions();
   } catch (error) { /* noop */ }
 }
 
@@ -1124,6 +1150,39 @@ function renderProvisioning() {
     body.appendChild(tr);
   }
 }
+
+function renderSessions() {
+  const body = $("sessions-table").querySelector("tbody");
+  body.replaceChildren();
+  for (const session of state.sessions) {
+    const tr = el("tr");
+    cell(tr, session.agent, { class: "cell-id" });
+    cell(tr, String(session.machine || "").replace("|", " · "));
+    cell(tr, timeText(session.expiresAt));
+    const actions = el("td", { class: "row-actions" });
+    actions.appendChild(el("button", {
+      class: "btn", text: "Revoke", onclick: async () => {
+        try {
+          await api("/api/sessions/" + encodeURIComponent(session.agent), { method: "DELETE" });
+          toast(session.agent + ": session revoked", "ok");
+          refreshProvisioning();
+        } catch (error) { toast(error.message, "err"); }
+      },
+    }));
+    tr.appendChild(actions);
+    body.appendChild(tr);
+  }
+  $("sessions-empty").style.display = state.sessions.length ? "none" : "";
+}
+
+$("enroll-new").onclick = async () => {
+  try {
+    const result = await api("/api/enrollments", { method: "POST", body: JSON.stringify({}) });
+    $("enroll-token-value").textContent = "--enroll " + result.token;
+    $("enroll-token").style.display = "";
+    toast("enrollment token created · single use", "ok");
+  } catch (error) { toast(error.message, "err"); }
+};
 
 function openProvision(row) {
   const body = el("div");
