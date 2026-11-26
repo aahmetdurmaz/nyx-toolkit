@@ -256,6 +256,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "c2-broker"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde_json",
+]
+
+[[package]]
 name = "c2-dns"
 version = "0.1.0"
 dependencies = [
@@ -314,6 +322,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "c2-broker",
  "c2-dns",
  "c2-download",
  "c2-mail",

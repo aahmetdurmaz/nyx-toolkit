@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -73,6 +74,7 @@ pub(crate) enum Event {
     PtyOpen,
     Control(Value),
     Reconfigure(Value),
+    Message(Value),
 }
 
 pub(crate) struct Runtime {
@@ -91,6 +93,8 @@ pub(crate) struct Runtime {
     outbox: Outbox,
     /// Largest download chunk this transport can carry in one frame.
     download_cap: Arc<AtomicUsize>,
+    /// Broker message ids already handled (delivery is at least once).
+    seen_messages: Mutex<HashSet<String>>,
 }
 
 pub(crate) fn hello_value(rt: &Runtime) -> Value {
@@ -106,6 +110,7 @@ fn spawn_ws(rt: Arc<Runtime>, ws_url: String, epoch: u64) -> JoinHandle<()> {
         return tokio::spawn(async {});
     }
     tokio::spawn(async move {
+        tracing::debug!(url = %ws_url, "websocket connecting");
         let connected = tokio_tungstenite::connect_async(ws_url.as_str()).await;
         let Ok((socket, _)) = connected else {
             rt.ws_pending.store(false, Ordering::SeqCst);
@@ -142,6 +147,7 @@ fn spawn_ws(rt: Arc<Runtime>, ws_url: String, epoch: u64) -> JoinHandle<()> {
             }
             return;
         }
+        tracing::debug!("websocket connected, hello sent");
         if rt.epoch.load(Ordering::SeqCst) == epoch {
             let _ = rt.events.send(Event::Up);
         }
@@ -234,6 +240,9 @@ pub(crate) fn route_incoming(rt: &Runtime, value: &Value) {
         }
         Some(msg::RECONFIGURE) => {
             let _ = rt.events.send(Event::Reconfigure(value.clone()));
+        }
+        Some(msg::MSG) => {
+            let _ = rt.events.send(Event::Message(value.clone()));
         }
         _ => {}
     }
@@ -387,6 +396,91 @@ async fn handle_task(rt: Arc<Runtime>, id: u64, cmd: String) {
         "output": result.output,
     });
     rt.outbox.enqueue(payload.to_string());
+}
+
+/// A broker message: run its command (if any), then acknowledge with the
+/// result so the server can advance this agent's cursor.
+async fn handle_message(rt: Arc<Runtime>, message: Value) {
+    let Some(id) = message
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let Some(topic) = message
+        .get("topic")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let seq = message.get("seq").and_then(Value::as_i64).unwrap_or(0);
+
+    // At-least-once delivery: never run the same message twice.
+    {
+        let mut seen = rt.seen_messages.lock().expect("seen messages");
+        if seen.contains(&id) {
+            send_ack(&rt, &topic, seq, &id, "duplicate", None, "");
+            return;
+        }
+        if seen.len() > 4096 {
+            seen.clear();
+        }
+        seen.insert(id.clone());
+    }
+
+    let payload = message.get("payload").cloned().unwrap_or(Value::Null);
+    let Some(cmd) = payload
+        .get("cmd")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        tracing::debug!(id = %id, topic = %topic, "message received (no command)");
+        send_ack(&rt, &topic, seq, &id, "received", None, "");
+        return;
+    };
+
+    tracing::info!(id = %id, topic = %topic, cmd = %cmd, "message command");
+    let mut shell = rt.batch.lock().await;
+    let result = shell.run(&cmd, 0).await;
+    drop(shell);
+    let state = match result.state {
+        BatchState::Done => "done",
+        BatchState::Error => "error",
+        BatchState::Timeout => "timeout",
+    };
+    let mut output = result.output;
+    if output.len() > 64 * 1024 {
+        output.truncate(64 * 1024);
+        output.push_str(
+            "
+[truncated]",
+        );
+    }
+    send_ack(&rt, &topic, seq, &id, state, result.exit_code, &output);
+}
+
+fn send_ack(
+    rt: &Runtime,
+    topic: &str,
+    seq: i64,
+    id: &str,
+    state: &str,
+    exit_code: Option<i64>,
+    output: &str,
+) {
+    let frame = json!({
+        "type": msg::ACK,
+        "topic": topic,
+        "seq": seq,
+        "id": id,
+        "state": state,
+        "exitCode": exit_code,
+        "output": output,
+    });
+    tracing::debug!(id = %id, topic = %topic, seq, state, "ack sent");
+    rt.outbox.enqueue(frame.to_string());
 }
 
 fn pty_callback(rt: &Arc<Runtime>) -> DataCallback {
@@ -742,6 +836,7 @@ pub async fn run(args: AgentArgs) {
         pty: tokio::sync::Mutex::new(None),
         outbox,
         download_cap: Arc::new(AtomicUsize::new(download_cap(&resolved.transport))),
+        seen_messages: Mutex::new(HashSet::new()),
     });
 
     let mut epoch = 0u64;
@@ -814,6 +909,9 @@ pub async fn run(args: AgentArgs) {
                     Event::PtyOpen => pty_resize(&rt, 120, 30).await,
                     Event::Control(value) => {
                         tokio::spawn(download::handle(rt.clone(), value));
+                    }
+                    Event::Message(value) => {
+                        tokio::spawn(handle_message(rt.clone(), value));
                     }
                     Event::Reconfigure(value) => {
                         let config = value.get("config").cloned().unwrap_or(value.clone());

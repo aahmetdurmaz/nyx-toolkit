@@ -68,6 +68,17 @@
   </section>
 
   <section>
+    <h2>topics (message broker)</h2>
+    <div class="bar">
+      <input id="topic-name" placeholder="topic: broadcast | agent:a1 | ops" size="26">
+      <input id="topic-cmd" placeholder="command, or JSON payload" size="34">
+      <button id="topic-publish">publish</button>
+    </div>
+    <table id="topics"><thead><tr><th>topic</th><th>messages</th><th>subscribers</th><th></th></tr></thead><tbody></tbody></table>
+    <pre id="topic-history" class="muted">select a topic to see messages and acks…</pre>
+  </section>
+
+  <section>
     <h2>provisioning</h2>
     <table id="provisioning"><thead><tr><th>agent</th><th>transport</th><th>config</th><th>updated</th></tr></thead><tbody></tbody></table>
   </section>
@@ -147,6 +158,23 @@ async function refresh() {
       cell(row, `${item.chunksReceived}/${item.chunksTotal}`);
       cell(row, item.savedPath || item.error || "");
       dl.appendChild(row);
+    }
+
+    const topicBody = $("topics").querySelector("tbody");
+    const topicRows = await api("/api/topics");
+    topicBody.replaceChildren();
+    for (const topic of topicRows.topics) {
+      const row = document.createElement("tr");
+      cell(row, topic.topic);
+      cell(row, `${topic.messages} (latest #${topic.latest})`);
+      cell(row, topic.subscribers);
+      const actions = document.createElement("td");
+      const show = document.createElement("button");
+      show.textContent = "messages";
+      show.onclick = () => showTopic(topic.topic);
+      actions.appendChild(show);
+      row.appendChild(actions);
+      topicBody.appendChild(row);
     }
 
     const pv = $("provisioning").querySelector("tbody");
@@ -229,6 +257,51 @@ $("run-all").onclick = async () => {
     $("output").textContent = "error: " + error.message;
   }
 };
+async function showTopic(topic) {
+  const pane = $("topic-history");
+  try {
+    const data = await api(`/api/topics/${encodeURIComponent(topic)}/messages`);
+    pane.className = "";
+    pane.textContent = data.messages.slice().reverse().map((message) => {
+      const acks = (message.acks || []).map((ack) => {
+        let result = ack.result;
+        try { result = JSON.parse(ack.result); } catch { /* keep text */ }
+        const state = result && result.state ? result.state : "-";
+        const output = result && result.output ? String(result.output).trim().split("
+")[0] : "";
+        return `    ${ack.agent}: ${state} ${output}`;
+      }).join("
+");
+      return `${topic}#${message.seq}  ${message.payload}
+${acks}`;
+    }).join("
+");
+    if (!data.messages.length) pane.textContent = "no messages yet";
+  } catch (error) {
+    pane.className = "err";
+    pane.textContent = "error: " + error.message;
+  }
+}
+
+$("topic-publish").onclick = async () => {
+  const topic = $("topic-name").value.trim();
+  const body = $("topic-cmd").value.trim();
+  if (!topic || !body) return;
+  let payload = { cmd: body };
+  try { payload = JSON.parse(body); } catch { /* plain command text */ }
+  try {
+    const result = await api(`/api/topics/${encodeURIComponent(topic)}/publish`, {
+      method: "POST",
+      body: JSON.stringify(payload.cmd !== undefined ? { cmd: payload.cmd } : { payload }),
+    });
+    setStatus(`published ${result.topic}#${result.seq}`, "flash");
+    showTopic(result.topic);
+    refresh();
+  } catch (error) {
+    setStatus("error: " + error.message, "err");
+  }
+};
+
 $("dl-start").onclick = async () => {
   const agent = $("dl-agent").value.trim();
   const path = $("dl-path").value.trim();

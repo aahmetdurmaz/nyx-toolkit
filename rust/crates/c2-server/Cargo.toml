@@ -13,6 +13,7 @@ c2-registry = { path = "../c2-registry" }
 c2-dns = { path = "../c2-dns" }
 c2-download = { path = "../c2-download" }
 c2-mail = { path = "../c2-mail" }
+c2-broker = { path = "../c2-broker" }
 c2-transport = { path = "../c2-transport" }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"

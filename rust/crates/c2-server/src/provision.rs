@@ -263,11 +263,9 @@ pub fn provision(
         .as_ref()
         .map(|row| row.transport.clone())
         .unwrap_or_else(|| endpoints.default_transport.to_string());
-    if let Some(row) = stored {
-        if let Some(config) = row.config {
-            return (row.transport, config);
-        }
-    }
+    // The endpoints are rebuilt on every gateway connection: the server may
+    // have restarted on different ports, or the agent may reach it through a
+    // different address. Only the requested transport is remembered.
     let (transport, config) = build_config(agent_id, &desired, endpoints);
     let _ = store.save_config(agent_id, &transport, &config);
     (transport, config)

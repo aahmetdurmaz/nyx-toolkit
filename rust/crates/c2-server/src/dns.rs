@@ -66,6 +66,7 @@ fn route_frame(state: &AppState, agent: &str, value: &Value) {
                 connected: false,
             });
             state.registry.set_transport(agent, Transport::Dns);
+            state.register_messages(agent);
         }
         Some("done") => {
             let Some(task) = value.get("task").and_then(Value::as_u64) else {
@@ -89,6 +90,9 @@ fn route_frame(state: &AppState, agent: &str, value: &Value) {
             state
                 .registry
                 .finish_task(task, state_name, exit_code, output);
+        }
+        Some("ack") => {
+            state.ack_message(agent, value);
         }
         _ => {
             crate::downloads::route_frame(state, agent, value);
@@ -137,6 +141,7 @@ pub async fn start(state: Arc<AppState>, port: u16) -> std::io::Result<u16> {
     {
         let registry = state.registry.clone();
         let pump = shared.clone();
+        let state = state.clone();
         tokio::spawn(async move {
             let mut work = registry.subscribe_work();
             while let Ok(agent) = work.recv().await {
@@ -155,6 +160,7 @@ pub async fn start(state: Arc<AppState>, port: u16) -> std::io::Result<u16> {
                     );
                 }
                 frames.extend(registry.take_control(&agent));
+                frames.extend(state.message_frames(&agent, 16));
                 let mut queue = pump.outbound.lock().expect("dns outbound");
                 let entry = queue.entry(agent.clone()).or_default();
                 for frame in frames {

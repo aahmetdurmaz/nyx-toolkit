@@ -460,6 +460,141 @@ async fn handle_request(
                 }
             }
         }
+        "admin-publish" => {
+            let (Some(topic), Some(payload)) = (
+                value.get("topic").and_then(Value::as_str),
+                value.get("payload").and_then(Value::as_str),
+            ) else {
+                return send(
+                    out,
+                    json!({ "type": "admin-error", "request": request, "error": "topic-and-payload-required" }),
+                )
+                .await;
+            };
+            match state.publish_message(topic, payload) {
+                Ok(message) => {
+                    send(
+                        out,
+                        json!({
+                            "type": "admin-publish-result",
+                            "request": request,
+                            "topic": message.topic,
+                            "seq": message.seq,
+                            "id": message.id,
+                        }),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-error", "request": request, "error": error }),
+                    )
+                    .await
+                }
+            }
+        }
+        "admin-topics" => {
+            let topics: Vec<Value> = state
+                .broker
+                .topics()
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "topic": row.topic,
+                        "messages": row.messages,
+                        "latest": row.latest_seq,
+                        "subscribers": row.subscribers,
+                    })
+                })
+                .collect();
+            send(
+                out,
+                json!({ "type": "admin-topics-result", "request": request, "topics": topics }),
+            )
+            .await
+        }
+        "admin-history" => {
+            let Some(topic) = value.get("topic").and_then(Value::as_str) else {
+                return true;
+            };
+            let limit = value.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let rows: Vec<Value> = state
+                .broker
+                .history(topic, limit)
+                .into_iter()
+                .map(|(message, acks)| {
+                    json!({
+                        "topic": message.topic,
+                        "seq": message.seq,
+                        "id": message.id,
+                        "payload": message.payload,
+                        "createdAt": message.created_at,
+                        "acks": acks
+                            .into_iter()
+                            .map(|(agent, result)| json!({ "agent": agent, "result": result }))
+                            .collect::<Vec<Value>>(),
+                    })
+                })
+                .collect();
+            send(
+                out,
+                json!({ "type": "admin-history-result", "request": request, "topic": topic, "rows": rows }),
+            )
+            .await
+        }
+        "admin-subscriptions" => {
+            let Some(agent) = value.get("agent").and_then(Value::as_str) else {
+                return true;
+            };
+            let topics = state.broker.subscriptions(agent);
+            send(
+                out,
+                json!({ "type": "admin-subscriptions-result", "request": request, "agent": agent, "topics": topics }),
+            )
+            .await
+        }
+        "admin-subscribe" => {
+            let (Some(agent), Some(topic)) = (
+                value.get("agent").and_then(Value::as_str),
+                value.get("topic").and_then(Value::as_str),
+            ) else {
+                return true;
+            };
+            let remove = value
+                .get("remove")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let result = if remove {
+                state.broker.unsubscribe(agent, topic)
+            } else {
+                state.broker.subscribe(agent, topic).map(|()| {
+                    state.registry.wake(agent);
+                })
+            };
+            match result {
+                Ok(()) => {
+                    send(
+                        out,
+                        json!({
+                            "type": "admin-subscribe-result",
+                            "request": request,
+                            "agent": agent,
+                            "topic": topic,
+                            "subscribed": !remove,
+                        }),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-error", "request": request, "error": error }),
+                    )
+                    .await
+                }
+            }
+        }
         "admin-provisioning" => {
             let entries: Vec<Value> = state
                 .provision

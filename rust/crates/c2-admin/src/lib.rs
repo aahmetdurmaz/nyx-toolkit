@@ -61,6 +61,21 @@ pub enum Parsed {
     },
     Provisioning,
     Config(String),
+    Publish {
+        topic: String,
+        body: String,
+    },
+    Topics,
+    History {
+        topic: String,
+        limit: usize,
+    },
+    Subscribe {
+        target: String,
+        topic: String,
+        remove: bool,
+    },
+    Subscriptions(String),
     Directive {
         name: String,
         args: Vec<String>,
@@ -149,6 +164,29 @@ pub fn parse_command(line: &str) -> Parsed {
         },
         "clear" => Parsed::Clear,
         "provisioning" => Parsed::Provisioning,
+        "pub" | "publish" if rest.len() >= 2 => Parsed::Publish {
+            topic: rest[0].clone(),
+            body: rest[1..].join(" "),
+        },
+        "topics" => Parsed::Topics,
+        "history" if !rest.is_empty() => Parsed::History {
+            topic: rest[0].clone(),
+            limit: rest
+                .get(1)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(20),
+        },
+        "sub" if rest.len() == 2 => Parsed::Subscribe {
+            target: rest[0].clone(),
+            topic: rest[1].clone(),
+            remove: false,
+        },
+        "unsub" if rest.len() == 2 => Parsed::Subscribe {
+            target: rest[0].clone(),
+            topic: rest[1].clone(),
+            remove: true,
+        },
+        "subs" if rest.len() == 1 => Parsed::Subscriptions(rest[0].clone()),
         "config" if rest.len() == 1 => Parsed::Config(rest[0].clone()),
         _ => Parsed::Unknown(trimmed.to_string()),
     }
@@ -335,6 +373,65 @@ fn print_rows(rows: &[Value]) {
     }
 }
 
+fn print_topics(topics: &[Value]) {
+    if topics.is_empty() {
+        write_out(b"no topics\n");
+        return;
+    }
+    write_out(b"topic                          messages  latest  subscribers\n");
+    for topic in topics {
+        let name = topic.get("topic").and_then(Value::as_str).unwrap_or("");
+        let messages = topic.get("messages").and_then(Value::as_i64).unwrap_or(0);
+        let latest = topic.get("latest").and_then(Value::as_i64).unwrap_or(0);
+        let subscribers = topic
+            .get("subscribers")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        write_out(format!("{name:<30} {messages:>8} {latest:>7} {subscribers:>12}\n").as_bytes());
+    }
+}
+
+fn print_history(rows: &[Value]) {
+    if rows.is_empty() {
+        write_out(b"no messages\n");
+        return;
+    }
+    for row in rows {
+        let topic = row.get("topic").and_then(Value::as_str).unwrap_or("");
+        let seq = row.get("seq").and_then(Value::as_i64).unwrap_or(0);
+        let payload = row.get("payload").and_then(Value::as_str).unwrap_or("");
+        let preview: String = payload.chars().take(100).collect();
+        write_out(format!("{topic}#{seq}  {preview}\n").as_bytes());
+        if let Some(acks) = row.get("acks").and_then(Value::as_array) {
+            for ack in acks {
+                let agent = ack.get("agent").and_then(Value::as_str).unwrap_or("");
+                let result = ack.get("result").and_then(Value::as_str).unwrap_or("");
+                let mut state = "-".to_string();
+                let mut output = String::new();
+                if let Ok(value) = serde_json::from_str::<Value>(result) {
+                    state = value
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("-")
+                        .to_string();
+                    output = value
+                        .get("output")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(80)
+                        .collect();
+                }
+                write_out(format!("    {agent}: {state} {output}\n").as_bytes());
+            }
+        }
+    }
+}
+
 fn print_provisioning(entries: &[Value]) {
     if entries.is_empty() {
         write_out(
@@ -440,7 +537,8 @@ fn show_help() {
         b"commands: list | use <n> | run <n> \"<cmd>\" | all \"<cmd>\" | tag <tag> \"<cmd>\" | batch <id>\n\
           download <n> <path> [chunk=4096 interval=100 window=0 level=19 block=262144 delay=200]\n\
           downloads | download-status <id>\n\
-          provision <n|id> <ws|poll|dns|mail-imap|mail-pop> | provisioning | config <n|id>\n\
+          provision <n|id> <ws|poll|dns|mail-imap|mail-pop> | provisioning | config <n|id>
+          pub <topic> <cmd|json> | topics | history <topic> [n] | sub <n|id> <topic> | unsub <n|id> <topic> | subs <n|id>\n\
 directives: .help .exit .reset <n>\n",
     );
 }
@@ -854,6 +952,55 @@ pub async fn run(args: AdminArgs) {
                         );
                         prompt(is_tty);
                     }
+                    Some("admin-publish-result") => {
+                        let topic = value.get("topic").and_then(Value::as_str).unwrap_or("");
+                        let seq = value.get("seq").and_then(Value::as_i64).unwrap_or(0);
+                        write_out(format!("published {topic}#{seq}\n").as_bytes());
+                        prompt(is_tty);
+                    }
+                    Some("admin-topics-result") => {
+                        let topics = value
+                            .get("topics")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        print_topics(&topics);
+                        prompt(is_tty);
+                    }
+                    Some("admin-history-result") => {
+                        let rows = value
+                            .get("rows")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        print_history(&rows);
+                        prompt(is_tty);
+                    }
+                    Some("admin-subscribe-result") => {
+                        let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+                        let topic = value.get("topic").and_then(Value::as_str).unwrap_or("");
+                        let subscribed = value
+                            .get("subscribed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let verb = if subscribed { "subscribed" } else { "unsubscribed" };
+                        write_out(format!("{agent} {verb} {topic}\n").as_bytes());
+                        prompt(is_tty);
+                    }
+                    Some("admin-subscriptions-result") => {
+                        let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+                        let topics = value
+                            .get("topics")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let names: Vec<String> = topics
+                            .iter()
+                            .filter_map(|topic| topic.as_str().map(str::to_string))
+                            .collect();
+                        write_out(format!("{agent}: {}\n", names.join(", ")).as_bytes());
+                        prompt(is_tty);
+                    }
                     Some("admin-provisioning-result") => {
                         let entries = value
                             .get("agents")
@@ -1152,6 +1299,63 @@ async fn handle_line(
                     "transport": transport,
                     "request": request,
                 }),
+            )
+            .await;
+        }
+        Parsed::Publish { topic, body } => {
+            let payload = if let Ok(value) = serde_json::from_str::<Value>(&body) {
+                value
+            } else {
+                json!({ "cmd": body })
+            };
+            let _ = send_frame(
+                sink,
+                json!({
+                    "type": "admin-publish",
+                    "topic": topic,
+                    "payload": payload.to_string(),
+                    "request": request,
+                }),
+            )
+            .await;
+        }
+        Parsed::Topics => {
+            let _ = send_frame(sink, json!({ "type": "admin-topics", "request": request })).await;
+        }
+        Parsed::History { topic, limit } => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-history", "topic": topic, "limit": limit, "request": request }),
+            )
+            .await;
+        }
+        Parsed::Subscribe {
+            target,
+            topic,
+            remove,
+        } => {
+            let agent = resolve_agent(agents, &target)
+                .map(|agent| agent.id)
+                .unwrap_or(target);
+            let _ = send_frame(
+                sink,
+                json!({
+                    "type": "admin-subscribe",
+                    "agent": agent,
+                    "topic": topic,
+                    "remove": remove,
+                    "request": request,
+                }),
+            )
+            .await;
+        }
+        Parsed::Subscriptions(target) => {
+            let agent = resolve_agent(agents, &target)
+                .map(|agent| agent.id)
+                .unwrap_or(target);
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-subscriptions", "agent": agent, "request": request }),
             )
             .await;
         }

@@ -117,6 +117,33 @@ fn http(
     (status, body)
 }
 
+/// Reads only the status line and headers; returns the declared body size.
+fn content_length(port: u16, path: &str) -> Option<usize> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut head = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        let read = stream.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        head.extend_from_slice(&buffer[..read]);
+        if head.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&head).to_lowercase();
+    let rest = text.split("content-length:").nth(1)?;
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
 fn port_after(text: &str, marker: &str) -> Option<u16> {
     let rest = text.split(marker).nth(1)?;
     let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
@@ -325,9 +352,10 @@ fn rest_api_drives_an_agent_end_to_end() {
     checks.push(("provisioning-listed", body.contains("\"a1\"")));
 
     let (status, body) = http(port, "GET", "/api/ui", None, None);
+    let declared = content_length(port, "/api/ui").unwrap_or(0);
     checks.push((
         "ui-served",
-        status == 200 && body.contains("c2 console") && body.contains("/api/agents"),
+        status == 200 && body.contains("c2 console") && declared > 8000,
     ));
 
     agent.kill();

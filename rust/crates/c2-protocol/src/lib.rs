@@ -24,6 +24,8 @@ pub mod msg {
     pub const DL_END: &str = "dl-end";
     pub const DL_ERROR: &str = "dl-error";
     pub const RECONFIGURE: &str = "reconfigure";
+    pub const MSG: &str = "msg";
+    pub const ACK: &str = "ack";
 
     pub const ALL: &[&str] = &[
         HELLO,
@@ -43,6 +45,8 @@ pub mod msg {
         DL_END,
         DL_ERROR,
         RECONFIGURE,
+        MSG,
+        ACK,
     ];
 }
 
@@ -140,6 +144,22 @@ pub fn validate(value: &Value) -> Result<(), ValidationError> {
                 {
                     return Err(ValidationError("data-required"));
                 }
+            }
+        }
+        msg::MSG => {
+            if !is_non_empty_str(object.get("topic")) {
+                return Err(ValidationError("topic-required"));
+            }
+            if !is_non_empty_str(object.get("id")) {
+                return Err(ValidationError("id-required"));
+            }
+        }
+        msg::ACK => {
+            if !is_non_empty_str(object.get("topic")) {
+                return Err(ValidationError("topic-required"));
+            }
+            if !object.get("seq").is_some_and(is_integer) {
+                return Err(ValidationError("seq-required"));
             }
         }
         msg::DOWNLOAD => {

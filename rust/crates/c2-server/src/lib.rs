@@ -72,6 +72,8 @@ pub struct AppState {
     pub gateway_config: Mutex<Option<gateway::GatewayConfig>>,
     /// Bearer token for the REST API / web UI (None disables both).
     pub ui_token: Mutex<Option<String>>,
+    /// Durable message broker (topics, per-agent cursors, acks).
+    pub broker: Arc<c2_broker::Broker>,
 }
 
 impl AppState {
@@ -92,6 +94,7 @@ impl AppState {
     ) -> Self {
         let provision = provision::ProvisionStore::open(&db_path)
             .unwrap_or_else(|error| panic!("provision db: {error}"));
+        let db_path_for_broker = db_path.clone();
         Self {
             registry: Arc::new(Registry::new()),
             token,
@@ -104,6 +107,10 @@ impl AppState {
             agent_ips: Mutex::new(HashMap::new()),
             gateway_config: Mutex::new(None),
             ui_token: Mutex::new(None),
+            broker: Arc::new(
+                c2_broker::Broker::open(&db_path_for_broker)
+                    .unwrap_or_else(|error| panic!("broker db: {error}")),
+            ),
         }
     }
 
@@ -120,6 +127,61 @@ impl AppState {
             .lock()
             .expect("sockets mutex")
             .contains_key(agent_id)
+    }
+
+    /// Called whenever an agent registers on any transport: creates its
+    /// default subscriptions and wakes the delivery loops so anything queued
+    /// while it was offline goes out now.
+    pub fn register_messages(&self, agent: &str) {
+        if let Err(error) = self.broker.ensure_agent(agent) {
+            tracing::warn!(agent = %agent, error = %error, "broker subscribe failed");
+        }
+        self.registry.wake(agent);
+    }
+
+    /// Pending broker frames for `agent` (bounded batch).
+    pub fn message_frames(&self, agent: &str, limit: usize) -> Vec<String> {
+        let pending = self.broker.pending(agent, limit);
+        if !pending.is_empty() {
+            tracing::debug!(agent = %agent, count = pending.len(), "delivering broker messages");
+        }
+        pending
+            .iter()
+            .map(|message| message.to_frame().to_string())
+            .collect()
+    }
+
+    pub fn ack_message(&self, agent: &str, value: &Value) {
+        let (Some(topic), Some(seq)) = (
+            value.get("topic").and_then(Value::as_str),
+            value.get("seq").and_then(Value::as_i64),
+        ) else {
+            return;
+        };
+        let result = json!({
+            "state": value.get("state").cloned().unwrap_or(Value::Null),
+            "exitCode": value.get("exitCode").cloned().unwrap_or(Value::Null),
+            "output": value.get("output").cloned().unwrap_or(Value::Null),
+        })
+        .to_string();
+        if let Err(error) = self.broker.ack(agent, topic, seq, Some(&result)) {
+            tracing::warn!(agent = %agent, topic = %topic, seq, error = %error, "broker ack failed");
+        }
+        tracing::debug!(agent = %agent, topic = %topic, seq, "message acknowledged");
+    }
+
+    /// Publishes a payload and wakes every subscriber.
+    pub fn publish_message(
+        &self,
+        topic: &str,
+        payload: &str,
+    ) -> Result<c2_broker::Message, String> {
+        let (message, subscribers) = self.broker.publish(topic, payload)?;
+        for agent in subscribers {
+            self.registry.wake(&agent);
+        }
+        tracing::info!(topic = %topic, seq = message.seq, "message published");
+        Ok(message)
     }
 
     pub fn next_conn_id(&self) -> u64 {
@@ -192,18 +254,17 @@ impl AppState {
             .map(|agent| self.transport_supports_pty(agent))
             .unwrap_or(false);
         if let Some(entry) = admins.get_mut(&conn_id) {
+            if entry.agent != agent || entry.pty_mode != pty_mode {
+                tracing::debug!(
+                    conn = conn_id,
+                    agent = ?agent,
+                    pty = pty_mode,
+                    "session attachment updated"
+                );
+            }
             entry.agent = agent;
             entry.pty_mode = pty_mode;
         }
-        tracing::debug!(
-            conn = conn_id,
-            attached = admins
-                .get(&conn_id)
-                .and_then(|entry| entry.agent.clone())
-                .unwrap_or_default(),
-            admins = admins.len(),
-            "pty attachment updated"
-        );
     }
 
     pub fn unregister_pty_admin(&self, conn_id: u64) {
@@ -302,7 +363,19 @@ async fn poll(State(state): State<Arc<AppState>>, Query(query): Query<PollQuery>
         .iter()
         .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
         .collect();
-    Json(json!({ "tasks": tasks, "ptyIn": work.pty_in, "control": control })).into_response()
+    let messages: Vec<Value> = state
+        .broker
+        .pending(&agent, 16)
+        .iter()
+        .map(c2_broker::Message::to_frame)
+        .collect();
+    Json(json!({
+        "tasks": tasks,
+        "ptyIn": work.pty_in,
+        "control": control,
+        "messages": messages,
+    }))
+    .into_response()
 }
 
 #[allow(clippy::result_large_err)]
@@ -323,6 +396,11 @@ async fn result(State(state): State<Arc<AppState>>, body: axum::body::Body) -> R
     let Some(agent) = value.get("agent").and_then(Value::as_str) else {
         return bad_request("agent-required");
     };
+
+    if value.get("type").and_then(Value::as_str) == Some(c2_protocol::msg::ACK) {
+        state.ack_message(agent, &value);
+        return ok();
+    }
 
     if downloads::route_frame(&state, agent, &value) {
         return ok();
@@ -420,6 +498,7 @@ async fn heartbeat(State(state): State<Arc<AppState>>, body: axum::body::Body) -
         state.registry.touch_agent(agent_id);
         // A heartbeat only ever comes from the pull transport.
         state.registry.set_transport(agent_id, Transport::Poll);
+        state.register_messages(agent_id);
     }
     ok()
 }

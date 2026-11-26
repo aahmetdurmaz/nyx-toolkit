@@ -314,6 +314,123 @@ async fn reconfigure(
     }
 }
 
+async fn topics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let items: Vec<Value> = state
+        .broker
+        .topics()
+        .into_iter()
+        .map(|row| {
+            json!({
+                "topic": row.topic,
+                "messages": row.messages,
+                "latest": row.latest_seq,
+                "subscribers": row.subscribers,
+            })
+        })
+        .collect();
+    Json(json!({ "topics": items })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PublishRequest {
+    #[serde(default)]
+    cmd: Option<String>,
+    #[serde(default)]
+    payload: Option<Value>,
+}
+
+async fn publish_topic(
+    State(state): State<Arc<AppState>>,
+    Path(topic): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<PublishRequest>,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let payload = match (request.cmd, request.payload) {
+        (Some(cmd), _) => json!({ "cmd": cmd }).to_string(),
+        (None, Some(value)) => value.to_string(),
+        (None, None) => return bad_request("cmd or payload required"),
+    };
+    match state.publish_message(&topic, &payload) {
+        Ok(message) => Json(json!({
+            "topic": message.topic,
+            "seq": message.seq,
+            "id": message.id,
+        }))
+        .into_response(),
+        Err(error) => bad_request(&error),
+    }
+}
+
+async fn topic_messages(
+    State(state): State<Arc<AppState>>,
+    Path(topic): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let rows: Vec<Value> = state
+        .broker
+        .history(&topic, 50)
+        .into_iter()
+        .map(|(message, acks)| {
+            json!({
+                "seq": message.seq,
+                "id": message.id,
+                "payload": message.payload,
+                "createdAt": message.created_at,
+                "acks": acks
+                    .into_iter()
+                    .map(|(agent, result)| json!({ "agent": agent, "result": result }))
+                    .collect::<Vec<Value>>(),
+            })
+        })
+        .collect();
+    Json(json!({ "topic": topic, "messages": rows })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SubscribeRequest {
+    topic: String,
+}
+
+async fn subscribe_agent(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<SubscribeRequest>,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    match state.broker.subscribe(&agent_id, &request.topic) {
+        Ok(()) => {
+            state.registry.wake(&agent_id);
+            Json(json!({ "agent": agent_id, "topic": request.topic, "subscribed": true }))
+                .into_response()
+        }
+        Err(error) => bad_request(&error),
+    }
+}
+
+async fn agent_subscriptions(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let topics = state.broker.subscriptions(&agent_id);
+    Json(json!({ "agent": agent_id, "topics": topics })).into_response()
+}
+
 async fn ui() -> Response {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX).into_response()
 }
@@ -330,5 +447,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/downloads", get(downloads).post(download_start))
         .route("/downloads/{id}", get(download_status))
         .route("/provisioning", get(provisioning))
+        .route("/topics", get(topics))
+        .route("/topics/{topic}/publish", post(publish_topic))
+        .route("/topics/{topic}/messages", get(topic_messages))
+        .route("/agents/{id}/subscribe", post(subscribe_agent))
+        .route("/agents/{id}/subscriptions", get(agent_subscriptions))
         .route("/ui", get(ui))
 }

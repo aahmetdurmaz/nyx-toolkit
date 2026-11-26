@@ -87,9 +87,11 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
                             continue;
                         };
-                        if validate(&value).is_err() {
+                        if let Err(error) = validate(&value) {
+                            tracing::trace!(error = %error, "agent frame rejected by validation");
                             continue;
                         }
+                        tracing::trace!("agent frame received");
                         match value.get("type").and_then(Value::as_str) {
                             Some(msg::HELLO) => {
                                 if hellod {
@@ -98,6 +100,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                 if value.get("token").and_then(Value::as_str)
                                     != Some(state.token.as_str())
                                 {
+                                    tracing::warn!("agent hello with a bad token");
                                     break;
                                 }
                                 let id = value
@@ -162,6 +165,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                 }
                                 agent_id = Some(id.clone());
                                 hellod = true;
+                                state.register_messages(&id);
                                 drain(&state, &id, &mut sink).await;
                             }
                             Some(msg::DONE) => {
@@ -202,6 +206,12 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                 let Some(id) = &agent_id else { continue };
                                 crate::downloads::route_frame(&state, id, &value);
                             }
+                            Some(msg::ACK) => {
+                                if let Some(id) = &agent_id {
+                                    state.ack_message(id, &value);
+                                }
+                            }
+                            Some(msg::MSG) | Some(msg::RECONFIGURE) | Some(msg::DOWNLOAD) => {}
                             Some(msg::PONG) => {
                                 alive = true;
                                 misses = 0;
@@ -259,6 +269,11 @@ async fn drain(state: &AppState, agent_id: &str, sink: &mut SplitSink<WebSocket,
         }
     }
     for frame in state.registry.take_control(agent_id) {
+        if sink.send(Message::Text(frame.into())).await.is_err() {
+            return;
+        }
+    }
+    for frame in state.message_frames(agent_id, 16) {
         if sink.send(Message::Text(frame.into())).await.is_err() {
             return;
         }

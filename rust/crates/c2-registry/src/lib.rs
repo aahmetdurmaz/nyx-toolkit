@@ -351,6 +351,17 @@ impl Registry {
         inner.pty_in.remove(agent_id).unwrap_or_default()
     }
 
+    /// Wakes every delivery loop of `agent` (ws drain, poll waiter, dns/mail
+    /// pumps) without adding work of its own. Used by the broker.
+    pub fn wake(&self, agent_id: &str) {
+        let notify = {
+            let mut inner = self.lock();
+            self.waiter(&mut inner, agent_id)
+        };
+        notify.notify_one();
+        let _ = self.work_tx.send(agent_id.to_string());
+    }
+
     pub fn enqueue_control(&self, agent_id: &str, frame: String) {
         let notify = {
             let mut inner = self.lock();

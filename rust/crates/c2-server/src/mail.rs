@@ -75,6 +75,7 @@ fn route_frame(state: &AppState, mailboxes: &Mailboxes, value: &Value) {
         });
         state.registry.set_transport(id, Transport::Mail);
         state.registry.touch_agent(id);
+        state.register_messages(id);
         return;
     }
 
@@ -101,6 +102,8 @@ fn route_frame(state: &AppState, mailboxes: &Mailboxes, value: &Value) {
         state
             .registry
             .finish_task(task, task_state, exit_code, output);
+    } else if kind == c2_protocol::msg::ACK {
+        state.ack_message(agent, value);
     } else {
         crate::downloads::route_frame(state, agent, value);
     }
@@ -143,6 +146,11 @@ fn start_outbound(state: Arc<AppState>, config: MailConfig, address: String, mai
                 }));
             }
             for frame in state.registry.take_control(&agent_id) {
+                if let Ok(value) = serde_json::from_str::<Value>(&frame) {
+                    frames.push(value);
+                }
+            }
+            for frame in state.message_frames(&agent_id, 16) {
                 if let Ok(value) = serde_json::from_str::<Value>(&frame) {
                     frames.push(value);
                 }
