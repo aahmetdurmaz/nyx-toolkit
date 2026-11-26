@@ -26,12 +26,12 @@ fn route_frame(state: &AppState, mailboxes: &Mailboxes, value: &Value) {
         return;
     };
     if kind == c2_protocol::msg::HELLO {
-        if value.get("token").and_then(Value::as_str) != Some(state.token.as_str()) {
-            return;
-        }
         let Some(id) = value.get("id").and_then(Value::as_str) else {
             return;
         };
+        if !state.hello_token_ok(id, value.get("token").and_then(Value::as_str).unwrap_or("")) {
+            return;
+        }
         if let Some(mailbox) = value.get("mailbox").and_then(Value::as_str) {
             if !mailbox.is_empty() {
                 mailboxes
@@ -51,6 +51,7 @@ fn route_frame(state: &AppState, mailboxes: &Mailboxes, value: &Value) {
                     .collect()
             })
             .unwrap_or_default();
+        let tags = state.effective_tags(id, tags);
         state.registry.upsert_agent(Agent {
             id: id.to_string(),
             host: value

@@ -12,6 +12,9 @@ pub struct AgentState {
     pub id: Option<String>,
     #[serde(default)]
     pub session: Option<String>,
+    /// Per-agent data-channel bearer issued at check-in.
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 pub fn load(path: &Path) -> AgentState {
@@ -22,7 +25,7 @@ pub fn load(path: &Path) -> AgentState {
 }
 
 pub fn save(path: &Path, state: &AgentState) {
-    if state.id.is_none() && state.session.is_none() {
+    if state.id.is_none() && state.session.is_none() && state.token.is_none() {
         return;
     }
     let Ok(text) = serde_json::to_string(state) else {

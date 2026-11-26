@@ -69,6 +69,11 @@ impl ProvisionStore {
                     config TEXT,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_tags (
+                    id TEXT PRIMARY KEY,
+                    tags TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
                 );",
             )
             .map_err(|error| format!("db {}: {error}", path.display()))?;
@@ -136,6 +141,59 @@ impl ProvisionStore {
             )
             .map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    /// Operator-assigned tags survive reconnects (the agent's hello only
+    /// carries its `--tags` defaults).
+    pub fn set_tags(&self, id: &str, tags: &[String]) -> Result<(), String> {
+        let now = now_ms();
+        let encoded = serde_json::to_string(tags).map_err(|error| error.to_string())?;
+        self.conn()?
+            .execute(
+                "INSERT INTO agent_tags (id, tags, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET tags = ?2, updated_at = ?3",
+                params![id, encoded, now],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn tags(&self, id: &str) -> Option<Vec<String>> {
+        let conn = self.conn().ok()?;
+        let text: Option<String> = conn
+            .query_row(
+                "SELECT tags FROM agent_tags WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        text.and_then(|text| serde_json::from_str(&text).ok())
+    }
+
+    pub fn all_tags(&self) -> Vec<(String, Vec<String>)> {
+        let Ok(conn) = self.conn() else {
+            return Vec::new();
+        };
+        let Ok(mut statement) = conn.prepare("SELECT id, tags FROM agent_tags ORDER BY id")
+        else {
+            return Vec::new();
+        };
+        statement
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let tags: String = row.get(1)?;
+                Ok((id, tags))
+            })
+            .map(|rows| {
+                rows.filter_map(Result::ok)
+                    .filter_map(|(id, tags)| {
+                        serde_json::from_str::<Vec<String>>(&tags).ok().map(|tags| (id, tags))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn save_config(&self, id: &str, transport: &str, config: &Value) -> Result<(), String> {

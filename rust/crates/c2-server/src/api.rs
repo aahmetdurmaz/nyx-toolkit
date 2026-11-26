@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::mpsc;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -17,6 +20,9 @@ use serde_json::{json, Value};
 use crate::AppState;
 
 const INDEX: &str = include_str!("../ui/index.html");
+const XTERM_JS: &str = include_str!("../ui/xterm.js");
+const XTERM_CSS: &str = include_str!("../ui/xterm.css");
+const XTERM_FIT: &str = include_str!("../ui/fit.js");
 
 fn unauthorized(message: &str) -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({ "error": message }))).into_response()
@@ -162,18 +168,18 @@ async fn batch(
     if let Some(response) = guard(&state, &headers) {
         return response;
     }
-    let target = request.target.unwrap_or_else(|| "all".to_string());
+    let target = request
+        .target
+        .or(request.tag)
+        .unwrap_or_else(|| "all".to_string());
     let ids: Vec<String> = state
         .registry
         .list_agents()
         .into_iter()
-        .filter(|agent| {
-            target == "all"
-                || request
-                    .tag
-                    .as_deref()
-                    .map(|tag| agent.tags.iter().any(|value| value == tag))
-                    .unwrap_or(false)
+        .filter(|agent| match target.as_str() {
+            "all" | "" => true,
+            "untagged" => agent.tags.is_empty(),
+            tag => agent.tags.iter().any(|value| value == tag),
         })
         .map(|agent| agent.id)
         .collect();
@@ -296,6 +302,14 @@ async fn reconfigure(
     }
     match crate::gateway::set_transport(&state.provision, &agent_id, &request.transport) {
         Ok(()) => {
+            // Show the new channel immediately instead of leaving the old
+            // one behind until the agent's next hello arrives.
+            if let Some(normalized) = crate::provision::normalize_transport(&request.transport) {
+                state
+                    .registry
+                    .set_transport(&agent_id, c2_registry::Transport::parse(normalized));
+                state.registry.touch_agent(&agent_id);
+            }
             let pushed = crate::admin::push_reconfigure(&state, &agent_id, &request.transport);
             let transport = state
                 .provision
@@ -459,7 +473,28 @@ async fn create_enrollment(
     {
         Ok(token) => {
             tracing::info!(ttl, uses = ?uses, "enrollment token created (api)");
-            Json(json!({ "token": token, "ttl": ttl, "uses": uses })).into_response()
+            let host = state
+                .public_host
+                .lock()
+                .expect("public host")
+                .clone();
+            let port = state
+                .gateway_port
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let binary = if cfg!(windows) { "c2-agent.exe" } else { "c2-agent" };
+            let command = format!(
+                "{binary} --gateway {host}:{port} --enroll {token} --server-pubkey {}",
+                state.noise_keys.public_hex()
+            );
+            Json(json!({
+                "token": token,
+                "ttl": ttl,
+                "uses": uses,
+                "gateway": format!("{host}:{port}"),
+                "serverPubkey": state.noise_keys.public_hex(),
+                "command": command,
+            }))
+            .into_response()
         }
         Err(error) => bad_request(&error),
     }
@@ -537,6 +572,160 @@ async fn revoke_session(
     Json(json!({ "agent": agent, "revoked": revoked })).into_response()
 }
 
+#[derive(Deserialize)]
+struct TagsRequest {
+    tags: Vec<String>,
+}
+
+async fn set_tags(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<TagsRequest>,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let tags: Vec<String> = request
+        .tags
+        .into_iter()
+        .map(|tag| tag.trim().to_lowercase())
+        .filter(|tag| !tag.is_empty() && tag.len() <= 32)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // Operator tags are authoritative and survive reconnects.
+    if let Err(error) = state.provision.set_tags(&agent_id, &tags) {
+        return bad_request(&error);
+    }
+    state.registry.set_tags(&agent_id, tags.clone());
+    tracing::info!(agent = %agent_id, tags = ?tags, "agent tags updated");
+    Json(json!({ "agent": agent_id, "tags": tags })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PtyQuery {
+    token: Option<String>,
+}
+
+/// Browser terminal for a websocket agent: the same PTY frames the admin
+/// client uses, authenticated with the UI token over this socket.
+async fn pty_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    Query(query): Query<PtyQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let expected = state.ui_token.lock().expect("ui token").clone();
+    let Some(expected) = expected else {
+        return unauthorized("api disabled: start the server with --ui-token");
+    };
+    let from_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value == format!("Bearer {expected}"))
+        .unwrap_or(false);
+    let from_query = query.token.as_deref() == Some(expected.as_str());
+    if !from_header && !from_query {
+        return unauthorized("bad token");
+    }
+    if state.registry.get_agent(&agent_id).is_none() {
+        return not_found("no such agent");
+    }
+    if !state.transport_supports_pty(&agent_id) {
+        return bad_request("this transport has no pty; use the line console");
+    }
+    if !state.is_connected(&agent_id) {
+        return bad_request("agent is not connected");
+    }
+    let state = state.clone();
+    ws.on_upgrade(move |socket| bridge_pty(socket, state, agent_id))
+}
+
+async fn bridge_pty(socket: WebSocket, state: Arc<AppState>, agent_id: String) {
+    let conn_id = state.next_conn_id();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (events, mut event_rx) = mpsc::unbounded_channel::<Value>();
+    state.register_pty_admin(conn_id, tx, events);
+    state.set_pty_agent(conn_id, Some(agent_id.clone()));
+    // Warm the shell so the first keystrokes are not lost.
+    state.send_to_agent(&agent_id, &json!({ "type": "pty-open" }));
+    tracing::info!(agent = %agent_id, "operator opened the web terminal");
+    let (mut sink, mut stream) = socket.split();
+    loop {
+        tokio::select! {
+            output = rx.recv() => {
+                match output {
+                    Some(bytes) => {
+                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            event = event_rx.recv() => {
+                let Some(event) = event else { break };
+                let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+                if sink.send(Message::Text(event.to_string().into())).await.is_err() {
+                    break;
+                }
+                if kind == "admin-pty-closed" {
+                    break;
+                }
+            }
+            message = stream.next() => {
+                match message {
+                    Some(Ok(Message::Binary(data))) => {
+                        let encoded = c2_protocol::b64_encode(&data);
+                        state.send_to_agent(&agent_id, &json!({ "type": "pty-in", "data": encoded }));
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                            match value.get("type").and_then(Value::as_str) {
+                                Some("resize") => {
+                                    let cols = value.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
+                                    let rows = value.get("rows").and_then(Value::as_u64).unwrap_or(30) as u16;
+                                    state.send_to_agent(&agent_id, &json!({ "type": "pty-resize", "cols": cols, "rows": rows }));
+                                }
+                                Some("input") => {
+                                    if let Some(data) = value.get("data").and_then(Value::as_str) {
+                                        let encoded = c2_protocol::b64_encode(data.as_bytes());
+                                        state.send_to_agent(&agent_id, &json!({ "type": "pty-in", "data": encoded }));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = sink.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    state.unregister_pty_admin(conn_id);
+    state.set_pty_agent(conn_id, None);
+    let _ = sink.send(Message::Close(None)).await;
+    tracing::info!(agent = %agent_id, "operator closed the web terminal");
+}
+
+async fn xterm_js() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_JS).into_response()
+}
+
+async fn xterm_css() -> Response {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], XTERM_CSS).into_response()
+}
+
+async fn xterm_fit() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_FIT).into_response()
+}
+
 async fn ui() -> Response {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX).into_response()
 }
@@ -546,6 +735,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/health", get(health))
         .route("/agents", get(agents))
         .route("/agents/{id}/run", post(run_agent))
+        .route("/agents/{id}/tags", post(set_tags))
+        .route("/agents/{id}/pty", get(pty_ws))
         .route("/agents/{id}/reconfigure", post(reconfigure))
         .route("/tasks/{id}", get(task))
         .route("/batch", post(batch))
@@ -564,4 +755,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/identities", get(list_identities))
         .route("/agents/{id}/revoke", post(revoke_identity))
         .route("/ui", get(ui))
+        .route("/xterm.js", get(xterm_js))
+        .route("/xterm.css", get(xterm_css))
+        .route("/fit.js", get(xterm_fit))
 }

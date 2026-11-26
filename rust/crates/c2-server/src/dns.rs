@@ -29,7 +29,7 @@ struct Shared {
 fn route_frame(state: &AppState, agent: &str, value: &Value) {
     match value.get("type").and_then(Value::as_str) {
         Some("hello") => {
-            if value.get("token").and_then(Value::as_str) != Some(state.token.as_str()) {
+            if !state.hello_token_ok(agent, value.get("token").and_then(Value::as_str).unwrap_or("")) {
                 return;
             }
             let tags = value
@@ -43,6 +43,7 @@ fn route_frame(state: &AppState, agent: &str, value: &Value) {
                         .collect()
                 })
                 .unwrap_or_default();
+            let tags = state.effective_tags(agent, tags);
             state.registry.upsert_agent(Agent {
                 id: agent.to_string(),
                 host: value

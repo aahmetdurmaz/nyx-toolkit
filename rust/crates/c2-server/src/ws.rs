@@ -97,18 +97,25 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                 if hellod {
                                     continue;
                                 }
-                                if value.get("token").and_then(Value::as_str)
-                                    != Some(state.token.as_str())
-                                {
-                                    tracing::warn!("agent hello with a bad token");
-                                    break;
-                                }
                                 let id = value
                                     .get("id")
                                     .and_then(Value::as_str)
                                     .unwrap_or_default()
                                     .to_string();
                                 if id.is_empty() {
+                                    break;
+                                }
+                                let presented = value
+                                    .get("token")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let shared = presented == state.token;
+                                if !shared
+                                    && !state
+                                        .identities
+                                        .verify_channel_token(&id, presented)
+                                {
+                                    tracing::warn!(agent = %id, "agent hello with a bad token");
                                     break;
                                 }
                                 let tags = value
@@ -122,6 +129,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                             .collect()
                                     })
                                     .unwrap_or_default();
+                                let tags = state.effective_tags(&id, tags);
                                 state.registry.upsert_agent(Agent {
                                     id: id.clone(),
                                     host: value.get("host").and_then(Value::as_str).unwrap_or("").to_string(),

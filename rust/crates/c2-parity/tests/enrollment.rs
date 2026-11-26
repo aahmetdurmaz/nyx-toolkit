@@ -155,9 +155,12 @@ impl Agent {
         let Some(second) = read_frame(&mut stream) else {
             return Value::Null;
         };
-        if initiator.read(&second).is_err() {
+        let Ok(challenge) = initiator.read(&second) else {
             return Value::Null;
-        }
+        };
+        let nonce = String::from_utf8_lossy(&challenge).to_string();
+        let mut request = request;
+        request["nonce"] = json!(nonce);
         let third = initiator.write(&[]).expect("m3");
         write_frame(&mut stream, &third);
         let mut transport = initiator.into_transport().expect("transport");

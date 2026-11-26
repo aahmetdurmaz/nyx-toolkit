@@ -26,6 +26,7 @@ admin_keys = "authorized_keys"
 # identity_db = "c2-identities.redb"   # agent_id -> Noise statik public key (TTL yok)
 # noise_key = "c2-server.key"          # sunucunun Noise statik anahtari (yoksa uretilir)
 # campaign = "default"                 # handshake prologue'una girer; agent ile ayni olmali
+# public_host = "10.0.0.5"             # "New agent" komutunda gorunecek adres (bos = otomatik)
 # session_ttl_secs = 43200   # 12 saat; her check-in'de yenilenir
 # enroll_ttl_secs = 3600     # enrollment token ömrü
 

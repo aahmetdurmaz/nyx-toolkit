@@ -113,8 +113,11 @@ async fn converse(
     responder
         .read(&first)
         .map_err(|error| format!("handshake message 1: {error}"))?;
+    // Freshness challenge: the agent must echo these bytes in its request.
+    // A captured request replayed in another handshake cannot satisfy it.
+    let nonce = random_hex(16);
     let second = responder
-        .write(&[])
+        .write(nonce.as_bytes())
         .map_err(|error| format!("handshake message 2: {error}"))?;
     c2_noise::write_frame(&mut writer, &second)
         .await
@@ -146,6 +149,16 @@ async fn converse(
         .map_err(|error| format!("request: {error}"))?;
     let request: Value = serde_json::from_slice(&plain)
         .map_err(|_| "request is not json".to_string())?;
+    let echoed = request
+        .get("nonce")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !c2_noise::constant_time_eq(echoed.as_bytes(), nonce.as_bytes()) {
+        tracing::warn!(ip = %local_ip, "provision refused: stale or replayed request");
+        let reply = json!({ "type": "provision-error", "error": "replay" });
+        encrypt_and_send(&mut transport, &mut writer, &reply).await?;
+        return Err("refused: replay".to_string());
+    }
     if request.get("type").and_then(Value::as_str) != Some("provision") {
         // Still answer inside the channel so the agent sees a reason.
         let reply = json!({ "type": "provision-error", "error": "bad-type" });
@@ -183,7 +196,23 @@ async fn converse(
         auth = auth.method,
         "agent provisioned"
     );
-    let reply = json!({
+    // Every non-session check-in mints a fresh per-agent bearer for the data
+    // channel. Only the server public key is shared across the fleet.
+    let channel_token = if auth.method == "session" {
+        None
+    } else {
+        let token = random_hex(32);
+        match state.identities.set_channel_token(&auth.agent, &token) {
+            Ok(()) => Some(token),
+            Err(error) => {
+                tracing::warn!(agent = %auth.agent, error = %error, "channel token store failed");
+                let reply = json!({ "type": "provision-error", "error": "token-store" });
+                encrypt_and_send(&mut transport, &mut writer, &reply).await?;
+                return Err("token store failed".to_string());
+            }
+        }
+    };
+    let mut reply = json!({
         "type": "provision",
         "agent": auth.agent,
         "id": auth.agent,
@@ -191,8 +220,17 @@ async fn converse(
         "transport": transport_name,
         "config": agent_config,
     });
+    if let Some(token) = &channel_token {
+        reply["token"] = json!(token);
+    }
     encrypt_and_send(&mut transport, &mut writer, &reply).await?;
     Ok((auth.agent, auth.method))
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buffer = vec![0u8; bytes];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut buffer);
+    c2_noise::hex(&buffer)
 }
 
 async fn encrypt_and_send<W: AsyncWrite + Unpin>(

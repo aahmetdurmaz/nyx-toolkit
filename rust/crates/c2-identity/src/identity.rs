@@ -22,6 +22,8 @@ pub struct Identity {
     pub pubkey: Vec<u8>,
     pub revoked: bool,
     pub registered_at: u64,
+    /// BLAKE3 of the current per-agent data-channel bearer.
+    pub channel_hash: Option<Vec<u8>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -29,6 +31,9 @@ struct Record {
     pubkey: Vec<u8>,
     revoked: bool,
     registered_at: u64,
+    /// BLAKE3 of the data-channel bearer this agent was last issued.
+    #[serde(default)]
+    channel_hash: Option<Vec<u8>>,
 }
 
 fn backend(error: impl std::fmt::Display) -> StoreError {
@@ -95,6 +100,7 @@ impl Identities {
                         pubkey: pubkey.to_vec(),
                         revoked: false,
                         registered_at: now_ms(),
+                        channel_hash: None,
                     };
                     let encoded =
                         serde_json::to_vec(&record).map_err(|error| StoreError(error.to_string()))?;
@@ -122,6 +128,7 @@ impl Identities {
             pubkey: record.pubkey,
             revoked: record.revoked,
             registered_at: record.registered_at,
+            channel_hash: record.channel_hash,
         })
     }
 
@@ -172,6 +179,44 @@ impl Identities {
         changed
     }
 
+    /// Stores the hash of a freshly minted per-agent bearer. Only the hash
+    /// is kept, exactly like session tokens.
+    pub fn set_channel_token(&self, agent_id: &str, token: &str) -> Result<(), StoreError> {
+        let hash = blake3::hash(token.as_bytes()).as_bytes().to_vec();
+        let txn = self.db.begin_write().map_err(backend)?;
+        let outcome = {
+            let mut table = txn.open_table(IDENTITIES).map_err(backend)?;
+            let existing = table
+                .get(agent_id)
+                .map_err(backend)?
+                .map(|value| value.value().to_vec());
+            let Some(bytes) = existing else {
+                return Err(StoreError("identity: unknown agent".to_string()));
+            };
+            let mut record: Record =
+                serde_json::from_slice(&bytes).map_err(|error| StoreError(error.to_string()))?;
+            record.channel_hash = Some(hash);
+            let encoded =
+                serde_json::to_vec(&record).map_err(|error| StoreError(error.to_string()))?;
+            table.insert(agent_id, encoded.as_slice()).map_err(backend)?;
+            Ok(())
+        };
+        txn.commit().map_err(backend)?;
+        outcome
+    }
+
+    /// Constant-time check of a per-agent bearer.
+    pub fn verify_channel_token(&self, agent_id: &str, token: &str) -> bool {
+        let Some(identity) = self.lookup(agent_id) else {
+            return false;
+        };
+        let Some(expected) = identity.channel_hash else {
+            return false;
+        };
+        let actual = blake3::hash(token.as_bytes());
+        c2_noise::constant_time_eq(&expected, actual.as_bytes())
+    }
+
     pub fn is_revoked(&self, agent_id: &str) -> bool {
         self.lookup(agent_id).map(|row| row.revoked).unwrap_or(false)
     }
@@ -195,6 +240,7 @@ impl Identities {
                     pubkey: record.pubkey,
                     revoked: record.revoked,
                     registered_at: record.registered_at,
+                    channel_hash: record.channel_hash,
                 })
             })
             .collect();
@@ -252,6 +298,25 @@ mod tests {
         assert!(store.register("a1", b"key-two").is_err());
         store.register("a1", b"key-one").expect("same key is fine");
         assert!(store.register("", b"key").is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn channel_tokens_are_per_agent_and_constant_time_checked() {
+        let path = temp_db();
+        let store = Identities::open(&path).expect("open");
+        store.register("a1", b"key-one").expect("register");
+        store.register("a2", b"key-two").expect("register");
+        store.set_channel_token("a1", "token-a").expect("set");
+        store.set_channel_token("a2", "token-b").expect("set");
+        assert!(store.verify_channel_token("a1", "token-a"));
+        assert!(store.verify_channel_token("a2", "token-b"));
+        assert!(!store.verify_channel_token("a1", "token-b"));
+        assert!(!store.verify_channel_token("a3", "token-a"));
+        // rotation invalidates the old bearer
+        store.set_channel_token("a1", "token-a2").expect("rotate");
+        assert!(!store.verify_channel_token("a1", "token-a"));
+        assert!(store.verify_channel_token("a1", "token-a2"));
         let _ = std::fs::remove_file(path);
     }
 

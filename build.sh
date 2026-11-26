@@ -45,5 +45,5 @@ echo "  $OUT/c2-server.exe --token <token> --admin-keys <authorized_keys> --ui-t
 echo "    enrollment token: c2-admin> enroll   (veya --enroll-token ile acilista)"
 echo "    web ui (sadece loopback): http://127.0.0.1:8082/api/ui"
 echo "    uzaktan: ssh -L 8082:127.0.0.1:8082 <kullanici>@<sunucu>"
-echo "  $OUT/c2-agent.exe --gateway <server-ip>:8081 --token <token> --enroll <enroll-token> --server-pubkey <server noise public key> [--id <ad>]"
+echo "  $OUT/c2-agent.exe --gateway <server-ip>:8081 --enroll <enroll-token> --server-pubkey <server noise public key> [--id <ad>]"
 echo "  $OUT/c2-admin.exe --server ws://<server-ip>:8080 --identity <id_ed25519>"

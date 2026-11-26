@@ -64,6 +64,9 @@ pub struct ServeArgs {
     /// Campaign id mixed into the handshake prologue.
     #[arg(long)]
     campaign: Option<String>,
+    /// Address agents should use to reach this server (default: detected).
+    #[arg(long)]
+    public_host: Option<String>,
     /// Session token lifetime in seconds (refreshed on every check-in).
     #[arg(long)]
     session_ttl: Option<u64>,
@@ -122,6 +125,7 @@ struct Settings {
     identity_db: PathBuf,
     noise_key: PathBuf,
     campaign: String,
+    public_host: String,
     session_ttl: u64,
     enroll_ttl: u64,
     enroll_tokens: Vec<String>,
@@ -290,6 +294,10 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             .campaign
             .clone()
             .unwrap_or_else(|| file.server.campaign.clone()),
+        public_host: args
+            .public_host
+            .clone()
+            .unwrap_or_else(|| file.server.public_host.clone()),
         session_ttl: args.session_ttl.unwrap_or(file.server.session_ttl_secs),
         enroll_ttl: args.enroll_ttl.unwrap_or(file.server.enroll_ttl_secs),
         enroll_tokens: if args.enroll_token.is_empty() {
@@ -344,6 +352,18 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
                 .or_else(|| file.mail.agent_pop.clone()),
         },
     })
+}
+
+/// The address agents should dial when the operator did not name one: the
+/// primary outbound address of this host. A UDP connect sends no packets.
+fn detected_public_host() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("8.8.8.8:80")?;
+            socket.local_addr()
+        })
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
 }
 
 fn looks_loopback(bind: &str) -> bool {
@@ -406,6 +426,11 @@ pub async fn run(args: ServeArgs) {
         &settings.campaign,
     ));
     println!("noise public key: {}", state.noise_keys.public_hex());
+    *state.public_host.lock().expect("public host") = if settings.public_host.is_empty() {
+        detected_public_host()
+    } else {
+        settings.public_host.clone()
+    };
     state
         .session_ttl
         .store(settings.session_ttl, std::sync::atomic::Ordering::Relaxed);
@@ -527,6 +552,9 @@ pub async fn run(args: ServeArgs) {
     {
         Ok(bound) => {
             gateway_bound = Some(bound);
+            state
+                .gateway_port
+                .store(bound, std::sync::atomic::Ordering::Relaxed);
             println!("gateway listening on {bound}");
             tracing::info!(
                 bind = %settings.gateway_bind,

@@ -21,6 +21,21 @@ pub enum Transport {
 }
 
 impl Transport {
+    /// Accepts the names the operator and the agent use.
+    pub fn parse(name: &str) -> Transport {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.starts_with("mail") || lower == "imap" || lower == "pop" || lower == "pop3" {
+            Transport::Mail
+        } else {
+            match lower.as_str() {
+                "ws" | "websocket" => Transport::Ws,
+                "poll" | "http" | "pull" | "http-poll" => Transport::Poll,
+                "dns" | "udp" => Transport::Dns,
+                _ => Transport::Unknown,
+            }
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Transport::Unknown => "unknown",
@@ -191,10 +206,16 @@ impl Registry {
         let mut inner = self.lock();
         let previous = inner.agents.get(&agent.id).cloned();
         let stored = Agent {
-            transport: previous
-                .as_ref()
-                .map(|p| p.transport)
-                .unwrap_or(Transport::Unknown),
+            // A registered channel is authoritative; only an unknown one
+            // keeps what we already knew.
+            transport: if agent.transport == Transport::Unknown {
+                previous
+                    .as_ref()
+                    .map(|p| p.transport)
+                    .unwrap_or(Transport::Unknown)
+            } else {
+                agent.transport
+            },
             connected: previous.as_ref().map(|p| p.connected).unwrap_or(false),
             last_seen: self.now(),
             ..agent
@@ -241,12 +262,28 @@ impl Registry {
         }
     }
 
+    pub fn set_tags(&self, agent_id: &str, tags: Vec<String>) -> Option<Agent> {
+        let mut inner = self.lock();
+        let agent = inner.agents.get_mut(agent_id)?;
+        agent.tags = tags;
+        Some(agent.clone())
+    }
+
+    /// A websocket agent is online only while its socket is up — a channel
+    /// switch must not leave a ghost "online" row behind. Pull transports
+    /// (poll/dns/mail) are online as long as they keep checking in.
     pub fn is_agent_offline(&self, agent_id: &str) -> bool {
         let now = self.now();
         let inner = self.lock();
         match inner.agents.get(agent_id) {
             None => true,
-            Some(agent) => now.saturating_sub(agent.last_seen) > OFFLINE_MS,
+            Some(agent) => {
+                let stale = now.saturating_sub(agent.last_seen) > OFFLINE_MS;
+                match agent.transport {
+                    Transport::Ws => !agent.connected || stale,
+                    _ => stale,
+                }
+            }
         }
     }
 

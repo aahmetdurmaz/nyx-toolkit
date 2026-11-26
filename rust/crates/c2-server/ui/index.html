@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>c2 console</title>
+<link rel="stylesheet" href="/api/xterm.css">
+<script src="/api/xterm.js"></script>
+<script src="/api/fit.js"></script>
 <style>
   :root {
     --rail: #101828;
@@ -128,6 +131,15 @@
   .view-head h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: -.01em; }
   .view-head .meta { color: var(--muted); font-size: 12px; padding-bottom: 2px; }
   .view-head .actions { margin-left: auto; display: flex; gap: 8px; }
+  .fleet-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .fleet-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 12px; cursor: pointer; }
+  .fleet-chip .count { color: var(--subtle); font-size: 11px; }
+  .fleet-chip.on { border-color: var(--accent); color: var(--accent); background: rgba(29,78,216,.08); }
+  .term-wrap { height: 360px; background: #0b0f16; border: 1px solid var(--border); border-radius: 8px; padding: 8px; overflow: hidden; }
+  .term-wrap .xterm { height: 100%; }
+  .term-bar { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  .term-bar .spacer { margin-left: auto; }
+  .cmd-box { font-family: var(--mono); font-size: 12px; background: var(--surface-3); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; word-break: break-all; user-select: all; }
 
   .tile { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
   .tile-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
@@ -211,7 +223,205 @@
   .overlay { position: fixed; inset: 0; background: rgba(16,24,40,.28); opacity: 0; pointer-events: none; transition: opacity .18s; z-index: 35; }
   .overlay.on { opacity: 1; pointer-events: auto; }
 
-  /* ---------- console dock ---------- */
+  /* ---------- tags ---------- */
+function tagEditor(agent) {
+  const wrap = el("div");
+  const chips = el("div", { style: "display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px" });
+  const render = () => {
+    chips.replaceChildren();
+    for (const tag of agent.tags || []) {
+      const chip = el("span", { class: "tag" }, [
+        el("span", { text: tag }),
+        el("button", {
+          class: "tag-x", text: "×", style: "margin-left:6px;border:0;background:none;cursor:pointer;color:inherit",
+          onclick: () => saveTags(agent.id, (agent.tags || []).filter((value) => value !== tag)),
+        }),
+      ]);
+      chips.appendChild(chip);
+    }
+    if (!(agent.tags || []).length) chips.appendChild(el("span", { class: "muted", text: "no tags" }));
+  };
+  render();
+  wrap.appendChild(chips);
+  const row = el("div", { style: "display:flex;gap:6px" });
+  const input = el("input", { class: "input", placeholder: "add tag", style: "flex:1" });
+  const add = el("button", {
+    class: "btn", text: "Add",
+    onclick: () => {
+      const tag = input.value.trim().toLowerCase();
+      if (!tag) return;
+      const next = Array.from(new Set([...(agent.tags || []), tag]));
+      saveTags(agent.id, next);
+    },
+  });
+  input.addEventListener("keydown", (event) => { if (event.key === "Enter") add.click(); });
+  row.appendChild(input);
+  row.appendChild(add);
+  wrap.appendChild(row);
+  return wrap;
+}
+
+async function saveTags(agentId, tags) {
+  try {
+    await api("/api/agents/" + encodeURIComponent(agentId) + "/tags", {
+      method: "POST",
+      body: JSON.stringify({ tags }),
+    });
+    toast("tags updated", "ok");
+    await refreshAgents();
+    const updated = state.agents.find((agent) => agent.id === agentId);
+    if (updated) openAgent(updated);
+  } catch (error) { toast("Tags failed: " + error.message, "err"); }
+}
+
+/* ---------- terminal ---------- */
+let activeTerm = null;
+
+function closeTerminal() {
+  if (!activeTerm) return;
+  try { if (activeTerm.socket) activeTerm.socket.close(); } catch (error) { /* noop */ }
+  try { activeTerm.term.dispose(); } catch (error) { /* already gone */ }
+  activeTerm = null;
+}
+
+function newTerminal(convertEol) {
+  const term = new Terminal({
+    convertEol,
+    cursorBlink: true,
+    fontSize: 12.5,
+    fontFamily: '"Cascadia Mono", "JetBrains Mono", Consolas, monospace',
+    theme: { background: "#0b0f16", foreground: "#d7dee9", cursor: "#7aa2ff", selectionBackground: "#25324a" },
+    scrollback: 4000,
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  return { term, fit };
+}
+
+function mountTerminal(mount, agent) {
+  closeTerminal();
+  const isPty = String(agent.transport || "").indexOf("ws") === 0;
+  const bar = el("div", { class: "term-bar" });
+  const badge = el("span", { class: "tag", text: isPty ? "pty" : "line" });
+  bar.appendChild(badge);
+  const hint = el("span", { class: "muted", text: isPty ? "interactive shell over websocket" : "command / response over " + agent.transport });
+  bar.appendChild(hint);
+  const spacer = el("span", { class: "spacer" });
+  bar.appendChild(spacer);
+  const wrap = el("div", { class: "term-wrap" });
+  const connect = el("button", { class: "btn primary", text: isPty ? "Open PTY" : "Connect" });
+  bar.appendChild(connect);
+  mount.appendChild(bar);
+  mount.appendChild(wrap);
+
+  const { term, fit } = newTerminal(!isPty);
+  term.open(wrap);
+  try { fit.fit(); } catch (error) { /* hidden */ }
+  window.addEventListener("resize", () => { try { fit.fit(); } catch (error) { /* noop */ } });
+  term.writeln("\x1b[2m" + agent.id + " · " + agent.transport + "\x1b[0m");
+  if (!agent.online) {
+    term.writeln("\x1b[33magent is offline\x1b[0m");
+  } else if (!isPty) {
+    term.writeln("\x1b[2mtype a command, Enter runs it on the agent\x1b[0m");
+    startLineConsole(term, agent);
+    connect.textContent = "Clear";
+    connect.onclick = () => term.clear();
+    connect.classList.remove("primary");
+  }
+  activeTerm = { term, socket: null };
+
+  if (isPty) {
+    connect.onclick = () => {
+      if (!agent.online) { toast("agent is offline"); return; }
+      startPty(term, fit, agent, connect, badge);
+    };
+  }
+}
+
+function startLineConsole(term, agent) {
+  let buffer = "";
+  const prompt = () => term.write("\r\n\x1b[36m$\x1b[0m ");
+  prompt();
+  term.onData(async (data) => {
+    for (const ch of data) {
+      if (ch === "\r") {
+        const command = buffer.trim();
+        buffer = "";
+        if (!command) { prompt(); continue; }
+        term.write("\r\n");
+        await execLine(term, agent.id, command);
+        prompt();
+      } else if (ch === "\u007f") {
+        if (buffer) { buffer = buffer.slice(0, -1); term.write("\b \b"); }
+      } else if (ch >= " ") {
+        buffer += ch;
+        term.write(ch);
+      }
+    }
+  });
+}
+
+async function execLine(term, agentId, command) {
+  try {
+    const result = await api("/api/agents/" + encodeURIComponent(agentId) + "/run", {
+      method: "POST",
+      body: JSON.stringify({ cmd: command }),
+    });
+    const finished = await waitTask(result.task);
+    if (!finished) { term.writeln("\x1b[31mtimeout waiting for the agent\x1b[0m"); return; }
+    const output = String(finished.output || "").replace(/\r\n/g, "\n").replace(/\n/g, "\r\n");
+    if (output) term.write(output);
+    if (!output.endsWith("\r\n") && output) term.write("\r\n");
+    term.writeln("\x1b[2m[" + finished.state + " · exit " + (finished.exitCode === null ? "-" : finished.exitCode) + "]\x1b[0m");
+  } catch (error) {
+    term.writeln("\x1b[31m" + error.message + "\x1b[0m");
+  }
+}
+
+function startPty(term, fit, agent, button, badge) {
+  try { fit.fit(); } catch (error) { /* noop */ }
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  const url = scheme + "://" + location.host + "/api/agents/" + encodeURIComponent(agent.id) +
+    "/pty?token=" + encodeURIComponent(state.token) + "&cols=" + term.cols + "&rows=" + term.rows;
+  const socket = new WebSocket(url);
+  socket.binaryType = "arraybuffer";
+  if (activeTerm) activeTerm.socket = socket;
+  button.textContent = "Disconnect";
+  button.classList.remove("primary");
+  button.onclick = () => socket.close();
+  socket.onopen = () => {
+    badge.textContent = "pty live";
+    term.focus();
+  };
+  socket.onmessage = (event) => {
+    if (typeof event.data === "string") {
+      try {
+        const value = JSON.parse(event.data);
+        if (value.type === "admin-session-mode") {
+          term.writeln("\r\n\x1b[33mtransport changed to " + value.transport + " (" + value.mode + "); reopening the terminal\x1b[0m");
+          socket.close();
+          setTimeout(() => refreshAgents(), 400);
+        }
+      } catch (error) { /* ignore */ }
+      return;
+    }
+    term.write(new Uint8Array(event.data));
+  };
+  socket.onclose = () => {
+    button.textContent = "Open PTY";
+    button.classList.add("primary");
+    badge.textContent = "pty";
+    button.onclick = () => startPty(term, fit, state.agents.find((row) => row.id === agent.id) || agent, button, badge);
+    term.writeln("\r\n\x1b[2m[session closed]\x1b[0m");
+  };
+  socket.onerror = () => term.writeln("\r\n\x1b[31m[terminal connection failed]\x1b[0m");
+  term.onData((data) => { if (socket.readyState === WebSocket.OPEN) socket.send(new TextEncoder().encode(data)); });
+  term.onResize(({ cols, rows }) => {
+    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "resize", cols, rows }));
+  });
+}
+
+/* ---------- console dock ---------- */
   .dock {
     position: fixed; left: 212px; right: 0; bottom: 0; height: 260px; background: var(--surface);
     border-top: 1px solid var(--border); transform: translateY(102%); transition: transform .18s ease; z-index: 30;
@@ -326,10 +536,11 @@
           <h1>Agents</h1>
           <div class="meta" id="agents-meta">—</div>
           <div class="actions">
-            <button class="btn" id="agents-all-run">Run on all</button>
+            <button class="btn" id="agents-all-run" title="Run a command on the selected group">Run command</button>
             <button class="btn primary" id="agents-list">Refresh</button>
           </div>
         </div>
+        <div class="fleet-bar" id="fleet-bar"></div>
         <div class="tile">
           <div class="toolbar">
             <select id="agents-filter">
@@ -402,11 +613,15 @@
         <div class="tile" style="margin-bottom:16px">
           <div class="tile-head">
             <h2>Enrollment</h2>
-            <div style="margin-left:auto"><button class="btn primary" id="enroll-new">New token</button></div>
+            <div style="margin-left:auto"><button class="btn primary" id="enroll-new">New agent</button></div>
           </div>
           <div id="enroll-token" style="display:none;padding:14px 16px;border-bottom:1px solid var(--border)">
-            <div class="muted" style="margin-bottom:6px">Start the agent with this once — it is never written to the agent's disk.</div>
-            <div class="mono" id="enroll-token-value" style="word-break:break-all"></div>
+            <div class="muted" style="margin-bottom:6px">Run this on the target machine. One-time enrollment token, the server's pinned key, nothing else.</div>
+            <div class="cmd-box" id="enroll-command"></div>
+            <div style="display:flex;gap:8px;margin-top:10px">
+              <button class="btn" id="enroll-copy">Copy command</button>
+              <span class="muted" id="enroll-note"></span>
+            </div>
           </div>
           <table id="sessions-table">
             <thead><tr>
@@ -502,6 +717,7 @@ const state = {
   downloads: [],
   provisioning: [],
   sessions: [],
+  tagFilter: "",
   timer: null,
 };
 
@@ -726,9 +942,36 @@ async function refreshProvisioning() {
 }
 
 /* ---------- agents ---------- */
+function fleetTags() {
+  const counts = new Map();
+  for (const agent of state.agents) {
+    for (const tag of agent.tags || []) counts.set(tag, (counts.get(tag) || 0) + 1);
+  }
+  return [...counts.entries()].sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]));
+}
+
+function renderFleetBar() {
+  const bar = $("fleet-bar");
+  const online = state.agents.filter((agent) => agent.online).length;
+  const untagged = state.agents.filter((agent) => !(agent.tags || []).length).length;
+  const chip = (key, label, count) => el("button", {
+    class: "fleet-chip" + (state.tagFilter === key ? " on" : ""),
+    onclick: () => { state.tagFilter = state.tagFilter === key ? "" : key; renderAgents(); renderFleetBar(); },
+  }, [el("span", { text: label }), el("span", { class: "count", text: String(count) })]);
+  bar.replaceChildren();
+  bar.appendChild(chip("", "All", state.agents.length));
+  bar.appendChild(chip("__online__", "Online", online));
+  bar.appendChild(chip("__untagged__", "Untagged", untagged));
+  for (const [tag, count] of fleetTags()) bar.appendChild(chip(tag, tag, count));
+}
+
 function visibleAgents() {
   return state.agents.filter((agent) => {
     if (state.transport && String(agent.transport).indexOf(state.transport) !== 0) return false;
+    if (state.tagFilter === "__online__" && !agent.online) return false;
+    if (state.tagFilter === "__untagged__" && (agent.tags || []).length) return false;
+    if (state.tagFilter && state.tagFilter !== "__online__" && state.tagFilter !== "__untagged__"
+      && !(agent.tags || []).includes(state.tagFilter)) return false;
     if (state.status === "online" && !agent.online) return false;
     if (state.status === "offline" && agent.online) return false;
     if (state.filter) {
@@ -762,6 +1005,7 @@ function renderAgents() {
     row.addEventListener("click", () => openAgent(agent));
     body.appendChild(row);
   }
+  renderFleetBar();
   const online = state.agents.filter((agent) => agent.online).length;
   $("agents-meta").textContent = state.agents.length + " agents · " + online + " online";
   $("agents-count").textContent = rows.length === state.agents.length ? "" : rows.length + " shown";
@@ -778,6 +1022,7 @@ function openDrawer(title, subtitle, body, foot) {
   $("overlay").classList.add("on");
 }
 function closeDrawer() {
+  closeTerminal();
   $("drawer").classList.remove("open");
   $("overlay").classList.remove("on");
 }
@@ -810,12 +1055,12 @@ async function openAgent(agent) {
   }
   body.appendChild(seg);
 
-  body.appendChild(el("div", { class: "section-label", text: "Command" }));
-  const input = el("textarea", { class: "input", placeholder: "PowerShell command — runs on the agent" });
-  body.appendChild(input);
-  const runButton = el("button", { class: "btn primary", text: "Run command", style: "margin-top:8px" });
-  runButton.onclick = () => runOn(agent.id, input.value.trim());
-  body.appendChild(runButton);
+  body.appendChild(el("div", { class: "section-label", text: "Tags" }));
+  body.appendChild(tagEditor(agent));
+
+  body.appendChild(el("div", { class: "section-label", text: "Terminal" }));
+  const terminalMount = el("div");
+  body.appendChild(terminalMount);
 
   body.appendChild(el("div", { class: "section-label", text: "Subscriptions" }));
   const subs = el("div", { class: "muted", text: "loading…" });
@@ -831,6 +1076,8 @@ async function openAgent(agent) {
   openDrawer(agent.id, agent.host + " · " + (agent.online ? "online" : "offline"), body, [
     el("button", { class: "btn", text: "Close", onclick: closeDrawer }),
   ]);
+  // xterm needs the drawer laid out before it measures itself.
+  setTimeout(() => mountTerminal(terminalMount, agent), 60);
 }
 
 async function reconfigure(agentId, transport) {
@@ -846,6 +1093,204 @@ async function reconfigure(agentId, transport) {
   } catch (error) {
     toast("Transport change failed: " + error.message, "err");
   }
+}
+
+/* ---------- tags ---------- */
+function tagEditor(agent) {
+  const wrap = el("div");
+  const chips = el("div", { style: "display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px" });
+  const render = () => {
+    chips.replaceChildren();
+    for (const tag of agent.tags || []) {
+      const chip = el("span", { class: "tag" }, [
+        el("span", { text: tag }),
+        el("button", {
+          class: "tag-x", text: "×", style: "margin-left:6px;border:0;background:none;cursor:pointer;color:inherit",
+          onclick: () => saveTags(agent.id, (agent.tags || []).filter((value) => value !== tag)),
+        }),
+      ]);
+      chips.appendChild(chip);
+    }
+    if (!(agent.tags || []).length) chips.appendChild(el("span", { class: "muted", text: "no tags" }));
+  };
+  render();
+  wrap.appendChild(chips);
+  const row = el("div", { style: "display:flex;gap:6px" });
+  const input = el("input", { class: "input", placeholder: "add tag", style: "flex:1" });
+  const add = el("button", {
+    class: "btn", text: "Add",
+    onclick: () => {
+      const tag = input.value.trim().toLowerCase();
+      if (!tag) return;
+      const next = Array.from(new Set([...(agent.tags || []), tag]));
+      saveTags(agent.id, next);
+    },
+  });
+  input.addEventListener("keydown", (event) => { if (event.key === "Enter") add.click(); });
+  row.appendChild(input);
+  row.appendChild(add);
+  wrap.appendChild(row);
+  return wrap;
+}
+
+async function saveTags(agentId, tags) {
+  try {
+    await api("/api/agents/" + encodeURIComponent(agentId) + "/tags", {
+      method: "POST",
+      body: JSON.stringify({ tags }),
+    });
+    toast("tags updated", "ok");
+    await refreshAgents();
+    const updated = state.agents.find((agent) => agent.id === agentId);
+    if (updated) openAgent(updated);
+  } catch (error) { toast("Tags failed: " + error.message, "err"); }
+}
+
+/* ---------- terminal ---------- */
+let activeTerm = null;
+
+function closeTerminal() {
+  if (!activeTerm) return;
+  try { if (activeTerm.socket) activeTerm.socket.close(); } catch (error) { /* noop */ }
+  try { activeTerm.term.dispose(); } catch (error) { /* already gone */ }
+  activeTerm = null;
+}
+
+function newTerminal(convertEol) {
+  const term = new Terminal({
+    convertEol,
+    cursorBlink: true,
+    fontSize: 12.5,
+    fontFamily: '"Cascadia Mono", "JetBrains Mono", Consolas, monospace',
+    theme: { background: "#0b0f16", foreground: "#d7dee9", cursor: "#7aa2ff", selectionBackground: "#25324a" },
+    scrollback: 4000,
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  return { term, fit };
+}
+
+function mountTerminal(mount, agent) {
+  closeTerminal();
+  const isPty = String(agent.transport || "").indexOf("ws") === 0;
+  const bar = el("div", { class: "term-bar" });
+  const badge = el("span", { class: "tag", text: isPty ? "pty" : "line" });
+  bar.appendChild(badge);
+  const hint = el("span", { class: "muted", text: isPty ? "interactive shell over websocket" : "command / response over " + agent.transport });
+  bar.appendChild(hint);
+  const spacer = el("span", { class: "spacer" });
+  bar.appendChild(spacer);
+  const wrap = el("div", { class: "term-wrap" });
+  const connect = el("button", { class: "btn primary", text: isPty ? "Open PTY" : "Connect" });
+  bar.appendChild(connect);
+  mount.appendChild(bar);
+  mount.appendChild(wrap);
+
+  const { term, fit } = newTerminal(!isPty);
+  term.open(wrap);
+  try { fit.fit(); } catch (error) { /* hidden */ }
+  window.addEventListener("resize", () => { try { fit.fit(); } catch (error) { /* noop */ } });
+  term.writeln("\x1b[2m" + agent.id + " · " + agent.transport + "\x1b[0m");
+  if (!agent.online) {
+    term.writeln("\x1b[33magent is offline\x1b[0m");
+  } else if (!isPty) {
+    term.writeln("\x1b[2mtype a command, Enter runs it on the agent\x1b[0m");
+    startLineConsole(term, agent);
+    connect.textContent = "Clear";
+    connect.onclick = () => term.clear();
+    connect.classList.remove("primary");
+  }
+  activeTerm = { term, socket: null };
+
+  if (isPty) {
+    connect.onclick = () => {
+      if (!agent.online) { toast("agent is offline"); return; }
+      startPty(term, fit, agent, connect, badge);
+    };
+  }
+}
+
+function startLineConsole(term, agent) {
+  let buffer = "";
+  const prompt = () => term.write("\r\n\x1b[36m$\x1b[0m ");
+  prompt();
+  term.onData(async (data) => {
+    for (const ch of data) {
+      if (ch === "\r") {
+        const command = buffer.trim();
+        buffer = "";
+        if (!command) { prompt(); continue; }
+        term.write("\r\n");
+        await execLine(term, agent.id, command);
+        prompt();
+      } else if (ch === "\u007f") {
+        if (buffer) { buffer = buffer.slice(0, -1); term.write("\b \b"); }
+      } else if (ch >= " ") {
+        buffer += ch;
+        term.write(ch);
+      }
+    }
+  });
+}
+
+async function execLine(term, agentId, command) {
+  try {
+    const result = await api("/api/agents/" + encodeURIComponent(agentId) + "/run", {
+      method: "POST",
+      body: JSON.stringify({ cmd: command }),
+    });
+    const finished = await waitTask(result.task);
+    if (!finished) { term.writeln("\x1b[31mtimeout waiting for the agent\x1b[0m"); return; }
+    const output = String(finished.output || "").replace(/\r\n/g, "\n").replace(/\n/g, "\r\n");
+    if (output) term.write(output);
+    if (!output.endsWith("\r\n") && output) term.write("\r\n");
+    term.writeln("\x1b[2m[" + finished.state + " · exit " + (finished.exitCode === null ? "-" : finished.exitCode) + "]\x1b[0m");
+  } catch (error) {
+    term.writeln("\x1b[31m" + error.message + "\x1b[0m");
+  }
+}
+
+function startPty(term, fit, agent, button, badge) {
+  try { fit.fit(); } catch (error) { /* noop */ }
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  const url = scheme + "://" + location.host + "/api/agents/" + encodeURIComponent(agent.id) +
+    "/pty?token=" + encodeURIComponent(state.token) + "&cols=" + term.cols + "&rows=" + term.rows;
+  const socket = new WebSocket(url);
+  socket.binaryType = "arraybuffer";
+  if (activeTerm) activeTerm.socket = socket;
+  button.textContent = "Disconnect";
+  button.classList.remove("primary");
+  button.onclick = () => socket.close();
+  socket.onopen = () => {
+    badge.textContent = "pty live";
+    term.focus();
+  };
+  socket.onmessage = (event) => {
+    if (typeof event.data === "string") {
+      try {
+        const value = JSON.parse(event.data);
+        if (value.type === "admin-session-mode") {
+          term.writeln("\r\n\x1b[33mtransport changed to " + value.transport + " (" + value.mode + "); reopening the terminal\x1b[0m");
+          socket.close();
+          setTimeout(() => refreshAgents(), 400);
+        }
+      } catch (error) { /* ignore */ }
+      return;
+    }
+    term.write(new Uint8Array(event.data));
+  };
+  socket.onclose = () => {
+    button.textContent = "Open PTY";
+    button.classList.add("primary");
+    badge.textContent = "pty";
+    button.onclick = () => startPty(term, fit, state.agents.find((row) => row.id === agent.id) || agent, button, badge);
+    term.writeln("\r\n\x1b[2m[session closed]\x1b[0m");
+  };
+  socket.onerror = () => term.writeln("\r\n\x1b[31m[terminal connection failed]\x1b[0m");
+  term.onData((data) => { if (socket.readyState === WebSocket.OPEN) socket.send(new TextEncoder().encode(data)); });
+  term.onResize(({ cols, rows }) => {
+    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "resize", cols, rows }));
+  });
 }
 
 /* ---------- console dock ---------- */
@@ -889,14 +1334,16 @@ async function runOn(agentId, cmd) {
 }
 
 $("agents-all-run").onclick = () => {
+  const target = state.tagFilter === "__online__" ? "" : state.tagFilter;
+  const group = target === "" ? "all agents" : target === "__untagged__" ? "untagged agents" : "tag · " + target;
   const body = el("div");
-  const cmd = el("textarea", { class: "input", placeholder: "PowerShell command for every agent" });
+  const cmd = el("textarea", { class: "input", placeholder: "PowerShell command for the group" });
   body.appendChild(el("div", { class: "field" }, [
     el("label", { text: "Command" }),
     cmd,
   ]));
-  const count = state.agents.length;
-  openDrawer("Run on all agents", count + " target" + (count === 1 ? "" : "s"), body, [
+  const count = visibleAgents().length;
+  openDrawer("Run on " + group, count + " target" + (count === 1 ? "" : "s"), body, [
     el("button", { class: "btn", text: "Cancel", onclick: closeDrawer }),
     el("button", {
       class: "btn primary", text: "Run", onclick: async () => {
@@ -906,7 +1353,7 @@ $("agents-all-run").onclick = () => {
         try {
           const result = await api("/api/batch", {
             method: "POST",
-            body: JSON.stringify({ cmd: command, target: "all" }),
+            body: JSON.stringify({ cmd: command, target: target || "all" }),
           });
           if (!result.batch) { toast("No agents to run on"); return; }
           dockOpen("batch #" + result.batch, result.agents + " agents");
@@ -1178,10 +1625,17 @@ function renderSessions() {
 $("enroll-new").onclick = async () => {
   try {
     const result = await api("/api/enrollments", { method: "POST", body: JSON.stringify({}) });
-    $("enroll-token-value").textContent = "--enroll " + result.token;
+    $("enroll-command").textContent = result.command;
+    $("enroll-note").textContent = "token expires in " + result.ttl + "s · single use";
     $("enroll-token").style.display = "";
-    toast("enrollment token created · single use", "ok");
+    toast("New agent command ready", "ok");
   } catch (error) { toast(error.message, "err"); }
+};
+$("enroll-copy").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("enroll-command").textContent);
+    toast("Command copied", "ok");
+  } catch (error) { toast("Copy failed: " + error.message, "err"); }
 };
 
 function openProvision(row) {

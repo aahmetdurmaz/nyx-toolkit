@@ -47,6 +47,8 @@ pub struct Server {
     pub session_ttl_secs: u64,
     /// Lifetime of a freshly created enrollment token.
     pub enroll_ttl_secs: u64,
+    /// Address agents should use to reach this server (default: detected).
+    pub public_host: String,
     /// Agent/admin shared secret (`C2_TOKEN` also works).
     pub token: Option<String>,
     /// OpenSSH `authorized_keys` of admins (default `authorized_keys`).
@@ -75,6 +77,7 @@ impl Default for Server {
             session_ttl_secs: 12 * 60 * 60,
             enroll_ttl_secs: 60 * 60,
             token: None,
+            public_host: String::new(),
             admin_keys: "authorized_keys".to_string(),
             enroll_token: None,
         }

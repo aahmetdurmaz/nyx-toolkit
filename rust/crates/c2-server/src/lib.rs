@@ -93,6 +93,9 @@ pub struct AppState {
     /// Default lifetimes, in seconds (set once at startup).
     pub session_ttl: AtomicU64,
     pub enroll_ttl: AtomicU64,
+    /// Address and port an agent should use; shown in the generated command.
+    pub public_host: Mutex<String>,
+    pub gateway_port: std::sync::atomic::AtomicU16,
 }
 
 /// Durable file locations owned by the server.
@@ -161,6 +164,8 @@ impl AppState {
             noise_keys,
             session_ttl: AtomicU64::new(12 * 60 * 60),
             enroll_ttl: AtomicU64::new(60 * 60),
+            public_host: Mutex::new(String::new()),
+            gateway_port: std::sync::atomic::AtomicU16::new(0),
         }
     }
 
@@ -177,6 +182,20 @@ impl AppState {
             .lock()
             .expect("sockets mutex")
             .contains_key(agent_id)
+    }
+
+    /// A hello is authentic with the fleet token (legacy/direct agents) or
+    /// with that agent's own bearer issued at provisioning.
+    pub fn hello_token_ok(&self, agent: &str, token: &str) -> bool {
+        token == self.token || self.identities.verify_channel_token(agent, token)
+    }
+
+    /// Operator-assigned tags win over the ones the agent was started with.
+    pub fn effective_tags(&self, agent: &str, hello_tags: Vec<String>) -> Vec<String> {
+        match self.provision.tags(agent) {
+            Some(tags) if !tags.is_empty() => tags,
+            _ => hello_tags,
+        }
     }
 
     /// Called whenever an agent registers on any transport: creates its
@@ -366,16 +385,28 @@ pub fn check_bearer(header: Option<&str>, token: &str) -> bool {
     }
 }
 
+/// The fleet-wide token still works, but a provisioned agent presents its
+/// own bearer together with its id: tokens are per agent, the server public
+/// key is the only shared secret.
 async fn auth(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
     let header = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
     if check_bearer(header, &state.token) {
-        next.run(request).await
-    } else {
-        unauthorized()
+        return next.run(request).await;
     }
+    let bearer = header.and_then(|value| value.strip_prefix("Bearer "));
+    let agent = request
+        .headers()
+        .get("x-c2-agent")
+        .and_then(|value| value.to_str().ok());
+    if let (Some(token), Some(agent)) = (bearer, agent) {
+        if state.identities.verify_channel_token(agent, token) {
+            return next.run(request).await;
+        }
+    }
+    unauthorized()
 }
 
 async fn health() -> Response {
@@ -521,6 +552,7 @@ async fn heartbeat(State(state): State<Arc<AppState>>, body: axum::body::Body) -
                         .collect()
                 })
                 .unwrap_or_default();
+            let tags = state.effective_tags(agent_id, tags);
             state.registry.upsert_agent(Agent {
                 id: agent_id.to_string(),
                 host: value

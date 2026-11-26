@@ -289,6 +289,7 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
                     let body = translate_outbound(&agent_id, &value);
                     let _ = client
                         .post(format!("{base}/result"))
+                        .header("X-C2-Agent", &agent_id)
                         .bearer_auth(&token)
                         .json(&body)
                         .send()
@@ -320,6 +321,7 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
                     });
                     let _ = client
                         .post(format!("{base}/heartbeat"))
+                        .header("X-C2-Agent", &agent_id)
                         .bearer_auth(&token)
                         .json(&body)
                         .send()
@@ -331,6 +333,7 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
         while !rt.poll_cancel.load(Ordering::SeqCst) {
             let response = client
                 .get(format!("{}/poll?agent={}", http_url, rt.agent_id))
+                .header("X-C2-Agent", rt.agent_id.as_str())
                 .bearer_auth(&rt.token)
                 .send()
                 .await;
@@ -747,18 +750,6 @@ async fn try_provision(
     pinned: &[u8; c2_noise::KEY_LEN],
     campaign: &str,
 ) -> Result<Value, String> {
-    let request = json!({
-        "type": "provision",
-        "token": hello.get("token").cloned().unwrap_or(Value::Null),
-        "id": hello.get("id").cloned().unwrap_or(Value::Null),
-        "host": hello.get("host").cloned().unwrap_or(Value::Null),
-        "user": hello.get("user").cloned().unwrap_or(Value::Null),
-        "os": hello.get("os").cloned().unwrap_or(Value::Null),
-        "tags": hello.get("tags").cloned().unwrap_or(Value::Null),
-        "machineid": hello.get("machineid").cloned().unwrap_or(Value::Null),
-        "session": hello.get("session").cloned().unwrap_or(Value::Null),
-        "enroll": enroll,
-    });
     let exchange = async {
         let mut stream = tokio::net::TcpStream::connect(gateway)
             .await
@@ -776,9 +767,25 @@ async fn try_provision(
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "gateway closed during handshake".to_string())?;
-        initiator
+        // Message 2 carries the server's freshness challenge; echoing it
+        // makes a captured request useless in any other handshake.
+        let challenge = initiator
             .read(&second)
             .map_err(|error| format!("handshake: {error}"))?;
+        let nonce = String::from_utf8_lossy(&challenge).to_string();
+        let request = json!({
+            "type": "provision",
+            "token": hello.get("token").cloned().unwrap_or(Value::Null),
+            "id": hello.get("id").cloned().unwrap_or(Value::Null),
+            "host": hello.get("host").cloned().unwrap_or(Value::Null),
+            "user": hello.get("user").cloned().unwrap_or(Value::Null),
+            "os": hello.get("os").cloned().unwrap_or(Value::Null),
+            "tags": hello.get("tags").cloned().unwrap_or(Value::Null),
+            "machineid": hello.get("machineid").cloned().unwrap_or(Value::Null),
+            "session": hello.get("session").cloned().unwrap_or(Value::Null),
+            "enroll": enroll,
+            "nonce": nonce,
+        });
         let third = initiator.write(&[]).map_err(|error| error.to_string())?;
         c2_noise::write_frame(&mut stream, &third)
             .await
@@ -836,12 +843,13 @@ pub async fn run(args: AgentArgs) {
         .clone()
         .or_else(|| std::env::var("C2_TOKEN").ok())
         .filter(|value| !value.is_empty());
-    let Some(token) = token else {
+    if token.is_none() && args.gateway.is_none() {
         eprintln!(
-            "usage: c2 agent --gateway <host:port> --token <t> --enroll <token> [--id name] [--tags a,b]"
+            "usage: c2 agent --gateway <host:port> --enroll <token> --server-pubkey <hex> [--id name] [--tags a,b]"
         );
         std::process::exit(1);
-    };
+    }
+    let token = token.unwrap_or_default();
 
     let saved = session::load(&args.state);
     let mut agent_id = args
@@ -870,6 +878,9 @@ pub async fn run(args: AgentArgs) {
         if agent_id != "agent" {
             hello["session"] = json!(saved_session);
         }
+    }
+    if let Some(saved_token) = &saved.token {
+        hello["token"] = json!(saved_token);
     }
     if let Some(mailbox) = &args.mail_address {
         hello["mailbox"] = json!(mailbox);
@@ -918,15 +929,24 @@ pub async fn run(args: AgentArgs) {
             }
             if let Some(token) = reply.get("session").and_then(Value::as_str) {
                 hello["session"] = json!(token);
-                session::save(
-                    &args.state,
-                    &session::AgentState {
-                        id: Some(agent_id.clone()),
-                        session: Some(token.to_string()),
-                    },
-                );
-                tracing::debug!(agent = %agent_id, "session token stored");
             }
+            if let Some(token) = reply.get("token").and_then(Value::as_str) {
+                // Per-agent data-channel bearer; the only fleet-wide secret
+                // is the server public key.
+                hello["token"] = json!(token);
+                tracing::debug!(agent = %agent_id, "agent token issued");
+            }
+            session::save(
+                &args.state,
+                &session::AgentState {
+                    id: Some(agent_id.clone()),
+                    session: hello
+                        .get("session")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    token: hello.get("token").and_then(Value::as_str).map(str::to_string),
+                },
+            );
             let config = reply.get("config").cloned().unwrap_or_else(|| reply.clone());
             match resolved_from_config(&config, &mut hello) {
                 Ok(resolved) => resolved,
