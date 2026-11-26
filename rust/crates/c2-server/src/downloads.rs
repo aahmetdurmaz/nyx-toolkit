@@ -65,6 +65,21 @@ pub fn route_frame(state: &AppState, agent: &str, value: &Value) -> bool {
         .map(|info| info.agent == agent)
         .unwrap_or(false);
     if !owned {
+        // A helper node in the mesh: this chunk stream belongs to the head
+        // node that created the job, so forward it there.
+        if let Some(head) = value.get("head").and_then(Value::as_str) {
+            if let Some(mesh) = state.mesh.lock().expect("mesh").clone() {
+                if head != mesh.node {
+                    let mut frame = value.clone();
+                    frame["agent"] = serde_json::json!(agent);
+                    let forwarded = mesh.send(
+                        head,
+                        serde_json::json!({ "type": "download-part", "frame": frame }),
+                    );
+                    tracing::debug!(download = id, head, forwarded, "download part forwarded");
+                }
+            }
+        }
         return true;
     }
 

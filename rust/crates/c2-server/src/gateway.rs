@@ -231,6 +231,7 @@ async fn converse(
         reply["token"] = json!(token);
     }
     if let Some(mesh) = state.mesh.lock().expect("mesh").clone() {
+        reply["config"]["node"] = json!(mesh.node);
         reply["config"]["meshNodes"] = json!(crate::mesh::nodes_for_agents(&mesh));
         reply["config"]["meshCredential"] = crate::mesh::credential(
             &mesh.secret,

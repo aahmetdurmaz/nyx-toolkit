@@ -389,3 +389,123 @@ fn two_nodes_share_agents_and_commands() {
     eprintln!("mesh: {} checks compared, {} differences", checks.len(), failed.len());
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
+
+/// A download is striped across both nodes at once: every other chunk goes
+/// to the helper, which forwards it over the mesh to the head, and the head
+/// puts the file back together.
+#[test]
+fn download_stripes_across_nodes() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("c2-xfer-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).expect("tmp");
+    fs::create_dir_all(dir.join("alpha")).expect("alpha");
+    fs::create_dir_all(dir.join("beta")).expect("beta");
+
+    let mut rng = rand_core::OsRng;
+    let private = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("keygen");
+    let keys_path = dir.join("authorized_keys");
+    fs::write(&keys_path, private.public_key().to_openssh().expect("pub")).expect("keys");
+
+    let secret = "mesh-xfer-secret";
+    let alpha = start_node(&dir, &keys_path, "alpha", secret, &[]);
+    let beta = start_node(
+        &dir,
+        &keys_path,
+        "beta",
+        secret,
+        &[format!("127.0.0.1:{}", alpha.mesh)],
+    );
+
+    let linked = wait_for(Duration::from_secs(20), || {
+        let (_, body) = http(alpha.ui, "GET", "/api/mesh", "uisecret", None);
+        body.contains("\"node\":\"beta\"")
+    });
+    let mut checks: Vec<(&str, bool)> = Vec::new();
+    checks.push(("nodes-linked", linked));
+
+    // The agent's channel is alpha; it adopts beta through the mesh.
+    let mut agent = Proc::spawn({
+        let mut command = Command::new(rust_bin("c2-agent"));
+        command.args([
+            "--gateway",
+            &format!("127.0.0.1:{}", alpha.gateway),
+            "--enroll",
+            "mesh-enroll",
+            "--server-pubkey",
+            &alpha.pubkey,
+            "--key",
+            dir.join("agent.key").to_str().expect("utf8"),
+            "--state",
+            dir.join("agent.state").to_str().expect("utf8"),
+        ]);
+        command
+    });
+    let online = wait_for(Duration::from_secs(25), || {
+        let (_, body) = http(alpha.ui, "GET", "/api/agents", "uisecret", None);
+        body.contains("\"online\":true")
+    });
+    checks.push(("agent-online", online));
+    let id = {
+        let (_, body) = http(alpha.ui, "GET", "/api/agents", "uisecret", None);
+        serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|value| value["agents"][0]["id"].as_str().map(str::to_string))
+            .unwrap_or_default()
+    };
+
+    // A file large enough to need many chunks.
+    let payload: Vec<u8> = (0..48_000u32).map(|value| (value % 251) as u8).collect();
+    let source = dir.join("payload.bin");
+    fs::write(&source, &payload).expect("payload");
+
+    let (status, _) = http(
+        alpha.ui,
+        "POST",
+        "/api/downloads",
+        "uisecret",
+        Some(&json!({
+            "agent": id,
+            "path": source.to_string_lossy(),
+            "chunkSize": 512,
+            "intervalMs": 0,
+            "windowMs": 0,
+        })
+        .to_string()),
+    );
+    checks.push(("download-started", status == 200));
+
+    let assembled = dir.join("alpha").join("downloads");
+    let done = wait_for(Duration::from_secs(60), || {
+        let Ok(entries) = fs::read_dir(&assembled) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            fs::read(entry.path())
+                .map(|bytes| bytes == payload)
+                .unwrap_or(false)
+        })
+    });
+    checks.push(("file-assembled-on-head", done));
+
+    // The helper never created a download job of its own.
+    let (_, body) = http(beta.ui, "GET", "/api/downloads", "uisecret", None);
+    checks.push(("helper-has-no-job", body.contains("\"downloads\":[]")));
+
+    agent.kill();
+    let mut alpha = alpha;
+    let mut beta = beta;
+    alpha.proc.kill();
+    beta.proc.kill();
+    let _ = fs::remove_dir_all(&dir);
+
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(name, _)| *name)
+        .collect();
+    eprintln!("mesh-transfer: {} checks compared, {} differences", checks.len(), failed.len());
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}

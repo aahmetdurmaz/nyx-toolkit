@@ -120,6 +120,24 @@ pub(crate) struct Runtime {
     key_path: std::path::PathBuf,
     /// Offline beacon targets: one per mesh node, picked at random.
     beacons: Mutex<Vec<beacon::Settings>>,
+    /// Mesh nodes this agent can talk to at the same time (HTTP result path)
+    /// and the node that currently owns the active channel.
+    node_plans: Mutex<Vec<NodePlan>>,
+    current_node: Mutex<String>,
+}
+
+/// One mesh node the agent may send frames to in parallel.
+#[derive(Debug, Clone)]
+pub(crate) struct NodePlan {
+    pub node: String,
+    pub http_url: String,
+    pub token: String,
+}
+
+impl NodePlan {
+    pub fn usable(&self) -> bool {
+        !self.http_url.is_empty() && !self.token.is_empty()
+    }
 }
 
 pub(crate) fn hello_value(rt: &Runtime) -> Value {
@@ -1006,6 +1024,8 @@ pub async fn run(args: AgentArgs) {
     };
 
     let mut beacons: Vec<beacon::Settings> = Vec::new();
+    let mut node_plans: Vec<NodePlan> = Vec::new();
+    let mut current_node = String::new();
     let mut resolved = match args.gateway.clone() {
         Some(gateway) => {
             let identity = noise_identity.as_ref().expect("checked above");
@@ -1046,6 +1066,21 @@ pub async fn run(args: AgentArgs) {
             if let Some(settings) = beacon_settings(&config) {
                 beacons.push(settings);
             }
+            current_node = config
+                .get("node")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let (Some(url), Some(token)) = (
+                config.get("httpUrl").and_then(Value::as_str),
+                hello.get("token").and_then(Value::as_str),
+            ) {
+                node_plans.push(NodePlan {
+                    node: current_node.clone(),
+                    http_url: url.to_string(),
+                    token: token.to_string(),
+                });
+            }
             let credential = config.get("meshCredential").cloned();
             let nodes = config
                 .get("meshNodes")
@@ -1084,6 +1119,20 @@ pub async fn run(args: AgentArgs) {
                         if let Some(config) = other.get("config") {
                             if let Some(settings) = beacon_settings(config) {
                                 beacons.push(settings);
+                            }
+                            if let (Some(url), Some(token)) = (
+                                config.get("httpUrl").and_then(Value::as_str),
+                                other.get("token").and_then(Value::as_str),
+                            ) {
+                                node_plans.push(NodePlan {
+                                    node: node
+                                        .get("node")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    http_url: url.to_string(),
+                                    token: token.to_string(),
+                                });
                             }
                         }
                         tracing::debug!(node = %gateway, "mesh node provisioned");
@@ -1153,6 +1202,8 @@ pub async fn run(args: AgentArgs) {
         state_path: args.state.clone(),
         key_path: args.key.clone(),
         beacons: Mutex::new(beacons.clone()),
+        node_plans: Mutex::new(node_plans.clone()),
+        current_node: Mutex::new(current_node.clone()),
     });
 
     let mut epoch = 0u64;

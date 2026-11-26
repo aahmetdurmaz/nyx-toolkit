@@ -248,6 +248,18 @@ impl Mesh {
         Ok(reply)
     }
 
+    /// Fire-and-forget message to a peer (download parts and similar).
+    pub fn send(&self, node: &str, body: Value) -> bool {
+        let link = match self.links.lock() {
+            Ok(links) => links.get(node).cloned(),
+            Err(_) => None,
+        };
+        match link {
+            Some(link) => link.tx.send(body).is_ok(),
+            None => false,
+        }
+    }
+
     async fn request(&self, node: &str, mut body: Value) -> Result<Value, String> {
         let link = self
             .links
@@ -521,6 +533,20 @@ async fn handle_message(
                 None => json!({ "type": "error", "id": id, "error": "no-such-task" }),
             };
             let _ = out.send(reply);
+        }
+        "download-part" => {
+            // A helper node forwarding a chunk stream to the head.
+            if let Some(frame) = message.get("frame") {
+                let id = frame.get("id").and_then(Value::as_u64).unwrap_or(0);
+                if state.downloads.get(id).is_some() {
+                    let agent = frame
+                        .get("agent")
+                        .and_then(Value::as_str)
+                        .unwrap_or("mesh")
+                        .to_string();
+                    crate::downloads::route_frame(state, &agent, frame);
+                }
+            }
         }
         "ping" => {
             let _ = out.send(json!({ "type": "pong", "id": id }));
