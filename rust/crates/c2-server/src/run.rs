@@ -73,6 +73,18 @@ pub struct ServeArgs {
     /// UDP port for the tiny offline beacon (0 = ephemeral).
     #[arg(long)]
     beacon_port: Option<u16>,
+    /// This node's name in the mesh (default: hostname).
+    #[arg(long)]
+    mesh_node: Option<String>,
+    /// Mesh shared key; empty disables the mesh.
+    #[arg(long)]
+    mesh_secret: Option<String>,
+    /// Mesh link listener port (0 = ephemeral).
+    #[arg(long)]
+    mesh_port: Option<u16>,
+    /// Another mesh node, host:port (repeatable).
+    #[arg(long = "mesh-peer", value_name = "HOST:PORT")]
+    mesh_peers: Vec<String>,
     /// Session token lifetime in seconds (refreshed on every check-in).
     #[arg(long)]
     session_ttl: Option<u64>,
@@ -134,6 +146,10 @@ struct Settings {
     public_host: String,
     dns_suffix: String,
     beacon_port: u16,
+    mesh_node: String,
+    mesh_secret: String,
+    mesh_port: u16,
+    mesh_peers: Vec<String>,
     session_ttl: u64,
     enroll_ttl: u64,
     enroll_tokens: Vec<String>,
@@ -311,6 +327,20 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             .clone()
             .unwrap_or_else(|| file.server.dns_suffix.clone()),
         beacon_port: args.beacon_port.unwrap_or(file.server.beacon_port),
+        mesh_node: args
+            .mesh_node
+            .clone()
+            .unwrap_or_else(|| file.mesh.node.clone()),
+        mesh_secret: args
+            .mesh_secret
+            .clone()
+            .unwrap_or_else(|| file.mesh.secret.clone()),
+        mesh_port: args.mesh_port.unwrap_or(file.mesh.listen_port),
+        mesh_peers: if args.mesh_peers.is_empty() {
+            file.mesh.peers.clone()
+        } else {
+            args.mesh_peers.clone()
+        },
         session_ttl: args.session_ttl.unwrap_or(file.server.session_ttl_secs),
         enroll_ttl: args.enroll_ttl.unwrap_or(file.server.enroll_ttl_secs),
         enroll_tokens: if args.enroll_token.is_empty() {
@@ -663,6 +693,68 @@ pub async fn run(args: ServeArgs) {
         }
     } else {
         tracing::info!("web ui disabled (start with --ui-token to enable)");
+    }
+
+    // ---- mesh ------------------------------------------------------------
+    if let Some(secret) = crate::mesh::Mesh::secret_from(&settings.mesh_secret) {
+        let node = if settings.mesh_node.trim().is_empty() {
+            std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "node".to_string())
+        } else {
+            settings.mesh_node.clone()
+        };
+        let host = state
+            .public_host
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_else(|_| "127.0.0.1".to_string());
+        let gateway_addr = gateway_bound
+            .map(|port| format!("{host}:{port}"))
+            .unwrap_or_default();
+        let ui_addr = ui_bound
+            .map(|port| {
+                if looks_loopback(&settings.ui_bind) {
+                    format!("127.0.0.1:{port}")
+                } else {
+                    format!("{host}:{port}")
+                }
+            })
+            .unwrap_or_default();
+        let config = crate::mesh::MeshConfig {
+            node: node.clone(),
+            secret: settings.mesh_secret.clone(),
+            listen_port: settings.mesh_port,
+            peers: settings.mesh_peers.clone(),
+        };
+        let mesh = crate::mesh::Mesh::new(
+            &config,
+            secret,
+            gateway_addr,
+            ui_addr,
+            state.noise_keys.public_hex(),
+        );
+        *state.mesh.lock().expect("mesh") = Some(mesh.clone());
+        match crate::mesh::start_listener(
+            mesh.clone(),
+            state.clone(),
+            &settings.http_bind,
+            settings.mesh_port,
+        )
+        .await
+        {
+            Ok(port) => {
+                println!("mesh listening on {port}");
+                tracing::info!(node = %node, port, peers = settings.mesh_peers.len(), "mesh up");
+            }
+            Err(error) => {
+                eprintln!(
+                    "mesh bind on {}:{}: {error} (inbound links disabled)",
+                    settings.http_bind, settings.mesh_port
+                );
+            }
+        }
+        crate::mesh::start_dialer(mesh, state.clone(), settings.mesh_peers.clone());
     }
 
     // Firewall: in-process rules live in the state; iptables rules are

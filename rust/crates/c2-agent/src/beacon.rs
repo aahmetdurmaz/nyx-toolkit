@@ -41,25 +41,26 @@ impl Settings {
 
 pub(crate) async fn run(rt: Arc<Runtime>) {
     loop {
-        let delay = {
-            let settings = rt.beacon.lock().expect("beacon settings");
-            match settings.as_ref() {
-                Some(settings) => settings.next_delay(),
-                None => Duration::from_secs(60),
+        // Every beacon picks one of the mesh nodes, so no single server sees
+        // a rhythm and the traffic is split across the fleet.
+        let settings = {
+            let guard = rt.beacons.lock().expect("beacon settings");
+            if guard.is_empty() {
+                None
+            } else {
+                let index = (rand::random::<u32>() as usize) % guard.len();
+                Some(guard[index].clone())
             }
         };
-        tokio::time::sleep(delay).await;
+        let Some(settings) = settings else {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            continue;
+        };
+        tokio::time::sleep(settings.next_delay()).await;
         // A live transport is already proof of life; stay quiet then.
         if rt.connected.load(std::sync::atomic::Ordering::SeqCst) {
             continue;
         }
-        let settings = {
-            let guard = rt.beacon.lock().expect("beacon settings");
-            match guard.as_ref() {
-                Some(settings) => settings.clone(),
-                None => continue,
-            }
-        };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|value| value.as_millis() as u64)

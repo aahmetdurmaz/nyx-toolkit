@@ -11,6 +11,7 @@ pub mod downloads;
 pub mod gateway;
 pub mod logging;
 pub mod mail;
+pub mod mesh;
 pub mod provision;
 pub mod run;
 pub mod ws;
@@ -100,6 +101,8 @@ pub struct AppState {
     /// DNS tunnel routing: opaque label -> agent + per-agent key.
     pub dns_routes: Mutex<HashMap<String, provision::DnsRoute>>,
     pub dns_suffix: Mutex<String>,
+    /// This node's mesh (None when no shared key is configured).
+    pub mesh: Mutex<Option<Arc<mesh::Mesh>>>,
 }
 
 /// Durable file locations owned by the server.
@@ -172,6 +175,7 @@ impl AppState {
             gateway_port: std::sync::atomic::AtomicU16::new(0),
             dns_routes: Mutex::new(HashMap::new()),
             dns_suffix: Mutex::new(c2_dns::DEFAULT_SUFFIX.to_string()),
+            mesh: Mutex::new(None),
         }
     }
 

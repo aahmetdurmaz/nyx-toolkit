@@ -528,6 +528,10 @@ function startPty(term, fit, agent, button, badge) {
         <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="5" rx="1.5"/><rect x="4" y="14" width="16" height="5" rx="1.5"/></svg>
         <span>Agents</span><span class="count" id="nav-agents"></span>
       </a>
+      <a href="#/mesh" data-view="mesh">
+        <svg viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.2"/><circle cx="18" cy="7" r="2.2"/><circle cx="12" cy="17" r="2.2"/><path d="M8 8.4l2.6 6.4M16 8.4l-2.6 6.4M8.2 7h7.6"/></svg>
+        <span>Mesh</span><span class="count" id="nav-mesh"></span>
+      </a>
       <a href="#/topics" data-view="topics">
         <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/><circle cx="19" cy="17" r="1.4"/></svg>
         <span>Topics</span><span class="count" id="nav-topics"></span>
@@ -606,6 +610,16 @@ function startPty(term, fit, agent, button, badge) {
           </table>
           <div class="empty" id="agents-empty" style="display:none">No agents match the current filter.</div>
         </div>
+      </section>
+
+      <section class="view" id="view-mesh">
+        <div class="view-head">
+          <h1>Mesh</h1>
+          <div class="meta" id="mesh-meta">—</div>
+          <div class="actions"><button class="btn" id="mesh-refresh">Refresh</button></div>
+        </div>
+        <div id="mesh-nodes"></div>
+        <div class="empty" id="mesh-empty" style="display:none">Mesh is disabled. Set a shared key in the [mesh] config section.</div>
       </section>
 
       <section class="view" id="view-topics">
@@ -758,6 +772,7 @@ const state = {
   downloads: [],
   provisioning: [],
   sessions: [],
+  mesh: { node: null, agents: [], peers: [] },
   tagFilter: "",
   timer: null,
 };
@@ -877,7 +892,7 @@ $("logout").onclick = () => {
 };
 
 /* ---------- routing ---------- */
-const VIEW_TITLES = { agents: "Agents", topics: "Topics", downloads: "Transfers", provisioning: "Provisioning", settings: "Settings" };
+const VIEW_TITLES = { agents: "Agents", mesh: "Mesh", topics: "Topics", downloads: "Transfers", provisioning: "Provisioning", settings: "Settings" };
 
 function route() {
   const hash = location.hash.replace("#/", "");
@@ -920,6 +935,9 @@ async function refreshAll() {
     state.downloads = downloads.downloads || [];
     state.provisioning = provisioning.agents || [];
     state.sessions = sessions.sessions || [];
+    const mesh = await api("/api/mesh").catch(() => null);
+    if (mesh) state.mesh = mesh;
+    renderMesh();
     setConnection(true);
     $("nav-agents").textContent = state.agents.length;
     $("nav-topics").textContent = state.topics.length;
@@ -940,6 +958,7 @@ async function refreshAll() {
 
 function refreshCurrent() {
   if (state.view === "agents") refreshAgents();
+  else if (state.view === "mesh") refreshMesh();
   else if (state.view === "topics") refreshTopics();
   else if (state.view === "downloads") refreshDownloads();
   else if (state.view === "provisioning") refreshProvisioning();
@@ -977,6 +996,9 @@ async function refreshProvisioning() {
     ]);
     state.provisioning = provisioning.agents || [];
     state.sessions = sessions.sessions || [];
+    const mesh = await api("/api/mesh").catch(() => null);
+    if (mesh) state.mesh = mesh;
+    renderMesh();
     renderProvisioning();
     renderSessions();
   } catch (error) { /* noop */ }
@@ -1479,6 +1501,106 @@ $("agents-all-run").onclick = () => {
     }),
   ]);
 };
+
+$("mesh-refresh").onclick = () => refreshMesh();
+
+async function refreshMesh() {
+  try {
+    state.mesh = await api("/api/mesh");
+    renderMesh();
+  } catch (error) { /* mesh disabled */ }
+}
+
+function renderMesh() {
+  const data = state.mesh || {};
+  const root = $("mesh-nodes");
+  root.replaceChildren();
+  const nodes = [];
+  if (data.node) {
+    nodes.push({ node: data.node, local: true, online: true, gateway: "", ui: location.host, agents: data.agents || [] });
+  }
+  for (const peer of data.peers || []) nodes.push({ ...peer, local: false });
+  $("nav-mesh").textContent = String(nodes.length);
+  $("mesh-meta").textContent = nodes.length
+    ? nodes.length + " node" + (nodes.length === 1 ? "" : "s") + " · " + nodes.reduce((sum, node) => sum + (node.agents || []).length, 0) + " agents"
+    : "—";
+  $("mesh-empty").style.display = nodes.length ? "none" : "block";
+  for (const node of nodes) {
+    const card = el("div", { class: "tile", style: "margin-bottom:14px" });
+    const head = el("div", { class: "tile-head" });
+    head.appendChild(el("h2", { text: node.local ? node.node + " (this node)" : node.node }));
+    head.appendChild(statusPill(node.local ? true : node.online));
+    head.appendChild(el("span", { class: "muted", style: "margin-left:auto", text: (node.gateway || "") + (node.ui ? "  ·  ui " + node.ui : "") }));
+    card.appendChild(head);
+    const table = el("table");
+    const thead = el("thead");
+    const headRow = el("tr");
+    for (const label of ["Agent", "Host", "Transport", "Status", ""]) {
+      headRow.appendChild(el("th", { text: label }));
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    const tbody = el("tbody");
+    for (const agent of node.agents || []) {
+      const row = el("tr");
+      cell(row, agent.id, { class: "cell-id" });
+      cell(row, agent.host || "");
+      cell(row, "").appendChild(transportPill(agent.transport));
+      cell(row, "").appendChild(statusPill(agent.online));
+      const actions = el("td", { class: "row-actions" });
+      actions.appendChild(el("button", {
+        class: "btn", text: "Run",
+        onclick: () => meshRun(node.node, agent.id),
+      }));
+      row.appendChild(actions);
+      tbody.appendChild(row);
+    }
+    if (!(node.agents || []).length) {
+      const row = el("tr");
+      const empty = el("td", { colspan: "5", class: "muted", text: "no agents on this node" });
+      row.appendChild(empty);
+      tbody.appendChild(row);
+    }
+    table.appendChild(tbody);
+    card.appendChild(table);
+    root.appendChild(card);
+  }
+}
+
+function meshRun(node, agentId) {
+  const body = el("div");
+  const cmd = el("textarea", { class: "input", placeholder: "PowerShell command" });
+  body.appendChild(el("div", { class: "field" }, [el("label", { text: "Command on " + agentId + " @ " + node }), cmd]));
+  openDrawer("Mesh command", node + " · " + agentId, body, [
+    el("button", { class: "btn", text: "Cancel", onclick: closeDrawer }),
+    el("button", {
+      class: "btn primary", text: "Run", onclick: async () => {
+        const command = cmd.value.trim();
+        if (!command) return;
+        closeDrawer();
+        try {
+          const started = await api("/api/mesh/" + encodeURIComponent(node) + "/run", {
+            method: "POST",
+            body: JSON.stringify({ agent: agentId, cmd: command }),
+          });
+          dockOpen("mesh task #" + started.task + " · " + node, "running");
+          $("dock-output").textContent = "$ " + command + "\n";
+          for (let attempt = 0; attempt < 200; attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, 400));
+            const status = await api("/api/mesh/" + encodeURIComponent(node) + "/tasks/" + started.task);
+            if (["done", "error", "timeout", "unknown"].indexOf(status.state) !== -1) {
+              $("dock-meta").textContent = node + " · " + status.state + " · exit " + (status.exitCode === null ? "-" : status.exitCode);
+              $("dock-output").textContent = "$ " + command + "\n\n" + (status.output || "");
+              return;
+            }
+          }
+        } catch (error) {
+          toast("Mesh command failed: " + error.message, "err");
+        }
+      },
+    }),
+  ]);
+}
 
 $("agents-filter").onchange = (event) => { state.transport = event.target.value; renderAgents(); };
 $("agents-status").onchange = (event) => { state.status = event.target.value; renderAgents(); };

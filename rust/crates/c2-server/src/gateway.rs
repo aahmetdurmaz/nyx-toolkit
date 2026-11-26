@@ -230,8 +230,22 @@ async fn converse(
     if let Some(token) = &channel_token {
         reply["token"] = json!(token);
     }
+    if let Some(mesh) = state.mesh.lock().expect("mesh").clone() {
+        reply["config"]["meshNodes"] = json!(crate::mesh::nodes_for_agents(&mesh));
+        reply["config"]["meshCredential"] = crate::mesh::credential(
+            &mesh.secret,
+            &auth.agent,
+            &c2_noise::hex(&peer_static),
+        );
+    }
     encrypt_and_send(&mut transport, &mut writer, &reply).await?;
     Ok((auth.agent, auth.method))
+}
+
+/// Verifies a credential issued by another mesh node.
+fn mesh_credential(state: &AppState, value: &Value) -> Option<(String, String)> {
+    let mesh = state.mesh.lock().ok()?.clone()?;
+    crate::mesh::verify_credential(&mesh.secret, value)
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -327,8 +341,34 @@ fn authorize(state: &AppState, request: &Value, peer_static: &[u8]) -> Result<Au
                 method: "re-activation",
             })
         }
-        // Flow A: unknown key — the enrollment credential opens the door once.
+        // Flow A': unknown key but a valid mesh credential — it enrolled on
+        // another node and the shared key vouches for it.
         None => {
+            if let Some((agent, pubkey)) = request
+                .get("mesh")
+                .and_then(|value| mesh_credential(state, value))
+            {
+                if !c2_noise::constant_time_eq(pubkey.as_bytes(), c2_noise::hex(peer_static).as_bytes())
+                {
+                    return Err("mesh-credential-key-mismatch".to_string());
+                }
+                if state.identities.is_revoked(&agent) {
+                    return Err("identity-revoked".to_string());
+                }
+                if state.identities.lookup(&agent).is_none() {
+                    state
+                        .identities
+                        .register(&agent, peer_static)
+                        .map_err(|error| error.to_string())?;
+                }
+                let token = state.sessions.issue(&agent, &binding, ttl)?;
+                tracing::info!(agent = %agent, "agent adopted over the mesh");
+                return Ok(Authorized {
+                    agent,
+                    session: token,
+                    method: "mesh",
+                });
+            }
             let Some(enroll) = presented_enroll else {
                 let reason = if presented_session.is_some() {
                     "session-invalid"

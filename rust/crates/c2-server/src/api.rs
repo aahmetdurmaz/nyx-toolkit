@@ -532,6 +532,89 @@ async fn list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     Json(json!({ "sessions": sessions })).into_response()
 }
 
+async fn mesh_view(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let mesh = state.mesh.lock().expect("mesh").clone();
+    match mesh {
+        Some(mesh) => Json(crate::mesh::snapshot_value(&mesh, &state.registry, &state)).into_response(),
+        None => Json(json!({
+            "node": Value::Null,
+            "agents": [],
+            "peers": [],
+            "enabled": false,
+        }))
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct MeshRunRequest {
+    agent: String,
+    cmd: String,
+}
+
+async fn mesh_run(
+    State(state): State<Arc<AppState>>,
+    Path(node): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<MeshRunRequest>,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let mesh = state.mesh.lock().expect("mesh").clone();
+    let Some(mesh) = mesh else {
+        return bad_request("mesh disabled");
+    };
+    if node == mesh.local_node() {
+        if state.registry.get_agent(&request.agent).is_none() {
+            return not_found("no such agent");
+        }
+        let task = state
+            .registry
+            .create_task(&request.agent, &request.cmd, None, 300_000);
+        state.registry.enqueue(&request.agent, task.id);
+        state.registry.push_task(&request.agent, task.id);
+        return Json(json!({ "node": node, "task": task.id })).into_response();
+    }
+    match mesh.command(&node, &request.agent, &request.cmd).await {
+        Ok(task) => Json(json!({ "node": node, "task": task })).into_response(),
+        Err(error) => bad_request(&error),
+    }
+}
+
+async fn mesh_task(
+    State(state): State<Arc<AppState>>,
+    Path((node, task)): Path<(String, u64)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let mesh = state.mesh.lock().expect("mesh").clone();
+    let Some(mesh) = mesh else {
+        return bad_request("mesh disabled");
+    };
+    if node == mesh.local_node() {
+        return match state.registry.get_task(task) {
+            Some(task) => Json(json!({
+                "task": task.id,
+                "state": task.state.as_str(),
+                "exitCode": task.exit_code,
+                "output": task.output,
+            }))
+            .into_response(),
+            None => not_found("no such task"),
+        };
+    }
+    match mesh.task_status(&node, task).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => bad_request(&error),
+    }
+}
+
 async fn uninstall_agent(
     State(state): State<Arc<AppState>>,
     Path(agent): Path<String>,
@@ -798,6 +881,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/agents/{id}/run", post(run_agent))
         .route("/agents/{id}/tags", post(set_tags))
         .route("/agents/{id}/beacon", post(set_beacon))
+        .route("/mesh", get(mesh_view))
+        .route("/mesh/{node}/run", post(mesh_run))
+        .route("/mesh/{node}/tasks/{task}", get(mesh_task))
         .route("/agents/{id}/pty", get(pty_ws))
         .route("/agents/{id}/reconfigure", post(reconfigure))
         .route("/tasks/{id}", get(task))

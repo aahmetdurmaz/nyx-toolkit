@@ -118,8 +118,8 @@ pub(crate) struct Runtime {
     /// Files this install owns; deleted when the server uninstalls it.
     state_path: std::path::PathBuf,
     key_path: std::path::PathBuf,
-    /// Offline beacon settings; `None` disables the beacon.
-    beacon: Mutex<Option<beacon::Settings>>,
+    /// Offline beacon targets: one per mesh node, picked at random.
+    beacons: Mutex<Vec<beacon::Settings>>,
 }
 
 pub(crate) fn hello_value(rt: &Runtime) -> Value {
@@ -280,10 +280,10 @@ pub(crate) fn route_incoming(rt: &Runtime, value: &Value) {
                 .and_then(Value::as_u64)
                 .unwrap_or(60)
                 .clamp(5, 86_400);
-            if let Ok(mut settings) = rt.beacon.lock() {
-                if let Some(current) = settings.as_mut() {
-                    current.mode = mode;
-                    current.interval = Duration::from_secs(interval);
+            if let Ok(mut settings) = rt.beacons.lock() {
+                for entry in settings.iter_mut() {
+                    entry.mode = mode.clone();
+                    entry.interval = Duration::from_secs(interval);
                 }
             }
         }
@@ -602,8 +602,6 @@ struct Resolved {
     dns_label: Option<String>,
     dns_key: Option<[u8; 32]>,
     dns_suffix: String,
-    /// Offline health ping, when provisioning handed one out.
-    beacon: Option<beacon::Settings>,
     mail: Option<(c2_mail::MailConfig, String, String)>,
 }
 
@@ -686,7 +684,6 @@ fn resolved_from_args(args: &AgentArgs) -> Result<Resolved, String> {
         dns_label: None,
         dns_key: None,
         dns_suffix: c2_dns::DEFAULT_SUFFIX.to_string(),
-        beacon: None,
         mail,
     })
 }
@@ -749,31 +746,6 @@ fn resolved_from_config(config: &Value, hello: &mut Value) -> Result<Resolved, S
         .get("dnsKey")
         .and_then(Value::as_str)
         .and_then(c2_protocol::seal::key_from_hex);
-    let beacon = match (config.get("beacon"), dns_label.clone(), dns_key) {
-        (Some(block), Some(label), Some(key)) => block
-            .get("server")
-            .and_then(Value::as_str)
-            .filter(|server| !server.is_empty())
-            .map(|server| beacon::Settings {
-                server: server.to_string(),
-                label,
-                key,
-                mode: block
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("periodic")
-                    .to_string(),
-                interval: Duration::from_secs(
-                    block
-                        .get("intervalSec")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(60)
-                        .clamp(5, 86_400),
-                ),
-            }),
-        _ => None,
-    };
-
     Ok(Resolved {
         force_poll: transport.eq_ignore_ascii_case("poll"),
         transport,
@@ -787,7 +759,6 @@ fn resolved_from_config(config: &Value, hello: &mut Value) -> Result<Resolved, S
             .and_then(Value::as_str)
             .unwrap_or(c2_dns::DEFAULT_SUFFIX)
             .to_string(),
-        beacon,
         mail,
     })
 }
@@ -811,6 +782,7 @@ async fn provision_loop(
                 gateway,
                 hello,
                 enroll,
+                None,
                 &identity.keys,
                 &identity.pinned,
                 &identity.campaign,
@@ -833,6 +805,7 @@ async fn try_provision(
     gateway: &str,
     hello: &Value,
     enroll: Option<&str>,
+    mesh: Option<&Value>,
     keys: &c2_noise::StaticKeys,
     pinned: &[u8; c2_noise::KEY_LEN],
     campaign: &str,
@@ -871,6 +844,7 @@ async fn try_provision(
             "machineid": hello.get("machineid").cloned().unwrap_or(Value::Null),
             "session": hello.get("session").cloned().unwrap_or(Value::Null),
             "enroll": enroll,
+            "mesh": mesh,
             "nonce": nonce,
         });
         let third = initiator.write(&[]).map_err(|error| error.to_string())?;
@@ -906,6 +880,37 @@ async fn try_provision(
             .to_string());
     }
     Ok(value)
+}
+
+/// Extracts one beacon target from a provisioning config.
+fn beacon_settings(config: &Value) -> Option<beacon::Settings> {
+    let block = config.get("beacon")?;
+    let server = block.get("server")?.as_str()?.to_string();
+    if server.is_empty() {
+        return None;
+    }
+    let label = config.get("dnsLabel")?.as_str()?.to_string();
+    let key = config
+        .get("dnsKey")?
+        .as_str()
+        .and_then(c2_protocol::seal::key_from_hex)?;
+    Some(beacon::Settings {
+        server,
+        label,
+        key,
+        mode: block
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("periodic")
+            .to_string(),
+        interval: std::time::Duration::from_secs(
+            block
+                .get("intervalSec")
+                .and_then(Value::as_u64)
+                .unwrap_or(60)
+                .clamp(5, 86_400),
+        ),
+    })
 }
 
 fn pinned_server_key(args: &AgentArgs) -> Result<[u8; c2_noise::KEY_LEN], String> {
@@ -1000,6 +1005,7 @@ pub async fn run(args: AgentArgs) {
         None
     };
 
+    let mut beacons: Vec<beacon::Settings> = Vec::new();
     let mut resolved = match args.gateway.clone() {
         Some(gateway) => {
             let identity = noise_identity.as_ref().expect("checked above");
@@ -1035,6 +1041,58 @@ pub async fn run(args: AgentArgs) {
                 },
             );
             let config = reply.get("config").cloned().unwrap_or_else(|| reply.clone());
+            // Other mesh nodes: adopt each one with the shared credential so
+            // any node can serve this agent, and collect their beacon targets.
+            if let Some(settings) = beacon_settings(&config) {
+                beacons.push(settings);
+            }
+            let credential = config.get("meshCredential").cloned();
+            let nodes = config
+                .get("meshNodes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for node in &nodes {
+                let Some(gateway) = node.get("gateway").and_then(Value::as_str) else {
+                    continue;
+                };
+                if Some(gateway) == args.gateway.as_deref() {
+                    continue;
+                }
+                let Some(pin) = node
+                    .get("pubkey")
+                    .and_then(Value::as_str)
+                    .and_then(|value| c2_noise::unhex(value).ok())
+                else {
+                    continue;
+                };
+                let Some(credential) = credential.as_ref() else {
+                    continue;
+                };
+                match try_provision(
+                    gateway,
+                    &hello,
+                    None,
+                    Some(credential),
+                    &identity.keys,
+                    &pin,
+                    &identity.campaign,
+                )
+                .await
+                {
+                    Ok(other) => {
+                        if let Some(config) = other.get("config") {
+                            if let Some(settings) = beacon_settings(config) {
+                                beacons.push(settings);
+                            }
+                        }
+                        tracing::debug!(node = %gateway, "mesh node provisioned");
+                    }
+                    Err(error) => {
+                        tracing::debug!(node = %gateway, error = %error, "mesh node unreachable");
+                    }
+                }
+            }
             match resolved_from_config(&config, &mut hello) {
                 Ok(resolved) => resolved,
                 Err(error) => {
@@ -1094,13 +1152,13 @@ pub async fn run(args: AgentArgs) {
         seen_messages: Mutex::new(HashSet::new()),
         state_path: args.state.clone(),
         key_path: args.key.clone(),
-        beacon: Mutex::new(resolved.beacon.clone()),
+        beacons: Mutex::new(beacons.clone()),
     });
 
     let mut epoch = 0u64;
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     start_transport(&rt, &resolved, epoch, &mut handles);
-    if resolved.beacon.is_some() {
+    if !beacons.is_empty() {
         handles.push(tokio::spawn(beacon::run(rt.clone())));
     }
 
@@ -1122,6 +1180,7 @@ pub async fn run(args: AgentArgs) {
                 match try_provision(
                     &gateway,
                     &hello,
+                    None,
                     None,
                     &identity.keys,
                     &identity.pinned,
@@ -1149,6 +1208,7 @@ pub async fn run(args: AgentArgs) {
                             &gateway,
                             &retry,
                             Some(enroll),
+                            None,
                             &identity.keys,
                             &identity.pinned,
                             &identity.campaign,

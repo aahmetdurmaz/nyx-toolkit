@@ -16,7 +16,22 @@ pub struct FileConfig {
     pub ui: Ui,
     pub mail: MailSection,
     pub firewall: FirewallSection,
+    pub mesh: MeshSection,
 }
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MeshSection {
+    /// This node's name in the mesh (default: hostname).
+    pub node: String,
+    /// Shared key. Empty disables the mesh.
+    pub secret: String,
+    /// TCP port for inbound links; 0 = ephemeral.
+    pub listen_port: u16,
+    /// Other nodes, `host:port`.
+    pub peers: Vec<String>,
+}
+
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]

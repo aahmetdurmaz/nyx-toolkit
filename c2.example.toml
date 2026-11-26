@@ -73,3 +73,11 @@ ports = []
 
 # iptables zincir adı.
 chain = "C2_SERVER"
+
+[mesh]
+# Mesh: ayni anahtari paylasan birden fazla c2-server birbirini gorur;
+# her node'un UI'inda tum filo listelenir ve uzak ajana komut gonderilebilir.
+# node = "istanbul-1"          # varsayilan: hostname
+# secret = "..."               # tum node'larda ayni; bos = mesh kapali
+# listen_port = 8090           # 0 = bos port
+# peers = ["10.0.0.2:8090", "10.0.0.3:8090"]
