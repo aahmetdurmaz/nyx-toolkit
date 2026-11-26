@@ -62,6 +62,7 @@ fn guard(state: &AppState, headers: &HeaderMap) -> Option<Response> {
 }
 
 fn agent_value(state: &AppState, agent: &c2_registry::Agent) -> Value {
+    let (beacon_mode, beacon_secs) = state.provision.beacon(&agent.id);
     json!({
         "id": agent.id,
         "host": agent.host,
@@ -70,6 +71,9 @@ fn agent_value(state: &AppState, agent: &c2_registry::Agent) -> Value {
         "tags": agent.tags,
         "transport": agent.transport.as_str(),
         "online": !state.registry.is_agent_offline(&agent.id),
+        "beacon": state.registry.beacon_recent(&agent.id),
+        "beaconMode": beacon_mode,
+        "beaconSecs": beacon_secs,
     })
 }
 
@@ -594,6 +598,42 @@ async fn revoke_session(
 }
 
 #[derive(Deserialize)]
+struct BeaconRequest {
+    mode: String,
+    #[serde(default, alias = "intervalSec")]
+    interval_secs: Option<u64>,
+}
+
+async fn set_beacon(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<BeaconRequest>,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let mode = match request.mode.trim().to_ascii_lowercase().as_str() {
+        "periodic" => "periodic",
+        "stealth" => "stealth",
+        _ => return bad_request("mode must be periodic or stealth"),
+    };
+    let interval = request.interval_secs.unwrap_or(60).clamp(5, 86_400);
+    if let Err(error) = state.provision.set_beacon(&agent_id, mode, interval) {
+        return bad_request(&error);
+    }
+    // Live update; an offline agent picks it up on its next check-in.
+    let frame = json!({ "type": c2_protocol::msg::BEACON, "mode": mode, "intervalSec": interval });
+    if state.is_connected(&agent_id) {
+        state.send_to_agent(&agent_id, &frame);
+    } else {
+        state.registry.enqueue_control(&agent_id, frame.to_string());
+    }
+    tracing::info!(agent = %agent_id, mode, interval, "beacon configured");
+    Json(json!({ "agent": agent_id, "mode": mode, "intervalSec": interval })).into_response()
+}
+
+#[derive(Deserialize)]
 struct TagsRequest {
     tags: Vec<String>,
 }
@@ -757,6 +797,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/agents", get(agents))
         .route("/agents/{id}/run", post(run_agent))
         .route("/agents/{id}/tags", post(set_tags))
+        .route("/agents/{id}/beacon", post(set_beacon))
         .route("/agents/{id}/pty", get(pty_ws))
         .route("/agents/{id}/reconfigure", post(reconfigure))
         .route("/tasks/{id}", get(task))

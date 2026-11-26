@@ -65,7 +65,9 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String, options: Arc<Options>)
         });
     }
 
+    rt.connected.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut reassembler = Reassembler::new();
+    let mut misses: u32 = 0;
     let label = options.label(&rt.agent_id);
     loop {
         let name = poll_name(&label, &options.suffix);
@@ -94,6 +96,8 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String, options: Arc<Options>)
                 // Acknowledgement of an earlier send; drain and keep looking.
                 continue;
             }
+            misses = 0;
+            rt.connected.store(true, std::sync::atomic::Ordering::SeqCst);
             for text in texts {
                 match reassembler.accept_bytes(&text) {
                     Ok(Some(frame)) => {
@@ -112,6 +116,16 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String, options: Arc<Options>)
             break;
         }
 
+        // No answer at all for a while means the channel is gone; the
+        // beacon takes over until it comes back.
+        if misses == 0 {
+            misses = 1;
+        } else {
+            misses += 1;
+        }
+        if misses > 8 {
+            rt.connected.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }

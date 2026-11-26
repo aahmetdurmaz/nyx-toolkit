@@ -91,6 +91,8 @@ pub struct Agent {
     pub tags: Vec<String>,
     pub transport: Transport,
     pub last_seen: u64,
+    /// Last authenticated offline beacon (tiny UDP health ping).
+    pub last_beacon: u64,
     pub connected: bool,
 }
 
@@ -217,6 +219,7 @@ impl Registry {
                 agent.transport
             },
             connected: previous.as_ref().map(|p| p.connected).unwrap_or(false),
+            last_beacon: previous.as_ref().map(|p| p.last_beacon).unwrap_or(0),
             last_seen: self.now(),
             ..agent
         };
@@ -253,6 +256,26 @@ impl Registry {
         let agent = inner.agents.get_mut(agent_id)?;
         agent.transport = transport;
         Some(agent.clone())
+    }
+
+    /// A valid beacon proves the agent is alive even without a channel.
+    pub fn touch_beacon(&self, agent_id: &str) -> Option<Agent> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let agent = inner.agents.get_mut(agent_id)?;
+        agent.last_beacon = now;
+        agent.last_seen = now;
+        Some(agent.clone())
+    }
+
+    pub fn beacon_recent(&self, agent_id: &str) -> bool {
+        let now = self.now();
+        let inner = self.lock();
+        inner
+            .agents
+            .get(agent_id)
+            .map(|agent| now.saturating_sub(agent.last_beacon) <= OFFLINE_MS)
+            .unwrap_or(false)
     }
 
     pub fn set_connected(&self, agent_id: &str, connected: bool) {
@@ -294,7 +317,13 @@ impl Registry {
             Some(agent) => {
                 let stale = now.saturating_sub(agent.last_seen) > OFFLINE_MS;
                 match agent.transport {
-                    Transport::Ws => !agent.connected || stale,
+                    // A websocket agent is online while its socket is up, or
+                    // while it keeps sending beacons without one.
+                    Transport::Ws => {
+                        let beaconed = agent.last_beacon > 0
+                            && now.saturating_sub(agent.last_beacon) <= OFFLINE_MS;
+                        (!agent.connected && !beaconed) || stale
+                    }
                     _ => stale,
                 }
             }
@@ -559,6 +588,7 @@ mod tests {
             tags: Vec::new(),
             transport: Transport::Unknown,
             last_seen: 0,
+            last_beacon: 0,
             connected: false,
         }
     }

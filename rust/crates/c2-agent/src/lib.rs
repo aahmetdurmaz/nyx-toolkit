@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
+pub mod beacon;
 pub mod dns_client;
 pub mod download;
 pub mod logging;
@@ -117,6 +118,8 @@ pub(crate) struct Runtime {
     /// Files this install owns; deleted when the server uninstalls it.
     state_path: std::path::PathBuf,
     key_path: std::path::PathBuf,
+    /// Offline beacon settings; `None` disables the beacon.
+    beacon: Mutex<Option<beacon::Settings>>,
 }
 
 pub(crate) fn hello_value(rt: &Runtime) -> Value {
@@ -265,6 +268,24 @@ pub(crate) fn route_incoming(rt: &Runtime, value: &Value) {
         }
         Some(msg::MSG) => {
             let _ = rt.events.send(Event::Message(value.clone()));
+        }
+        Some(msg::BEACON) => {
+            let mode = value
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("periodic")
+                .to_string();
+            let interval = value
+                .get("intervalSec")
+                .and_then(Value::as_u64)
+                .unwrap_or(60)
+                .clamp(5, 86_400);
+            if let Ok(mut settings) = rt.beacon.lock() {
+                if let Some(current) = settings.as_mut() {
+                    current.mode = mode;
+                    current.interval = Duration::from_secs(interval);
+                }
+            }
         }
         Some(msg::UNINSTALL) => {
             // The operator removed this agent: drop the local identity and
@@ -581,6 +602,8 @@ struct Resolved {
     dns_label: Option<String>,
     dns_key: Option<[u8; 32]>,
     dns_suffix: String,
+    /// Offline health ping, when provisioning handed one out.
+    beacon: Option<beacon::Settings>,
     mail: Option<(c2_mail::MailConfig, String, String)>,
 }
 
@@ -663,6 +686,7 @@ fn resolved_from_args(args: &AgentArgs) -> Result<Resolved, String> {
         dns_label: None,
         dns_key: None,
         dns_suffix: c2_dns::DEFAULT_SUFFIX.to_string(),
+        beacon: None,
         mail,
     })
 }
@@ -717,25 +741,53 @@ fn resolved_from_config(config: &Value, hello: &mut Value) -> Result<Resolved, S
     if !is_dns && !is_mail && ws_url.is_empty() {
         return Err("provision: ws endpoint eksik".to_string());
     }
+    let dns_label = config
+        .get("dnsLabel")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let dns_key = config
+        .get("dnsKey")
+        .and_then(Value::as_str)
+        .and_then(c2_protocol::seal::key_from_hex);
+    let beacon = match (config.get("beacon"), dns_label.clone(), dns_key) {
+        (Some(block), Some(label), Some(key)) => block
+            .get("server")
+            .and_then(Value::as_str)
+            .filter(|server| !server.is_empty())
+            .map(|server| beacon::Settings {
+                server: server.to_string(),
+                label,
+                key,
+                mode: block
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("periodic")
+                    .to_string(),
+                interval: Duration::from_secs(
+                    block
+                        .get("intervalSec")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(60)
+                        .clamp(5, 86_400),
+                ),
+            }),
+        _ => None,
+    };
+
     Ok(Resolved {
         force_poll: transport.eq_ignore_ascii_case("poll"),
         transport,
         ws_url,
         http_url,
         dns_server,
-        dns_label: config
-            .get("dnsLabel")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        dns_key: config
-            .get("dnsKey")
-            .and_then(Value::as_str)
-            .and_then(c2_protocol::seal::key_from_hex),
+        dns_label,
+        dns_key,
         dns_suffix: config
             .get("dnsSuffix")
             .and_then(Value::as_str)
             .unwrap_or(c2_dns::DEFAULT_SUFFIX)
             .to_string(),
+        beacon,
         mail,
     })
 }
@@ -1042,11 +1094,15 @@ pub async fn run(args: AgentArgs) {
         seen_messages: Mutex::new(HashSet::new()),
         state_path: args.state.clone(),
         key_path: args.key.clone(),
+        beacon: Mutex::new(resolved.beacon.clone()),
     });
 
     let mut epoch = 0u64;
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     start_transport(&rt, &resolved, epoch, &mut handles);
+    if resolved.beacon.is_some() {
+        handles.push(tokio::spawn(beacon::run(rt.clone())));
+    }
 
     // Keep the short-lived session alive while this process runs. If the
     // session was revoked or expired, fall back to the enrollment token when

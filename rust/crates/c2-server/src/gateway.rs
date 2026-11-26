@@ -30,6 +30,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct GatewayConfig {
     pub http_port: u16,
     pub dns_port: Option<u16>,
+    pub beacon_port: Option<u16>,
     pub mail: Option<MailSpec>,
     pub default_transport: String,
     pub dns_suffix: String,
@@ -189,6 +190,9 @@ async fn converse(
         mail: config.mail.as_ref(),
         default_transport: &config.default_transport,
         dns_suffix: &config.dns_suffix,
+        beacon_server: config
+            .beacon_port
+            .map(|port| format!("{local_ip}:{port}")),
     };
     let (transport_name, agent_config) =
         provision::provision(&state.provision, &auth.agent, &endpoints);

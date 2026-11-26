@@ -382,6 +382,7 @@ version = "0.1.0"
 dependencies = [
  "c2-mail",
  "c2-noise",
+ "c2-protocol",
  "rand_core 0.6.4",
  "serde_json",
  "ssh-key",

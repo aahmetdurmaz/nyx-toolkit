@@ -28,6 +28,8 @@ pub mod msg {
     pub const ACK: &str = "ack";
     /// Remove the agent from this host and exit.
     pub const UNINSTALL: &str = "uninstall";
+    /// Operator changed the offline beacon mode.
+    pub const BEACON: &str = "beacon";
 
     pub const ALL: &[&str] = &[
         HELLO,
@@ -50,6 +52,7 @@ pub mod msg {
         MSG,
         ACK,
         UNINSTALL,
+        BEACON,
     ];
 }
 
@@ -237,6 +240,33 @@ pub mod seal {
         let (nonce, body) = sealed.split_at(NONCE);
         let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
         cipher.decrypt(XNonce::from_slice(nonce), body).ok()
+    }
+}
+
+/// The offline health ping: four magic bytes, the opaque label and one
+/// sealed timestamp. Shared so agent and server can never drift apart.
+pub mod beacon {
+    pub const MAGIC: &[u8; 4] = b"C2B1";
+    pub const LABEL: usize = 16;
+    pub const OVERHEAD: usize = 4 + LABEL + 24 + 16 + 8;
+
+    pub fn packet(label: &str, key: &[u8; 32], millis: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(OVERHEAD);
+        out.extend_from_slice(MAGIC);
+        let mut label = label.as_bytes().to_vec();
+        label.resize(LABEL, b'0');
+        out.extend_from_slice(&label[..LABEL]);
+        out.extend_from_slice(&super::seal::seal(key, &millis.to_be_bytes()));
+        out
+    }
+
+    /// Splits a datagram into (label, sealed payload).
+    pub fn parse(packet: &[u8]) -> Option<(String, &[u8])> {
+        if packet.len() < OVERHEAD - 8 || &packet[..4] != MAGIC {
+            return None;
+        }
+        let label = String::from_utf8_lossy(&packet[4..4 + LABEL]).to_string();
+        Some((label, &packet[4 + LABEL..]))
     }
 }
 

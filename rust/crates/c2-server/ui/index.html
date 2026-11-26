@@ -276,6 +276,45 @@ async function saveTags(agentId, tags) {
   } catch (error) { toast("Tags failed: " + error.message, "err"); }
 }
 
+/* ---------- beacon ---------- */
+function beaconEditor(agent) {
+  const wrap = el("div");
+  let mode = agent.beaconMode === "stealth" ? "stealth" : "periodic";
+  const seg = el("div", { class: "segmented" });
+  const buttons = {};
+  for (const kind of ["periodic", "stealth"]) {
+    buttons[kind] = el("button", {
+      class: mode === kind ? "on" : "",
+      text: kind,
+      onclick: () => {
+        mode = kind;
+        for (const key of Object.keys(buttons)) buttons[key].className = key === mode ? "on" : "";
+      },
+    });
+    seg.appendChild(buttons[kind]);
+  }
+  wrap.appendChild(el("div", { class: "field" }, [el("label", { text: "Mode" }), seg]));
+  const secs = el("input", { class: "input", type: "number", min: "5", max: "86400", value: String(agent.beaconSecs || 60) });
+  wrap.appendChild(el("div", { class: "field", style: "margin-top:10px" }, [
+    el("label", { text: "Interval (seconds)" }),
+    secs,
+  ]));
+  wrap.appendChild(el("p", { class: "muted", text: "Sent only while no channel is up. Stealth pings at random moments so the traffic has no rhythm." }));
+  const apply = el("button", { class: "btn", text: "Apply beacon" });
+  apply.onclick = async () => {
+    try {
+      await api("/api/agents/" + encodeURIComponent(agent.id) + "/beacon", {
+        method: "POST",
+        body: JSON.stringify({ mode, intervalSec: Number(secs.value) || 60 }),
+      });
+      toast(agent.id + ": beacon " + mode, "ok");
+      refreshAgents();
+    } catch (error) { toast("Beacon update failed: " + error.message, "err"); }
+  };
+  wrap.appendChild(apply);
+  return wrap;
+}
+
 /* ---------- terminal ---------- */
 let activeTerm = null;
 
@@ -995,7 +1034,9 @@ function renderAgents() {
     cell(row, agent.host, { sub: agent.os });
     cell(row, agent.user);
     cell(row, "").appendChild(transportPill(agent.transport));
-    cell(row, "").appendChild(statusPill(agent.online));
+    const status = cell(row, "");
+    status.appendChild(statusPill(agent.online));
+    if (agent.beacon) status.appendChild(el("span", { class: "tag", text: "beacon", style: "margin-left:6px" }));
     const tags = cell(row, "");
     for (const tag of agent.tags || []) tags.appendChild(el("span", { class: "tag", text: tag }));
     const actions = el("td", { class: "row-actions" });
@@ -1059,6 +1100,9 @@ async function openAgent(agent) {
 
   body.appendChild(el("div", { class: "section-label", text: "Tags" }));
   body.appendChild(tagEditor(agent));
+
+  body.appendChild(el("div", { class: "section-label", text: "Offline beacon" }));
+  body.appendChild(beaconEditor(agent));
 
   body.appendChild(el("div", { class: "section-label", text: "Terminal" }));
   const terminalMount = el("div");
@@ -1162,6 +1206,45 @@ async function saveTags(agentId, tags) {
     const updated = state.agents.find((agent) => agent.id === agentId);
     if (updated) openAgent(updated);
   } catch (error) { toast("Tags failed: " + error.message, "err"); }
+}
+
+/* ---------- beacon ---------- */
+function beaconEditor(agent) {
+  const wrap = el("div");
+  let mode = agent.beaconMode === "stealth" ? "stealth" : "periodic";
+  const seg = el("div", { class: "segmented" });
+  const buttons = {};
+  for (const kind of ["periodic", "stealth"]) {
+    buttons[kind] = el("button", {
+      class: mode === kind ? "on" : "",
+      text: kind,
+      onclick: () => {
+        mode = kind;
+        for (const key of Object.keys(buttons)) buttons[key].className = key === mode ? "on" : "";
+      },
+    });
+    seg.appendChild(buttons[kind]);
+  }
+  wrap.appendChild(el("div", { class: "field" }, [el("label", { text: "Mode" }), seg]));
+  const secs = el("input", { class: "input", type: "number", min: "5", max: "86400", value: String(agent.beaconSecs || 60) });
+  wrap.appendChild(el("div", { class: "field", style: "margin-top:10px" }, [
+    el("label", { text: "Interval (seconds)" }),
+    secs,
+  ]));
+  wrap.appendChild(el("p", { class: "muted", text: "Sent only while no channel is up. Stealth pings at random moments so the traffic has no rhythm." }));
+  const apply = el("button", { class: "btn", text: "Apply beacon" });
+  apply.onclick = async () => {
+    try {
+      await api("/api/agents/" + encodeURIComponent(agent.id) + "/beacon", {
+        method: "POST",
+        body: JSON.stringify({ mode, intervalSec: Number(secs.value) || 60 }),
+      });
+      toast(agent.id + ": beacon " + mode, "ok");
+      refreshAgents();
+    } catch (error) { toast("Beacon update failed: " + error.message, "err"); }
+  };
+  wrap.appendChild(apply);
+  return wrap;
 }
 
 /* ---------- terminal ---------- */

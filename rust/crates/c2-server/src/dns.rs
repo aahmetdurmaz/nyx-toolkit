@@ -76,6 +76,7 @@ fn route_frame(state: &AppState, agent: &str, value: &Value) {
                 tags,
                 transport: Transport::Dns,
                 last_seen: 0,
+                last_beacon: 0,
                 connected: false,
             });
             state.registry.set_transport(agent, Transport::Dns);

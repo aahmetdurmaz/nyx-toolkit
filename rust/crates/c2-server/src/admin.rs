@@ -198,6 +198,9 @@ pub fn push_reconfigure(
                 })
         })
         .unwrap_or_else(|| "127.0.0.1".to_string());
+    let beacon_server = gateway
+        .beacon_port
+        .map(|port| format!("{}:{port}", if ip.is_empty() { "127.0.0.1" } else { ip.as_str() }));
     let endpoints = crate::provision::Endpoints {
         ip,
         http_port: gateway.http_port,
@@ -205,9 +208,12 @@ pub fn push_reconfigure(
         mail: gateway.mail.as_ref(),
         default_transport: &gateway.default_transport,
         dns_suffix: &gateway.dns_suffix,
+        beacon_server,
     };
     let requested = transport;
-    let (transport, config) = crate::provision::build_config(agent, requested, &endpoints, previous);
+    let (transport, mut config) =
+        crate::provision::build_config(agent, requested, &endpoints, previous);
+    crate::provision::apply_beacon(&mut config, &state.provision, agent, &endpoints);
     if transport != requested {
         tracing::warn!(
             agent = %agent,

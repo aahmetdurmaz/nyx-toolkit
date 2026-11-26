@@ -52,6 +52,8 @@ pub struct Server {
     /// DNS tunnel suffix; change it per campaign so the names are not a
     /// fixed signature.
     pub dns_suffix: String,
+    /// UDP port of the offline health beacon (0 = ephemeral).
+    pub beacon_port: u16,
     /// Agent/admin shared secret (`C2_TOKEN` also works).
     pub token: Option<String>,
     /// OpenSSH `authorized_keys` of admins (default `authorized_keys`).
@@ -82,6 +84,7 @@ impl Default for Server {
             token: None,
             public_host: String::new(),
             dns_suffix: c2_dns::DEFAULT_SUFFIX.to_string(),
+            beacon_port: 0,
             admin_keys: "authorized_keys".to_string(),
             enroll_token: None,
         }

@@ -204,6 +204,8 @@ fn rest_api_drives_an_agent_end_to_end() {
             dir.join("c2-server.log").to_str().expect("utf8"),
             "--dns-port",
             "0",
+            "--beacon-port",
+            "0",
             "--gateway-port",
             "0",
             "--ui-token",

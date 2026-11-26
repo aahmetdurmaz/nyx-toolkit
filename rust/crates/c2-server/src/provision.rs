@@ -74,6 +74,12 @@ impl ProvisionStore {
                     id TEXT PRIMARY KEY,
                     tags TEXT NOT NULL,
                     updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_beacon (
+                    id TEXT PRIMARY KEY,
+                    mode TEXT NOT NULL,
+                    interval_secs INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
                 );",
             )
             .map_err(|error| format!("db {}: {error}", path.display()))?;
@@ -196,12 +202,43 @@ impl ProvisionStore {
             .unwrap_or_default()
     }
 
+    /// Offline beacon settings; `periodic` by default.
+    pub fn beacon(&self, agent: &str) -> (String, u64) {
+        let Ok(conn) = self.conn() else {
+            return ("periodic".to_string(), 60);
+        };
+        conn.query_row(
+            "SELECT mode, interval_secs FROM agent_beacon WHERE id = ?1",
+            params![agent],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| ("periodic".to_string(), 60))
+    }
+
+    pub fn set_beacon(&self, agent: &str, mode: &str, interval_secs: u64) -> Result<(), String> {
+        let now = now_ms();
+        self.conn()?
+            .execute(
+                "INSERT INTO agent_beacon (id, mode, interval_secs, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET mode = ?2, interval_secs = ?3, updated_at = ?4",
+                params![agent, mode, interval_secs as i64, now],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     /// Forgets the agent entirely (uninstall).
     pub fn remove(&self, id: &str) -> Result<(), String> {
         let conn = self.conn()?;
         conn.execute("DELETE FROM agents WHERE id = ?1", params![id])
             .map_err(|error| error.to_string())?;
         conn.execute("DELETE FROM agent_tags WHERE id = ?1", params![id])
+            .map_err(|error| error.to_string())?;
+        conn.execute("DELETE FROM agent_beacon WHERE id = ?1", params![id])
             .map_err(|error| error.to_string())?;
         Ok(())
     }
@@ -241,6 +278,8 @@ pub struct Endpoints<'a> {
     pub default_transport: &'a str,
     /// DNS tunnel suffix; names are only accepted with this value.
     pub dns_suffix: &'a str,
+    /// `ip:port` of the tiny UDP beacon listener, when it is running.
+    pub beacon_server: Option<String>,
 }
 
 /// Routing/keys for the DNS tunnel. The wire carries `label`, never the
@@ -369,6 +408,11 @@ pub fn build_config(
         "httpUrl": http_url,
         "dnsServer": dns_server,
         "mail": mail,
+        "beacon": {
+            "mode": "periodic",
+            "intervalSec": 60,
+            "server": endpoints.beacon_server,
+        },
         "download": {
             "chunkSize": 4096,
             "intervalMs": 100,
@@ -379,6 +423,21 @@ pub fn build_config(
         },
     });
     (transport, config)
+}
+
+/// Writes the agent's stored beacon mode into a fresh config.
+pub fn apply_beacon(
+    config: &mut Value,
+    store: &ProvisionStore,
+    agent_id: &str,
+    endpoints: &Endpoints<'_>,
+) {
+    let (mode, interval) = store.beacon(agent_id);
+    config["beacon"] = json!({
+        "mode": mode,
+        "intervalSec": interval,
+        "server": endpoints.beacon_server,
+    });
 }
 
 /// The record returned to an agent: use the stored config when it exists,
@@ -397,7 +456,8 @@ pub fn provision(
     // have restarted on different ports, or the agent may reach it through a
     // different address. Only the requested transport is remembered.
     let previous = stored.as_ref().and_then(|row| row.config.clone());
-    let (transport, config) = build_config(agent_id, &desired, endpoints, previous.as_ref());
+    let (transport, mut config) = build_config(agent_id, &desired, endpoints, previous.as_ref());
+    apply_beacon(&mut config, store, agent_id, endpoints);
     let _ = store.save_config(agent_id, &transport, &config);
     (transport, config)
 }
@@ -444,6 +504,7 @@ mod tests {
             mail: None,
             default_transport: "ws",
             dns_suffix: c2_dns::DEFAULT_SUFFIX,
+            beacon_server: None,
         };
         let (transport, config) = provision(&store, "a1", &endpoints);
         assert_eq!(transport, "ws");

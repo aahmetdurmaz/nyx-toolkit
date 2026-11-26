@@ -72,6 +72,7 @@ fn route_frame(state: &AppState, mailboxes: &Mailboxes, value: &Value) {
             tags,
             transport: Transport::Mail,
             last_seen: 0,
+            last_beacon: 0,
             connected: false,
         });
         state.registry.set_transport(id, Transport::Mail);

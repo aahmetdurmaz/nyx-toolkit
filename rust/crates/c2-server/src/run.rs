@@ -70,6 +70,9 @@ pub struct ServeArgs {
     /// DNS tunnel suffix (default: c2t).
     #[arg(long)]
     dns_suffix: Option<String>,
+    /// UDP port for the tiny offline beacon (0 = ephemeral).
+    #[arg(long)]
+    beacon_port: Option<u16>,
     /// Session token lifetime in seconds (refreshed on every check-in).
     #[arg(long)]
     session_ttl: Option<u64>,
@@ -130,6 +133,7 @@ struct Settings {
     campaign: String,
     public_host: String,
     dns_suffix: String,
+    beacon_port: u16,
     session_ttl: u64,
     enroll_ttl: u64,
     enroll_tokens: Vec<String>,
@@ -306,6 +310,7 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             .dns_suffix
             .clone()
             .unwrap_or_else(|| file.server.dns_suffix.clone()),
+        beacon_port: args.beacon_port.unwrap_or(file.server.beacon_port),
         session_ttl: args.session_ttl.unwrap_or(file.server.session_ttl_secs),
         enroll_ttl: args.enroll_ttl.unwrap_or(file.server.enroll_ttl_secs),
         enroll_tokens: if args.enroll_token.is_empty() {
@@ -504,6 +509,21 @@ pub async fn run(args: ServeArgs) {
         }
     }
 
+    let mut beacon_bound: Option<u16> = None;
+    match crate::beacon::start(state.clone(), &settings.dns_bind, settings.beacon_port).await {
+        Ok(port) => {
+            beacon_bound = Some(port);
+            println!("beacon listening on {port}");
+            tracing::info!(bind = %settings.dns_bind, port, "beacon listener up");
+        }
+        Err(error) => {
+            eprintln!(
+                "beacon bind on {}:{}: {error} (beacons disabled)",
+                settings.dns_bind, settings.beacon_port
+            );
+        }
+    }
+
     let mut mail_spec: Option<crate::provision::MailSpec> = None;
     if let Some(smtp) = settings.mail.smtp.clone() {
         let (Some(read), Some(user), Some(pass), Some(address)) = (
@@ -552,6 +572,7 @@ pub async fn run(args: ServeArgs) {
     let gateway_config = crate::gateway::GatewayConfig {
         http_port: port,
         dns_port: dns_bound,
+        beacon_port: beacon_bound,
         mail: mail_spec,
         default_transport: settings.default_transport.clone(),
         dns_suffix: settings.dns_suffix.clone(),

@@ -140,6 +140,8 @@ fn start(dir: &Path, keys: &Path, config_name: &str, config: &str) -> Running {
             "0",
             "--dns-port",
             "0",
+            "--beacon-port",
+            "0",
             "--gateway-port",
             "0",
             "--downloads-dir",

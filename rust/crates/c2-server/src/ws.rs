@@ -138,6 +138,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                     tags,
                                     transport: Transport::Ws,
                                     last_seen: 0,
+                                    last_beacon: 0,
                                     connected: false,
                                 });
                                 state.registry.set_transport(&id, Transport::Ws);

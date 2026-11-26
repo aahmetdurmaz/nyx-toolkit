@@ -4,6 +4,7 @@ pub mod access;
 pub mod admin;
 pub mod admin_auth;
 pub mod api;
+pub mod beacon;
 pub mod config;
 pub mod dns;
 pub mod downloads;
@@ -643,6 +644,7 @@ async fn heartbeat(State(state): State<Arc<AppState>>, body: axum::body::Body) -
                 tags,
                 transport: Transport::Poll,
                 last_seen: 0,
+                last_beacon: 0,
                 connected: false,
             });
             state.registry.set_transport(agent_id, Transport::Poll);

@@ -28,6 +28,9 @@ admin_keys = "authorized_keys"
 # campaign = "default"                 # handshake prologue'una girer; agent ile ayni olmali
 # public_host = "10.0.0.5"             # "New agent" komutunda gorunecek adres (bos = otomatik)
 dns_suffix = "c2t"                    # DNS tunel son eki; kampanya basina degistirin
+# Kanal yokken gonderilen kucuk UDP health ping. 0 = bos port secilir;
+# agent portu provisioning'den ogrenir (5355 Windows'ta LLMNR ile dolu).
+beacon_port = 0
 # session_ttl_secs = 43200   # 12 saat; her check-in'de yenilenir
 # enroll_ttl_secs = 3600     # enrollment token ömrü
 

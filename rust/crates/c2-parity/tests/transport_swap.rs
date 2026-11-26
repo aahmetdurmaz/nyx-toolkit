@@ -198,6 +198,8 @@ fn server_swaps_a_live_agents_transport() {
             dir.join("c2-server.log").to_str().expect("utf8"),
             "--dns-port",
             "0",
+            "--beacon-port",
+            "0",
             "--gateway-port",
             "0",
         ]);
@@ -477,6 +479,8 @@ fn pull_agent_follows_reconfigure() {
             "--log-file",
             dir.join("c2-server.log").to_str().expect("utf8"),
             "--dns-port",
+            "0",
+            "--beacon-port",
             "0",
             "--gateway-port",
             "0",

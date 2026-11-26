@@ -230,6 +230,8 @@ fn start_server(dir: &Path, keys: &Path) -> Server {
             dir.join("c2-server.log").to_str().expect("utf8"),
             "--dns-port",
             "0",
+            "--beacon-port",
+            "0",
             "--gateway-port",
             "0",
             "--ui-token",
