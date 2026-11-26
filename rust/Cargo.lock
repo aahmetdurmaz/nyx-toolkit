@@ -320,6 +320,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "c2-agent-dll"
+version = "0.1.0"
+dependencies = [
+ "c2-agent",
+ "clap",
+ "tokio",
+]
+
+[[package]]
 name = "c2-broker"
 version = "0.1.0"
 dependencies = [

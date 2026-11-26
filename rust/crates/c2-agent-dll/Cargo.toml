@@ -1,0 +1,12 @@
+[package]
+name = "c2-agent-dll"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+c2-agent = { path = "../c2-agent" }
+clap = { version = "4", features = ["derive", "env"] }
+tokio = { version = "1", features = ["full"] }
