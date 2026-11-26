@@ -1,0 +1,24 @@
+node_modules/
+rust/target/
+agent-dist/
+logs/
+*.log
+.superpowers/
+evren.settings.json
+EVREN-CLAUDE.md
+claude-evren.cmd
+evren-claude.ps1
+
+c2.zip
+c2.db
+c2.db-journal
+c2.db-wal
+downloads/
+c2.toml
+c2-agent*.state
+*.redb
+*.key
+
+# fetched at build time (xterm 5.5.0, see build scripts)
+rust/crates/c2-server/ui/xterm.js
+rust/crates/c2-server/ui/xterm.css

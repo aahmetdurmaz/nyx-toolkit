@@ -1,0 +1,13 @@
+[package]
+name = "c2-parity"
+version = "0.1.0"
+edition = "2021"
+
+[dev-dependencies]
+c2-mail = { path = "../c2-mail" }
+c2-noise = { path = "../c2-noise" }
+c2-protocol = { path = "../c2-protocol" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+ssh-key = { version = "0.6", features = ["ed25519", "rand_core"] }
