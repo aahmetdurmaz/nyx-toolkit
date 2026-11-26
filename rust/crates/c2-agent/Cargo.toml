@@ -13,7 +13,7 @@ c2-mail = { path = "../c2-mail" }
 c2-noise = { path = "../c2-noise" }
 c2-protocol = { path = "../c2-protocol" }
 c2-transport = { path = "../c2-transport" }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 portable-pty = "0.9"
 rand = "0.9"
