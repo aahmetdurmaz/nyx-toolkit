@@ -128,7 +128,28 @@ pub fn route_frame(state: &AppState, agent: &str, value: &Value) -> bool {
                 finalize_later(state.downloads.clone(), id);
             }
         }
-        "dl-end" => finalize_later(state.downloads.clone(), id),
+        "dl-end" => {
+            finalize_later(state.downloads.clone(), id);
+            // A stripe can finish first; give the other node's parts a grace
+            // period before calling the transfer incomplete.
+            let store = state.downloads.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                if let Some(info) = store.get(id) {
+                    if info.state == c2_download::DownloadState::Receiving
+                        && info.chunks_received < info.chunks_total
+                    {
+                        let _ = store.fail(
+                            id,
+                            &format!(
+                                "incomplete {}/{} chunks",
+                                info.chunks_received, info.chunks_total
+                            ),
+                        );
+                    }
+                }
+            });
+        }
         "dl-error" => {
             let error = value
                 .get("error")

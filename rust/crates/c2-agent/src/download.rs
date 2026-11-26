@@ -162,22 +162,27 @@ async fn spread(
 
 async fn post(client: &reqwest::Client, plan: &crate::NodePlan, agent: &str, frame: &Value) -> bool {
     let kind = frame.get("type").and_then(Value::as_str).unwrap_or("");
-    match client
-        .post(format!("{}/result", plan.http_url))
-        .bearer_auth(&plan.token)
-        .header("X-C2-Agent", agent)
-        .json(frame)
-        .send()
-        .await
-    {
-        Ok(response) if response.status().is_success() => true,
-        Ok(response) => {
-            tracing::debug!(node = %plan.node, kind, status = %response.status(), "download post rejected");
-            false
-        }
-        Err(error) => {
-            tracing::debug!(node = %plan.node, kind, error = %error, "download post failed");
-            false
+    // A busy node may drop a connection; retry a couple of times so a part
+    // is not silently lost.
+    for attempt in 0..3 {
+        match client
+            .post(format!("{}/result", plan.http_url))
+            .bearer_auth(&plan.token)
+            .header("X-C2-Agent", agent)
+            .json(frame)
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => return true,
+            Ok(response) => {
+                tracing::debug!(node = %plan.node, kind, status = %response.status(), "download post rejected");
+                return false;
+            }
+            Err(error) => {
+                tracing::debug!(node = %plan.node, kind, attempt, error = %error, "download post failed");
+                tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1))).await;
+            }
         }
     }
+    false
 }

@@ -203,12 +203,23 @@ async fn converse(
         auth = auth.method,
         "agent provisioned"
     );
-    // Every non-session check-in mints a fresh per-agent bearer for the data
-    // channel. Only the server public key is shared across the fleet.
-    let channel_token = if auth.method == "session" {
-        None
-    } else {
-        let token = random_hex(32);
+    // Every check-in mints a fresh per-agent bearer for the data channel:
+    // the session token is derived from the agent id (so any node accepts
+    // it), while the bearer is per node and the agent must learn the one
+    // this node will check on its next hello.
+    let channel_token = {
+        // In a mesh the bearer is derived from the mesh key, so every node
+        // computes and stores the same value: the agent's hello stays valid
+        // whichever node it moves to. A lone node keeps a random bearer.
+        let token = match state.mesh.lock().expect("mesh").clone() {
+            Some(mesh) => blake3::keyed_hash(
+                &mesh.secret,
+                format!("channel|{}", auth.agent).as_bytes(),
+            )
+            .to_hex()
+            .to_string(),
+            None => random_hex(32),
+        };
         match state.identities.set_channel_token(&auth.agent, &token) {
             Ok(()) => Some(token),
             Err(error) => {

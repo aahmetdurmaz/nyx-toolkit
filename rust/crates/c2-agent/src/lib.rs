@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub mod beacon;
 pub mod dns_client;
+pub mod rotation;
 pub mod download;
 pub mod logging;
 pub mod machine;
@@ -124,14 +125,22 @@ pub(crate) struct Runtime {
     /// and the node that currently owns the active channel.
     node_plans: Mutex<Vec<NodePlan>>,
     current_node: Mutex<String>,
+    /// Mesh credential, so any node can re-admit this agent.
+    mesh_credential: Mutex<Option<Value>>,
 }
 
 /// One mesh node the agent may send frames to in parallel.
 #[derive(Debug, Clone)]
 pub(crate) struct NodePlan {
     pub node: String,
+    /// Where to re-provision this node (gateway address + pinned key).
+    pub gateway: String,
+    pub pin: [u8; c2_noise::KEY_LEN],
     pub http_url: String,
     pub token: String,
+    pub session: Option<String>,
+    /// Last config this node handed out, for a channel switch.
+    pub config: Value,
 }
 
 impl NodePlan {
@@ -781,6 +790,7 @@ fn resolved_from_config(config: &Value, hello: &mut Value) -> Result<Resolved, S
     })
 }
 
+#[derive(Clone)]
 struct NoiseIdentity {
     keys: c2_noise::StaticKeys,
     pinned: [u8; c2_noise::KEY_LEN],
@@ -1025,6 +1035,7 @@ pub async fn run(args: AgentArgs) {
 
     let mut beacons: Vec<beacon::Settings> = Vec::new();
     let mut node_plans: Vec<NodePlan> = Vec::new();
+    let mesh_credential: Mutex<Option<Value>> = Mutex::new(None);
     let mut current_node = String::new();
     let mut resolved = match args.gateway.clone() {
         Some(gateway) => {
@@ -1071,17 +1082,30 @@ pub async fn run(args: AgentArgs) {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            let primary_pin = noise_identity
+                .as_ref()
+                .map(|identity| identity.pinned)
+                .unwrap_or([0u8; c2_noise::KEY_LEN]);
             if let (Some(url), Some(token)) = (
                 config.get("httpUrl").and_then(Value::as_str),
                 hello.get("token").and_then(Value::as_str),
             ) {
                 node_plans.push(NodePlan {
                     node: current_node.clone(),
+                    gateway: args.gateway.clone().unwrap_or_default(),
+                    pin: primary_pin,
                     http_url: url.to_string(),
                     token: token.to_string(),
+                    session: hello.get("session").and_then(Value::as_str).map(str::to_string),
+                    config: config.clone(),
                 });
             }
             let credential = config.get("meshCredential").cloned();
+            if let Some(credential) = &credential {
+                if let Ok(mut slot) = mesh_credential.lock() {
+                    *slot = Some(credential.clone());
+                }
+            }
             let nodes = config
                 .get("meshNodes")
                 .and_then(Value::as_array)
@@ -1091,7 +1115,9 @@ pub async fn run(args: AgentArgs) {
                 let Some(gateway) = node.get("gateway").and_then(Value::as_str) else {
                     continue;
                 };
-                if Some(gateway) == args.gateway.as_deref() {
+                // The node that just answered was provisioned above; adopting
+                // it again would only churn its bearer.
+                if node.get("node").and_then(Value::as_str) == Some(current_node.as_str()) {
                     continue;
                 }
                 let Some(pin) = node
@@ -1120,18 +1146,27 @@ pub async fn run(args: AgentArgs) {
                             if let Some(settings) = beacon_settings(config) {
                                 beacons.push(settings);
                             }
-                            if let (Some(url), Some(token)) = (
-                                config.get("httpUrl").and_then(Value::as_str),
-                                other.get("token").and_then(Value::as_str),
-                            ) {
+                            if let Some(url) = config.get("httpUrl").and_then(Value::as_str) {
+                                let token = other
+                                    .get("token")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .unwrap_or_default();
                                 node_plans.push(NodePlan {
                                     node: node
                                         .get("node")
                                         .and_then(Value::as_str)
                                         .unwrap_or_default()
                                         .to_string(),
+                                    gateway: gateway.to_string(),
+                                    pin,
                                     http_url: url.to_string(),
-                                    token: token.to_string(),
+                                    token,
+                                    session: other
+                                        .get("session")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string),
+                                    config: config.clone(),
                                 });
                             }
                         }
@@ -1204,6 +1239,7 @@ pub async fn run(args: AgentArgs) {
         beacons: Mutex::new(beacons.clone()),
         node_plans: Mutex::new(node_plans.clone()),
         current_node: Mutex::new(current_node.clone()),
+        mesh_credential: Mutex::new(mesh_credential.lock().expect("credential").clone()),
     });
 
     tracing::debug!(
@@ -1215,17 +1251,27 @@ pub async fn run(args: AgentArgs) {
     let mut epoch = 0u64;
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     start_transport(&rt, &resolved, epoch, &mut handles);
+    // Beacon and rotation are not transports: a channel swap must not abort
+    // them (the reconfigure path drains `handles`).
     if !beacons.is_empty() {
-        handles.push(tokio::spawn(beacon::run(rt.clone())));
+        tokio::spawn(beacon::run(rt.clone()));
+    }
+    let identity_arc = noise_identity
+        .as_ref()
+        .map(|identity| std::sync::Arc::new(identity.clone()));
+    if node_plans.len() > 1 {
+        if let Some(identity) = identity_arc.clone() {
+            tokio::spawn(rotation::run(rt.clone(), identity));
+        }
     }
 
     // Keep the short-lived session alive while this process runs. If the
     // session was revoked or expired, fall back to the enrollment token when
     // one was supplied at startup.
-    if let Some(gateway) = args.gateway.clone() {
+    if args.gateway.is_some() {
         let rt = rt.clone();
         let enroll = args.enroll.clone();
-        let identity = noise_identity;
+        let identity = identity_arc.clone();
         tokio::spawn(async move {
             let Some(identity) = identity else { return };
             loop {
@@ -1234,22 +1280,53 @@ pub async fn run(args: AgentArgs) {
                 if hello.get("session").is_none() {
                     continue;
                 }
+                // Refresh whichever node currently carries the channel; in
+                // stealth mode that is not always the first one.
+                let current = rt
+                    .current_node
+                    .lock()
+                    .map(|node| node.clone())
+                    .unwrap_or_default();
+                let plan = rt
+                    .node_plans
+                    .lock()
+                    .ok()
+                    .and_then(|plans| plans.iter().find(|plan| plan.node == current).cloned());
+                let Some(plan) = plan else { continue };
+                let credential = rt
+                    .mesh_credential
+                    .lock()
+                    .ok()
+                    .and_then(|value| value.clone());
                 match try_provision(
-                    &gateway,
+                    &plan.gateway,
                     &hello,
                     None,
-                    None,
+                    credential.as_ref(),
                     &identity.keys,
-                    &identity.pinned,
+                    &plan.pin,
                     &identity.campaign,
                 )
                 .await
                 {
                     Ok(reply) => {
-                        if let Some(token) = reply.get("session").and_then(Value::as_str) {
-                            let mut updated = hello_value(&rt);
-                            updated["session"] = json!(token);
-                            set_hello(&rt, updated);
+                        let mut updated = hello_value(&rt);
+                        if let Some(token) = reply.get("session") {
+                            updated["session"] = token.clone();
+                        }
+                        if let Some(token) = reply.get("token") {
+                            updated["token"] = token.clone();
+                        }
+                        set_hello(&rt, updated);
+                        if let Ok(mut plans) = rt.node_plans.lock() {
+                            if let Some(entry) = plans.iter_mut().find(|entry| entry.node == plan.node) {
+                                if let Some(token) = reply.get("token").and_then(Value::as_str) {
+                                    entry.token = token.to_string();
+                                }
+                                if let Some(session) = reply.get("session").and_then(Value::as_str) {
+                                    entry.session = Some(session.to_string());
+                                }
+                            }
                         }
                     }
                     Err(error) => {
@@ -1261,30 +1338,16 @@ pub async fn run(args: AgentArgs) {
                         if let Some(object) = retry.as_object_mut() {
                             object.remove("session");
                         }
-                        match try_provision(
-                            &gateway,
+                        let _ = try_provision(
+                            &plan.gateway,
                             &retry,
                             Some(enroll),
                             None,
                             &identity.keys,
-                            &identity.pinned,
+                            &plan.pin,
                             &identity.campaign,
                         )
-                        .await
-                        {
-                            Ok(reply) => {
-                                if let Some(token) =
-                                    reply.get("session").and_then(Value::as_str)
-                                {
-                                    let mut updated = hello_value(&rt);
-                                    updated["session"] = json!(token);
-                                    set_hello(&rt, updated);
-                                }
-                            }
-                            Err(error) => {
-                                tracing::debug!(error = %error, "re-enrollment failed");
-                            }
-                        }
+                        .await;
                     }
                 }
             }
