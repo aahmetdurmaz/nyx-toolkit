@@ -66,6 +66,7 @@ pub enum Parsed {
     },
     Sessions,
     Revoke(String),
+    Uninstall(String),
     Config(String),
     Publish {
         topic: String,
@@ -176,6 +177,7 @@ pub fn parse_command(line: &str) -> Parsed {
         },
         "sessions" => Parsed::Sessions,
         "revoke" if rest.len() == 1 => Parsed::Revoke(rest[0].clone()),
+        "uninstall" if rest.len() == 1 => Parsed::Uninstall(rest[0].clone()),
         "pub" | "publish" if rest.len() >= 2 => Parsed::Publish {
             topic: rest[0].clone(),
             body: rest[1..].join(" "),
@@ -244,7 +246,7 @@ fn leave_session_screen(is_tty: bool) {
 
 /// Lines starting with these are operator commands even while attached in
 /// line mode; everything else is a command for the agent.
-const ADMIN_COMMANDS: [&str; 19] = [
+const ADMIN_COMMANDS: [&str; 20] = [
     "list",
     "use",
     "run",
@@ -259,6 +261,7 @@ const ADMIN_COMMANDS: [&str; 19] = [
     "enroll",
     "sessions",
     "revoke",
+    "uninstall",
     "config",
     "clear",
     "help",
@@ -553,7 +556,7 @@ fn show_help() {
           download <n> <path> [chunk=4096 interval=100 window=0 level=19 block=262144 delay=200]\n\
           downloads | download-status <id>\n\
           provision <n|id> <ws|poll|dns|mail-imap|mail-pop> | provisioning | config <n|id>
-          enroll [ttl_secs] [uses] | sessions | revoke <n|id>\n\
+          enroll [ttl_secs] [uses] | sessions | revoke <n|id> | uninstall <n|id>\n\
           pub <topic> <cmd|json> | topics | history <topic> [n] | sub <n|id> <topic> | unsub <n|id> <topic> | subs <n|id>\n\
 directives: .help .exit .reset <n>\n",
     );
@@ -1064,6 +1067,19 @@ pub async fn run(args: AdminArgs) {
                         }
                         prompt(is_tty);
                     }
+                    Some("admin-uninstall-result") => {
+                        let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+                        let removed = value
+                            .get("removed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if removed {
+                            write_out(format!("agent uninstalled: {agent}\n").as_bytes());
+                        } else {
+                            write_out(format!("no such agent: {agent}\n").as_bytes());
+                        }
+                        prompt(is_tty);
+                    }
                     Some("admin-revoke-result") => {
                         let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
                         let revoked = value
@@ -1450,6 +1466,16 @@ async fn handle_line(
             let _ = send_frame(
                 sink,
                 json!({ "type": "admin-revoke", "agent": agent, "request": request }),
+            )
+            .await;
+        }
+        Parsed::Uninstall(target) => {
+            let agent = resolve_agent(agents, &target)
+                .map(|agent| agent.id)
+                .unwrap_or(target);
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-uninstall", "agent": agent, "request": request }),
             )
             .await;
         }

@@ -9,7 +9,7 @@ use data_encoding::BASE32_NOPAD;
 
 pub const RECORD_TXT: u16 = 16;
 pub const CLASS_IN: u16 = 1;
-pub const SUFFIX: &str = "c2t";
+pub const DEFAULT_SUFFIX: &str = "c2t";
 /// 35 raw bytes → 56 base32 chars, safely under the 63-char label limit.
 pub const MAX_CHUNK: usize = 35;
 
@@ -181,16 +181,25 @@ pub fn sanitize_agent(agent: &str) -> String {
         .collect()
 }
 
-pub fn send_name(frame_id: &str, seq: usize, total: usize, chunk: &[u8], agent: &str) -> String {
+/// `label` is an opaque per-agent routing label, never the agent id.
+pub fn send_name(
+    frame_id: &str,
+    seq: usize,
+    total: usize,
+    chunk: &[u8],
+    label: &str,
+    suffix: &str,
+) -> String {
     format!(
-        "s.{frame_id}.{seq}.{total}.{}.{}.{SUFFIX}",
+        "s.{frame_id}.{seq}.{total}.{}.{}.{}",
         encode_chunk(chunk),
-        sanitize_agent(agent)
+        sanitize_agent(label),
+        suffix
     )
 }
 
-pub fn poll_name(agent: &str) -> String {
-    format!("p.{}.{SUFFIX}", sanitize_agent(agent))
+pub fn poll_name(label: &str, suffix: &str) -> String {
+    format!("p.{}.{}", sanitize_agent(label), suffix)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -202,9 +211,9 @@ pub struct SendFragment {
     pub chunk: Vec<u8>,
 }
 
-pub fn parse_send_name(name: &str) -> Option<SendFragment> {
+pub fn parse_send_name(name: &str, suffix: &str) -> Option<SendFragment> {
     let labels: Vec<&str> = name.split('.').collect();
-    if labels.len() != 7 || labels[0] != "s" || labels[6] != SUFFIX {
+    if labels.len() != 7 || labels[0] != "s" || labels[6] != suffix {
         return None;
     }
     Some(SendFragment {
@@ -216,9 +225,9 @@ pub fn parse_send_name(name: &str) -> Option<SendFragment> {
     })
 }
 
-pub fn parse_poll_name(name: &str) -> Option<String> {
+pub fn parse_poll_name(name: &str, suffix: &str) -> Option<String> {
     let labels: Vec<&str> = name.split('.').collect();
-    if labels.len() != 3 || labels[0] != "p" || labels[2] != SUFFIX {
+    if labels.len() != 3 || labels[0] != "p" || labels[2] != suffix {
         return None;
     }
     Some(labels[1].to_string())
@@ -230,12 +239,12 @@ mod tests {
 
     #[test]
     fn query_round_trip() {
-        let name = send_name("ab12cd34", 1, 3, b"hello world", "agent-1");
+        let name = send_name("ab12cd34", 1, 3, b"hello world", "agent-1", DEFAULT_SUFFIX);
         let packet = build_query(7, &name);
         let query = parse_query(&packet).expect("query");
         assert_eq!(query.id, 7);
         assert_eq!(query.qtype, RECORD_TXT);
-        let fragment = parse_send_name(&query.name).expect("fragment");
+        let fragment = parse_send_name(&query.name, DEFAULT_SUFFIX).expect("fragment");
         assert_eq!(fragment.frame_id, "ab12cd34");
         assert_eq!(fragment.seq, 1);
         assert_eq!(fragment.total, 3);
@@ -245,7 +254,7 @@ mod tests {
 
     #[test]
     fn response_carries_multiple_txt_strings() {
-        let name = poll_name("Agent 2");
+        let name = poll_name("Agent 2", DEFAULT_SUFFIX);
         assert_eq!(name, "p.agent-2.c2t");
         let packet = build_response(9, &name, &["C2F1|a|0|1|aGk", "second"]);
         let (id, texts) = parse_response(&packet).expect("response");
@@ -255,9 +264,9 @@ mod tests {
 
     #[test]
     fn rejects_foreign_names() {
-        assert!(parse_poll_name("www.example.com").is_none());
-        assert!(parse_send_name("p.agent.c2t").is_none());
-        assert!(parse_send_name("s.id.x.3.chunk.agent.c2t").is_none());
+        assert!(parse_poll_name("www.example.com", DEFAULT_SUFFIX).is_none());
+        assert!(parse_send_name("p.agent.c2t", DEFAULT_SUFFIX).is_none());
+        assert!(parse_send_name("s.id.x.3.chunk.agent.c2t", DEFAULT_SUFFIX).is_none());
     }
 
     #[test]

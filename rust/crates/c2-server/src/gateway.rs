@@ -32,6 +32,7 @@ pub struct GatewayConfig {
     pub dns_port: Option<u16>,
     pub mail: Option<MailSpec>,
     pub default_transport: String,
+    pub dns_suffix: String,
 }
 
 pub async fn start(
@@ -187,9 +188,11 @@ async fn converse(
         dns_port: config.dns_port,
         mail: config.mail.as_ref(),
         default_transport: &config.default_transport,
+        dns_suffix: &config.dns_suffix,
     };
     let (transport_name, agent_config) =
         provision::provision(&state.provision, &auth.agent, &endpoints);
+    state.register_dns_route(&auth.agent, &agent_config);
     tracing::info!(
         agent = %auth.agent,
         transport = %transport_name,

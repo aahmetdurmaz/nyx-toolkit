@@ -131,7 +131,8 @@ impl Reassembler {
         }
     }
 
-    pub fn accept(&mut self, line: &str) -> Result<Option<String>, FrameError> {
+    /// Reassembles raw bytes. DNS carries sealed frames, which are not UTF-8.
+    pub fn accept_bytes(&mut self, line: &str) -> Result<Option<Vec<u8>>, FrameError> {
         let rest = line
             .strip_prefix(&format!("{HEADER}|"))
             .ok_or(FrameError::Header)?;
@@ -185,10 +186,19 @@ impl Reassembler {
                 max_total: self.max_total,
                 ..Reassembler::default()
             };
-            let text = String::from_utf8(payload).map_err(|_| FrameError::Base64)?;
-            return Ok(Some(text));
+            return Ok(Some(payload));
         }
         Ok(None)
+    }
+
+    /// Text frames (mail bodies, JSON) still come back as a String.
+    pub fn accept(&mut self, line: &str) -> Result<Option<String>, FrameError> {
+        match self.accept_bytes(line)? {
+            Some(bytes) => String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| FrameError::Base64),
+            None => Ok(None),
+        }
     }
 }
 

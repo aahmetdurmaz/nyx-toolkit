@@ -300,6 +300,10 @@ async fn reconfigure(
     if let Some(response) = guard(&state, &headers) {
         return response;
     }
+    let previous = state
+        .provision
+        .get(&agent_id)
+        .and_then(|row| row.config);
     match crate::gateway::set_transport(&state.provision, &agent_id, &request.transport) {
         Ok(()) => {
             // Show the new channel immediately instead of leaving the old
@@ -310,7 +314,12 @@ async fn reconfigure(
                     .set_transport(&agent_id, c2_registry::Transport::parse(normalized));
                 state.registry.touch_agent(&agent_id);
             }
-            let pushed = crate::admin::push_reconfigure(&state, &agent_id, &request.transport);
+            let pushed = crate::admin::push_reconfigure(
+                &state,
+                &agent_id,
+                &request.transport,
+                previous.as_ref(),
+            );
             let transport = state
                 .provision
                 .get(&agent_id)
@@ -517,6 +526,18 @@ async fn list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         })
         .collect();
     Json(json!({ "sessions": sessions })).into_response()
+}
+
+async fn uninstall_agent(
+    State(state): State<Arc<AppState>>,
+    Path(agent): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let known = state.uninstall_agent(&agent);
+    Json(json!({ "agent": agent, "removed": known })).into_response()
 }
 
 async fn revoke_identity(
@@ -754,6 +775,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/sessions/{agent}", delete(revoke_session))
         .route("/identities", get(list_identities))
         .route("/agents/{id}/revoke", post(revoke_identity))
+        .route("/agents/{id}/uninstall", post(uninstall_agent))
         .route("/ui", get(ui))
         .route("/xterm.js", get(xterm_js))
         .route("/xterm.css", get(xterm_css))

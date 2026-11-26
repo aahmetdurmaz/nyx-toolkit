@@ -67,6 +67,9 @@ pub struct ServeArgs {
     /// Address agents should use to reach this server (default: detected).
     #[arg(long)]
     public_host: Option<String>,
+    /// DNS tunnel suffix (default: c2t).
+    #[arg(long)]
+    dns_suffix: Option<String>,
     /// Session token lifetime in seconds (refreshed on every check-in).
     #[arg(long)]
     session_ttl: Option<u64>,
@@ -126,6 +129,7 @@ struct Settings {
     noise_key: PathBuf,
     campaign: String,
     public_host: String,
+    dns_suffix: String,
     session_ttl: u64,
     enroll_ttl: u64,
     enroll_tokens: Vec<String>,
@@ -298,6 +302,10 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             .public_host
             .clone()
             .unwrap_or_else(|| file.server.public_host.clone()),
+        dns_suffix: args
+            .dns_suffix
+            .clone()
+            .unwrap_or_else(|| file.server.dns_suffix.clone()),
         session_ttl: args.session_ttl.unwrap_or(file.server.session_ttl_secs),
         enroll_ttl: args.enroll_ttl.unwrap_or(file.server.enroll_ttl_secs),
         enroll_tokens: if args.enroll_token.is_empty() {
@@ -426,6 +434,14 @@ pub async fn run(args: ServeArgs) {
         &settings.campaign,
     ));
     println!("noise public key: {}", state.noise_keys.public_hex());
+    if let Ok(mut suffix) = state.dns_suffix.lock() {
+        *suffix = settings.dns_suffix.clone();
+    }
+    for row in state.provision.list() {
+        if let Some(config) = &row.config {
+            state.register_dns_route(&row.id, config);
+        }
+    }
     *state.public_host.lock().expect("public host") = if settings.public_host.is_empty() {
         detected_public_host()
     } else {
@@ -538,6 +554,7 @@ pub async fn run(args: ServeArgs) {
         dns_port: dns_bound,
         mail: mail_spec,
         default_transport: settings.default_transport.clone(),
+        dns_suffix: settings.dns_suffix.clone(),
     };
     *state.gateway_config.lock().expect("gateway config") = Some(gateway_config.clone());
 

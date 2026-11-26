@@ -507,6 +507,37 @@ fn noise_enrollment_reactivation_and_revocation() {
         dir.join("agent.key").exists(),
     ));
 
+    // ---- uninstall: the fleet forgets it and the agent deletes its files ----
+    let agent_id = saved
+        .as_ref()
+        .and_then(|value| value["id"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    let (status, body) = http(
+        server.ui,
+        "POST",
+        &format!("/api/agents/{agent_id}/uninstall"),
+        "uisecret",
+        Some("{}"),
+    );
+    checks.push((
+        "uninstall-accepted",
+        status == 200 && body.contains("\"removed\":true"),
+    ));
+    checks.push((
+        "agent-self-deleted",
+        wait_for(Duration::from_secs(20), || {
+            !state_path.exists() && !dir.join("agent.key").exists()
+        }),
+    ));
+    checks.push((
+        "fleet-forgot-the-agent",
+        wait_for(Duration::from_secs(10), || {
+            let (_, body) = http(server.ui, "GET", "/api/agents", "uisecret", None);
+            body.contains("\"agents\":[]")
+        }),
+    ));
+
     agent_proc.kill();
     server.proc.kill();
     let _ = fs::remove_dir_all(&dir);

@@ -135,6 +135,8 @@
   .fleet-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 12px; cursor: pointer; }
   .fleet-chip .count { color: var(--subtle); font-size: 11px; }
   .fleet-chip.on { border-color: var(--accent); color: var(--accent); background: rgba(29,78,216,.08); }
+  .btn.danger { color: #b42318; border-color: #e6b3ae; }
+  .btn.danger:hover { background: #fdf1f0; }
   .term-wrap { height: 360px; background: #0b0f16; border: 1px solid var(--border); border-radius: 8px; padding: 8px; overflow: hidden; }
   .term-wrap .xterm { height: 100%; }
   .term-bar { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
@@ -1074,6 +1076,22 @@ async function openAgent(agent) {
     .catch(() => { subs.textContent = "—"; });
 
   openDrawer(agent.id, agent.host + " · " + (agent.online ? "online" : "offline"), body, [
+    el("button", {
+      class: "btn danger", text: "Uninstall",
+      onclick: async () => {
+        if (!confirm("Remove " + agent.id + " from the server and delete its local key?")) return;
+        try {
+          await api("/api/agents/" + encodeURIComponent(agent.id) + "/uninstall", {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          toast(agent.id + ": uninstalled", "ok");
+          closeDrawer();
+          refreshAll();
+        } catch (error) { toast("Uninstall failed: " + error.message, "err"); }
+      },
+    }),
+    el("span", { style: "flex:1" }),
     el("button", { class: "btn", text: "Close", onclick: closeDrawer }),
   ]);
   // xterm needs the drawer laid out before it measures itself.

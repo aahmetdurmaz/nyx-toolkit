@@ -49,6 +49,9 @@ pub struct Server {
     pub enroll_ttl_secs: u64,
     /// Address agents should use to reach this server (default: detected).
     pub public_host: String,
+    /// DNS tunnel suffix; change it per campaign so the names are not a
+    /// fixed signature.
+    pub dns_suffix: String,
     /// Agent/admin shared secret (`C2_TOKEN` also works).
     pub token: Option<String>,
     /// OpenSSH `authorized_keys` of admins (default `authorized_keys`).
@@ -78,6 +81,7 @@ impl Default for Server {
             enroll_ttl_secs: 60 * 60,
             token: None,
             public_host: String::new(),
+            dns_suffix: c2_dns::DEFAULT_SUFFIX.to_string(),
             admin_keys: "authorized_keys".to_string(),
             enroll_token: None,
         }

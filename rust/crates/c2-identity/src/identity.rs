@@ -179,6 +179,40 @@ impl Identities {
         changed
     }
 
+    /// Deletes the identity and its reverse index (uninstall). A later
+    /// enrollment can bind the same id to a fresh key.
+    pub fn remove(&self, agent_id: &str) -> bool {
+        let Ok(txn) = self.db.begin_write() else {
+            return false;
+        };
+        let pubkey = {
+            let Ok(table) = txn.open_table(IDENTITIES) else {
+                return false;
+            };
+            let existing = table
+                .get(agent_id)
+                .ok()
+                .flatten()
+                .map(|value| value.value().to_vec());
+            match existing.and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok()) {
+                Some(record) => record.pubkey,
+                None => return false,
+            }
+        };
+        if let Ok(mut index) = txn.open_table(PUBKEYS) {
+            let _ = index.remove(pubkey.as_slice());
+        }
+        let removed = {
+            let Ok(mut table) = txn.open_table(IDENTITIES) else {
+                return false;
+            };
+            let existed = table.remove(agent_id).ok().flatten().is_some();
+            existed
+        };
+        let _ = txn.commit();
+        removed
+    }
+
     /// Stores the hash of a freshly minted per-agent bearer. Only the hash
     /// is kept, exactly like session tokens.
     pub fn set_channel_token(&self, agent_id: &str, token: &str) -> Result<(), StoreError> {
@@ -317,6 +351,19 @@ mod tests {
         store.set_channel_token("a1", "token-a2").expect("rotate");
         assert!(!store.verify_channel_token("a1", "token-a"));
         assert!(store.verify_channel_token("a1", "token-a2"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn remove_frees_the_id_for_a_new_key() {
+        let path = temp_db();
+        let store = Identities::open(&path).expect("open");
+        store.register("a1", b"key-one").expect("register");
+        assert!(store.remove("a1"));
+        assert!(!store.remove("a1"));
+        assert!(store.by_pubkey(b"key-one").is_none());
+        store.register("a1", b"key-two").expect("rebind after remove");
+        assert_eq!(store.lookup("a1").expect("row").pubkey, b"key-two");
         let _ = std::fs::remove_file(path);
     }
 

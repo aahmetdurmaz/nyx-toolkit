@@ -26,6 +26,8 @@ pub mod msg {
     pub const RECONFIGURE: &str = "reconfigure";
     pub const MSG: &str = "msg";
     pub const ACK: &str = "ack";
+    /// Remove the agent from this host and exit.
+    pub const UNINSTALL: &str = "uninstall";
 
     pub const ALL: &[&str] = &[
         HELLO,
@@ -47,6 +49,7 @@ pub mod msg {
         RECONFIGURE,
         MSG,
         ACK,
+        UNINSTALL,
     ];
 }
 
@@ -178,6 +181,63 @@ pub fn validate(value: &Value) -> Result<(), ValidationError> {
 
 pub fn b64_encode(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
+}
+
+/// Application-layer AEAD for transports that are not covered by the Noise
+/// channel (DNS names/answers, mail bodies). `nonce(24) || ciphertext`.
+pub mod seal {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+
+    pub const NONCE: usize = 24;
+
+    pub fn key_from_hex(text: &str) -> Option<[u8; 32]> {
+        let text = text.trim();
+        if text.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (index, chunk) in text.as_bytes().chunks(2).enumerate() {
+            let pair = std::str::from_utf8(chunk).ok()?;
+            out[index] = u8::from_str_radix(pair, 16).ok()?;
+        }
+        Some(out)
+    }
+
+    pub fn key_hex(key: &[u8; 32]) -> String {
+        let mut out = String::with_capacity(64);
+        for byte in key {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+
+    /// Encrypts with a fresh random nonce; the nonce travels with the frame.
+    pub fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+        let mut nonce = [0u8; NONCE];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+        match cipher.encrypt(XNonce::from_slice(&nonce), plain) {
+            Ok(mut sealed) => {
+                let mut out = Vec::with_capacity(NONCE + sealed.len());
+                out.extend_from_slice(&nonce);
+                out.append(&mut sealed);
+                out
+            }
+            // Encryption only fails on absurd sizes; callers treat an empty
+            // frame as a dropped packet.
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn open(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
+        if sealed.len() <= NONCE {
+            return None;
+        }
+        let (nonce, body) = sealed.split_at(NONCE);
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+        cipher.decrypt(XNonce::from_slice(nonce), body).ok()
+    }
 }
 
 pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
@@ -323,5 +383,24 @@ mod tests {
         assert!(is_base64(&encoded));
         assert_eq!(b64_decode(&encoded).unwrap(), b"merhaba");
         assert_eq!(b64_decode("!!"), None);
+    }
+}
+
+#[cfg(test)]
+mod seal_tests {
+    use super::seal;
+
+    #[test]
+    fn round_trip_and_tamper() {
+        let key = [7u8; 32];
+        let sealed = seal::seal(&key, b"command output");
+        assert_ne!(&sealed[24..], b"command output");
+        assert_eq!(seal::open(&key, &sealed).expect("open"), b"command output");
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(seal::open(&key, &tampered).is_none());
+        assert!(seal::open(&[8u8; 32], &sealed).is_none());
+        assert_eq!(seal::key_from_hex(&seal::key_hex(&key)), Some(key));
     }
 }

@@ -168,7 +168,12 @@ fn pushed_transport(state: &AppState, agent: &str) -> String {
 /// current server endpoints and delivered over whatever channel the agent is
 /// already using. Returns false when the agent is not currently reachable
 /// (the change then applies on its next gateway connection).
-pub fn push_reconfigure(state: &AppState, agent: &str, transport: &str) -> bool {
+pub fn push_reconfigure(
+    state: &AppState,
+    agent: &str,
+    transport: &str,
+    previous: Option<&Value>,
+) -> bool {
     let gateway = state.gateway_config.lock().expect("gateway config").clone();
     let Some(gateway) = gateway else {
         return false;
@@ -199,9 +204,10 @@ pub fn push_reconfigure(state: &AppState, agent: &str, transport: &str) -> bool 
         dns_port: gateway.dns_port,
         mail: gateway.mail.as_ref(),
         default_transport: &gateway.default_transport,
+        dns_suffix: &gateway.dns_suffix,
     };
     let requested = transport;
-    let (transport, config) = crate::provision::build_config(agent, requested, &endpoints);
+    let (transport, config) = crate::provision::build_config(agent, requested, &endpoints, previous);
     if transport != requested {
         tracing::warn!(
             agent = %agent,
@@ -211,6 +217,7 @@ pub fn push_reconfigure(state: &AppState, agent: &str, transport: &str) -> bool 
         );
     }
     let _ = state.provision.save_config(agent, &transport, &config);
+    state.register_dns_route(agent, &config);
     state.set_session_mode(
         agent,
         &transport,
@@ -227,7 +234,7 @@ pub fn push_reconfigure(state: &AppState, agent: &str, transport: &str) -> bool 
 }
 
 async fn handle_request(
-    state: &AppState,
+    state: &Arc<AppState>,
     value: &Value,
     attached: &mut Option<String>,
     out: &mpsc::UnboundedSender<Message>,
@@ -435,9 +442,12 @@ async fn handle_request(
                 )
                 .await;
             };
+            // Keep the per-agent secrets: read the old config before the
+            // transport switch clears it.
+            let previous = state.provision.get(agent).and_then(|row| row.config);
             match crate::gateway::set_transport(&state.provision, agent, transport) {
                 Ok(()) => {
-                    let pushed = push_reconfigure(state, agent, transport);
+                    let pushed = push_reconfigure(state, agent, transport, previous.as_ref());
                     send(
                         out,
                         json!({
@@ -668,6 +678,20 @@ async fn handle_request(
             send(
                 out,
                 json!({ "type": "admin-sessions-result", "request": request, "sessions": sessions }),
+            )
+            .await
+        }
+        "admin-uninstall" => {
+            let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+            let removed = state.uninstall_agent(agent);
+            send(
+                out,
+                json!({
+                    "type": "admin-uninstall-result",
+                    "request": request,
+                    "agent": agent,
+                    "removed": removed,
+                }),
             )
             .await
         }

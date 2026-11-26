@@ -262,6 +262,20 @@ impl Registry {
         }
     }
 
+    /// Drops the agent and everything queued for it.
+    pub fn remove_agent(&self, agent_id: &str) -> bool {
+        let mut inner = self.lock();
+        if inner.agents.remove(agent_id).is_none() {
+            return false;
+        }
+        inner.order.retain(|id| id != agent_id);
+        inner.queues.remove(agent_id);
+        inner.pty_in.remove(agent_id);
+        inner.control.remove(agent_id);
+        inner.waiters.remove(agent_id);
+        true
+    }
+
     pub fn set_tags(&self, agent_id: &str, tags: Vec<String>) -> Option<Agent> {
         let mut inner = self.lock();
         let agent = inner.agents.get_mut(agent_id)?;

@@ -114,6 +114,9 @@ pub(crate) struct Runtime {
     download_cap: Arc<AtomicUsize>,
     /// Broker message ids already handled (delivery is at least once).
     seen_messages: Mutex<HashSet<String>>,
+    /// Files this install owns; deleted when the server uninstalls it.
+    state_path: std::path::PathBuf,
+    key_path: std::path::PathBuf,
 }
 
 pub(crate) fn hello_value(rt: &Runtime) -> Value {
@@ -262,6 +265,15 @@ pub(crate) fn route_incoming(rt: &Runtime, value: &Value) {
         }
         Some(msg::MSG) => {
             let _ = rt.events.send(Event::Message(value.clone()));
+        }
+        Some(msg::UNINSTALL) => {
+            // The operator removed this agent: drop the local identity and
+            // leave. The enrollment credential was never on disk, so this
+            // install cannot come back on its own.
+            let _ = std::fs::remove_file(&rt.state_path);
+            let _ = std::fs::remove_file(&rt.key_path);
+            tracing::debug!("agent uninstalled by the server");
+            std::process::exit(0);
         }
         _ => {}
     }
@@ -443,7 +455,8 @@ async fn handle_message(rt: Arc<Runtime>, message: Value) {
     {
         let mut seen = rt.seen_messages.lock().expect("seen messages");
         if seen.contains(&id) {
-            send_ack(&rt, &topic, seq, &id, "duplicate", None, "");
+            // Already executed and acked: stay quiet so the server keeps the
+            // first (real) result instead of a "duplicate" placeholder.
             return;
         }
         if seen.len() > 4096 {
@@ -564,6 +577,10 @@ struct Resolved {
     http_url: String,
     force_poll: bool,
     dns_server: Option<String>,
+    /// Opaque routing label and per-agent frame key from provisioning.
+    dns_label: Option<String>,
+    dns_key: Option<[u8; 32]>,
+    dns_suffix: String,
     mail: Option<(c2_mail::MailConfig, String, String)>,
 }
 
@@ -641,6 +658,11 @@ fn resolved_from_args(args: &AgentArgs) -> Result<Resolved, String> {
         http_url,
         force_poll: false,
         dns_server: args.dns_server.clone(),
+        // Direct mode has no provisioning: the label is the agent id and
+        // frames are not sealed. Provisioned agents always use the key.
+        dns_label: None,
+        dns_key: None,
+        dns_suffix: c2_dns::DEFAULT_SUFFIX.to_string(),
         mail,
     })
 }
@@ -701,6 +723,19 @@ fn resolved_from_config(config: &Value, hello: &mut Value) -> Result<Resolved, S
         ws_url,
         http_url,
         dns_server,
+        dns_label: config
+            .get("dnsLabel")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        dns_key: config
+            .get("dnsKey")
+            .and_then(Value::as_str)
+            .and_then(c2_protocol::seal::key_from_hex),
+        dns_suffix: config
+            .get("dnsSuffix")
+            .and_then(Value::as_str)
+            .unwrap_or(c2_dns::DEFAULT_SUFFIX)
+            .to_string(),
         mail,
     })
 }
@@ -1005,6 +1040,8 @@ pub async fn run(args: AgentArgs) {
         outbox,
         download_cap: Arc::new(AtomicUsize::new(download_cap(&resolved.transport))),
         seen_messages: Mutex::new(HashSet::new()),
+        state_path: args.state.clone(),
+        key_path: args.key.clone(),
     });
 
     let mut epoch = 0u64;
@@ -1224,7 +1261,15 @@ fn start_transport(
         let server = resolved.dns_server.clone().expect("resolved");
         // The DNS loop only moves frames; task execution stays on the event
         // loop, exactly like the WS and poll transports.
-        handles.push(tokio::spawn(dns_client::run(rt.clone(), server)));
+        handles.push(tokio::spawn(dns_client::run(
+            rt.clone(),
+            server,
+            std::sync::Arc::new(dns_client::Options {
+                label: resolved.dns_label.clone(),
+                key: resolved.dns_key,
+                suffix: resolved.dns_suffix.clone(),
+            }),
+        )));
     } else if resolved.transport.to_ascii_lowercase().starts_with("mail") {
         let (config, address, server_address) = resolved.mail.clone().expect("resolved");
         handles.push(tokio::spawn(mail_client::run(

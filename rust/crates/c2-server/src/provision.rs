@@ -196,6 +196,16 @@ impl ProvisionStore {
             .unwrap_or_default()
     }
 
+    /// Forgets the agent entirely (uninstall).
+    pub fn remove(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM agents WHERE id = ?1", params![id])
+            .map_err(|error| error.to_string())?;
+        conn.execute("DELETE FROM agent_tags WHERE id = ?1", params![id])
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     pub fn save_config(&self, id: &str, transport: &str, config: &Value) -> Result<(), String> {
         let now = now_ms();
         self.conn()?
@@ -229,11 +239,54 @@ pub struct Endpoints<'a> {
     pub dns_port: Option<u16>,
     pub mail: Option<&'a MailSpec>,
     pub default_transport: &'a str,
+    /// DNS tunnel suffix; names are only accepted with this value.
+    pub dns_suffix: &'a str,
+}
+
+/// Routing/keys for the DNS tunnel. The wire carries `label`, never the
+/// agent id, and every frame is sealed with `key`.
+#[derive(Debug, Clone)]
+pub struct DnsRoute {
+    pub agent: String,
+    pub label: String,
+    pub key: [u8; 32],
+    pub suffix: String,
+}
+
+pub fn route_from_config(agent: &str, config: &Value) -> Option<DnsRoute> {
+    let label = config.get("dnsLabel")?.as_str()?.to_string();
+    let key = c2_protocol::seal::key_from_hex(config.get("dnsKey")?.as_str()?)?;
+    let suffix = config
+        .get("dnsSuffix")
+        .and_then(Value::as_str)
+        .unwrap_or(c2_dns::DEFAULT_SUFFIX)
+        .to_string();
+    Some(DnsRoute {
+        agent: agent.to_string(),
+        label,
+        key,
+        suffix,
+    })
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buffer = vec![0u8; bytes];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut buffer);
+    let mut out = String::with_capacity(bytes * 2);
+    for byte in &buffer {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 /// Builds the per-agent config. A transport that this server cannot serve is
 /// downgraded to `ws` so an agent is never handed a dead endpoint.
-pub fn build_config(agent_id: &str, transport: &str, endpoints: &Endpoints<'_>) -> (String, Value) {
+pub fn build_config(
+    _agent_id: &str,
+    transport: &str,
+    endpoints: &Endpoints<'_>,
+    previous: Option<&Value>,
+) -> (String, Value) {
     let mut transport = transport.to_string();
     if transport == "dns" && endpoints.dns_port.is_none() {
         transport = "ws".to_string();
@@ -264,6 +317,21 @@ pub fn build_config(agent_id: &str, transport: &str, endpoints: &Endpoints<'_>) 
         transport = "ws".to_string();
     }
 
+    // Stable per-agent secrets: the transport key seals DNS frames and the
+    // label is the only identifier on that wire (and in the mailbox address).
+    let transport_key = previous
+        .and_then(|value| value.get("dnsKey"))
+        .and_then(Value::as_str)
+        .filter(|value| value.len() == 64)
+        .map(str::to_string)
+        .unwrap_or_else(|| random_hex(32));
+    let label = previous
+        .and_then(|value| value.get("dnsLabel"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| random_hex(8));
+
     let ws_url = format!("ws://{}:{}", endpoints.ip, endpoints.http_port);
     let http_url = format!("http://{}:{}", endpoints.ip, endpoints.http_port);
     let dns_server = endpoints
@@ -280,7 +348,8 @@ pub fn build_config(agent_id: &str, transport: &str, endpoints: &Endpoints<'_>) 
             .rsplit_once('@')
             .map(|(_, domain)| domain)
             .unwrap_or("local");
-        let address = format!("{agent_id}@{domain}");
+        // The mailbox is addressed by the opaque label, not the agent id.
+        let address = format!("{label}@{domain}");
         Some(json!({
             "smtp": mail.smtp,
             "read": read,
@@ -293,6 +362,9 @@ pub fn build_config(agent_id: &str, transport: &str, endpoints: &Endpoints<'_>) 
 
     let config = json!({
         "transport": transport,
+        "dnsLabel": label,
+        "dnsKey": transport_key,
+        "dnsSuffix": endpoints.dns_suffix,
         "wsUrl": ws_url,
         "httpUrl": http_url,
         "dnsServer": dns_server,
@@ -324,7 +396,8 @@ pub fn provision(
     // The endpoints are rebuilt on every gateway connection: the server may
     // have restarted on different ports, or the agent may reach it through a
     // different address. Only the requested transport is remembered.
-    let (transport, config) = build_config(agent_id, &desired, endpoints);
+    let previous = stored.as_ref().and_then(|row| row.config.clone());
+    let (transport, config) = build_config(agent_id, &desired, endpoints, previous.as_ref());
     let _ = store.save_config(agent_id, &transport, &config);
     (transport, config)
 }
@@ -370,6 +443,7 @@ mod tests {
             dns_port: None,
             mail: None,
             default_transport: "ws",
+            dns_suffix: c2_dns::DEFAULT_SUFFIX,
         };
         let (transport, config) = provision(&store, "a1", &endpoints);
         assert_eq!(transport, "ws");

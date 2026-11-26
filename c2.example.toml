@@ -27,6 +27,7 @@ admin_keys = "authorized_keys"
 # noise_key = "c2-server.key"          # sunucunun Noise statik anahtari (yoksa uretilir)
 # campaign = "default"                 # handshake prologue'una girer; agent ile ayni olmali
 # public_host = "10.0.0.5"             # "New agent" komutunda gorunecek adres (bos = otomatik)
+dns_suffix = "c2t"                    # DNS tunel son eki; kampanya basina degistirin
 # session_ttl_secs = 43200   # 12 saat; her check-in'de yenilenir
 # enroll_ttl_secs = 3600     # enrollment token ömrü
 

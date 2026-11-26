@@ -96,6 +96,9 @@ pub struct AppState {
     /// Address and port an agent should use; shown in the generated command.
     pub public_host: Mutex<String>,
     pub gateway_port: std::sync::atomic::AtomicU16,
+    /// DNS tunnel routing: opaque label -> agent + per-agent key.
+    pub dns_routes: Mutex<HashMap<String, provision::DnsRoute>>,
+    pub dns_suffix: Mutex<String>,
 }
 
 /// Durable file locations owned by the server.
@@ -166,6 +169,8 @@ impl AppState {
             enroll_ttl: AtomicU64::new(60 * 60),
             public_host: Mutex::new(String::new()),
             gateway_port: std::sync::atomic::AtomicU16::new(0),
+            dns_routes: Mutex::new(HashMap::new()),
+            dns_suffix: Mutex::new(c2_dns::DEFAULT_SUFFIX.to_string()),
         }
     }
 
@@ -182,6 +187,67 @@ impl AppState {
             .lock()
             .expect("sockets mutex")
             .contains_key(agent_id)
+    }
+
+    /// Removes an agent from the fleet. A connected (or queued) agent also
+    /// receives the self-delete frame; the server forgets it either way.
+    pub fn uninstall_agent(self: &Arc<Self>, agent: &str) -> bool {
+        let known = self.registry.get_agent(agent).is_some() || self.provision.get(agent).is_some();
+        let connected = self.is_connected(agent);
+        let frame = json!({ "type": c2_protocol::msg::UNINSTALL });
+        // Queue it for pull transports, and push it down a live socket even
+        // if the socket map is stale. Either path deletes the agent's key.
+        self.registry.enqueue_control(agent, frame.to_string());
+        if connected {
+            self.send_to_agent(agent, &frame);
+        }
+        self.sessions.revoke_agent(agent);
+        let identity_removed = self.identities.remove(agent);
+        tracing::info!(agent = %agent, identity = identity_removed, "agent uninstalled");
+        let state = self.clone();
+        let agent = agent.to_string();
+        let delay = if connected { 5 } else { 45 };
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            state.purge_agent(&agent);
+        });
+        known
+    }
+
+    /// Drops every server-side record of an agent.
+    pub fn purge_agent(&self, agent: &str) {
+        if let Err(error) = self.provision.remove(agent) {
+            tracing::warn!(agent = %agent, error = %error, "provision record removal failed");
+        }
+        if let Ok(mut route) = self.dns_routes.lock() {
+            route.retain(|_, value| value.agent != agent);
+        }
+        self.registry.remove_agent(agent);
+    }
+
+    /// Refreshes the DNS route for one agent from its provisioning config.
+    pub fn register_dns_route(&self, agent: &str, config: &Value) {
+        let route = match provision::route_from_config(agent, config) {
+            Some(route) => route,
+            None => return,
+        };
+        if let Ok(mut routes) = self.dns_routes.lock() {
+            routes.insert(route.label.clone(), route);
+        }
+    }
+
+    pub fn dns_route_by_label(&self, label: &str) -> Option<provision::DnsRoute> {
+        self.dns_routes
+            .lock()
+            .ok()
+            .and_then(|routes| routes.get(label).cloned())
+    }
+
+    pub fn dns_route_by_agent(&self, agent: &str) -> Option<provision::DnsRoute> {
+        self.dns_routes
+            .lock()
+            .ok()
+            .and_then(|routes| routes.values().find(|route| route.agent == agent).cloned())
     }
 
     /// A hello is authentic with the fleet token (legacy/direct agents) or
@@ -227,6 +293,10 @@ impl AppState {
         ) else {
             return;
         };
+        if value.get("state").and_then(Value::as_str) == Some("duplicate") {
+            // At-least-once delivery: never overwrite a real result.
+            return;
+        }
         let result = json!({
             "state": value.get("state").cloned().unwrap_or(Value::Null),
             "exitCode": value.get("exitCode").cloned().unwrap_or(Value::Null),
