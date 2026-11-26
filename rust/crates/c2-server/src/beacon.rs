@@ -36,25 +36,28 @@ pub async fn start(state: Arc<AppState>, bind: &str, port: u16) -> std::io::Resu
                 tracing::debug!(ip = %peer.ip(), "beacon refused by firewall");
                 continue;
             }
-            let Some((label, sealed)) = c2_protocol::beacon::parse(&buffer[..size]) else {
+            let packet = &buffer[..size];
+            // No header to look at: try the keys of the agents we know.
+            let routes: Vec<_> = match state.dns_routes.lock() {
+                Ok(routes) => routes.values().cloned().collect(),
+                Err(_) => continue,
+            };
+            let mut opened = None;
+            for route in &routes {
+                if let Some((label, millis)) = c2_protocol::beacon::open(&route.key, packet) {
+                    if label == route.label {
+                        opened = Some((route.clone(), millis));
+                    }
+                    break;
+                }
+            }
+            let Some((route, sent)) = opened else {
+                tracing::debug!(ip = %peer.ip(), "beacon did not open");
                 continue;
             };
-            let Some(route) = state.dns_route_by_label(&label) else {
-                tracing::debug!(label = %label, "beacon for an unknown label");
-                continue;
-            };
-            let Some(plain) = c2_protocol::seal::open(&route.key, sealed) else {
-                tracing::debug!(label = %label, "beacon failed to open");
-                continue;
-            };
-            let Ok(bytes) = <[u8; 8]>::try_from(plain.as_slice()) else {
-                continue;
-            };
-            let sent = u64::from_be_bytes(bytes);
-            let now = now_seconds();
-            let now_ms = now.saturating_mul(1000);
+            let now_ms = now_seconds().saturating_mul(1000);
             if sent > now_ms + MAX_AGE_MS || now_ms.saturating_sub(sent) > MAX_AGE_MS {
-                tracing::debug!(label = %label, "stale beacon");
+                tracing::debug!(label = %route.label, "stale beacon");
                 continue;
             }
             if state.registry.get_agent(&route.agent).is_none() {

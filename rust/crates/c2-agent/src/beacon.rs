@@ -40,13 +40,6 @@ impl Settings {
 }
 
 pub(crate) async fn run(rt: Arc<Runtime>) {
-    let socket = match UdpSocket::bind("0.0.0.0:0").await {
-        Ok(socket) => socket,
-        Err(error) => {
-            tracing::debug!(error = %error, "beacon socket failed");
-            return;
-        }
-    };
     loop {
         let delay = {
             let settings = rt.beacon.lock().expect("beacon settings");
@@ -72,9 +65,18 @@ pub(crate) async fn run(rt: Arc<Runtime>) {
             .map(|value| value.as_millis() as u64)
             .unwrap_or(0);
         let packet = crate::beacon::packet(&settings.label, &settings.key, now);
-        match socket.send_to(&packet, settings.server.as_str()).await {
-            Ok(_) => tracing::debug!(server = %settings.server, mode = %settings.mode, "beacon sent"),
-            Err(error) => tracing::debug!(error = %error, "beacon send failed"),
+        // A fresh source port every time: no stable 5-tuple to correlate.
+        match UdpSocket::bind("0.0.0.0:0").await {
+            Ok(socket) => match socket.send_to(&packet, settings.server.as_str()).await {
+                Ok(_) => tracing::debug!(
+                    server = %settings.server,
+                    mode = %settings.mode,
+                    bytes = packet.len(),
+                    "beacon sent"
+                ),
+                Err(error) => tracing::debug!(error = %error, "beacon send failed"),
+            },
+            Err(error) => tracing::debug!(error = %error, "beacon socket failed"),
         }
     }
 }
@@ -116,8 +118,12 @@ mod tests {
     fn packet_is_small_and_sealed() {
         let key = [3u8; 32];
         let packet = packet("0123456789abcdef", &key, 42);
-        assert_eq!(packet.len(), c2_protocol::beacon::OVERHEAD);
-        assert_eq!(&packet[..4], c2_protocol::beacon::MAGIC);
-        assert_eq!(c2_protocol::seal::open(&key, &packet[20..]), Some(42u64.to_be_bytes().to_vec()));
+        assert!(packet.len() >= c2_protocol::beacon::MIN);
+        assert!(packet.len() <= c2_protocol::beacon::MAX);
+        assert_eq!(
+            c2_protocol::beacon::open(&key, &packet),
+            Some(("0123456789abcdef".to_string(), 42))
+        );
+
     }
 }

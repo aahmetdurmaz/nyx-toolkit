@@ -243,30 +243,44 @@ pub mod seal {
     }
 }
 
-/// The offline health ping: four magic bytes, the opaque label and one
-/// sealed timestamp. Shared so agent and server can never drift apart.
+/// The offline health ping.
+///
+/// Deliberately pattern-free: a single AEAD blob of random-looking bytes
+/// with a random length. There is no magic header and no fixed size; the
+/// server finds the key by trial-opening with the agents it knows, so the
+/// datagram cannot be fingerprinted by content or length.
 pub mod beacon {
-    pub const MAGIC: &[u8; 4] = b"C2B1";
     pub const LABEL: usize = 16;
-    pub const OVERHEAD: usize = 4 + LABEL + 24 + 16 + 8;
+    /// Smallest possible datagram: nonce + tag + label + timestamp.
+    pub const MIN: usize = 24 + 16 + LABEL + 8;
+    /// Padding is uniform in `0..=MAX_PADDING`.
+    pub const MAX_PADDING: usize = 48;
+    pub const MAX: usize = MIN + MAX_PADDING;
 
     pub fn packet(label: &str, key: &[u8; 32], millis: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(OVERHEAD);
-        out.extend_from_slice(MAGIC);
-        let mut label = label.as_bytes().to_vec();
-        label.resize(LABEL, b'0');
-        out.extend_from_slice(&label[..LABEL]);
-        out.extend_from_slice(&super::seal::seal(key, &millis.to_be_bytes()));
-        out
+        let mut plain = Vec::with_capacity(LABEL + 8 + MAX_PADDING);
+        let mut label_bytes = label.as_bytes().to_vec();
+        label_bytes.resize(LABEL, b'0');
+        plain.extend_from_slice(&label_bytes[..LABEL]);
+        plain.extend_from_slice(&millis.to_be_bytes());
+        let mut pad = vec![0u8; rand_core::RngCore::next_u32(&mut rand_core::OsRng) as usize % (MAX_PADDING + 1)];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut pad);
+        plain.extend_from_slice(&pad);
+        super::seal::seal(key, &plain)
     }
 
-    /// Splits a datagram into (label, sealed payload).
-    pub fn parse(packet: &[u8]) -> Option<(String, &[u8])> {
-        if packet.len() < OVERHEAD - 8 || &packet[..4] != MAGIC {
+    /// Opens a datagram with one key and returns (label, timestamp).
+    pub fn open(key: &[u8; 32], packet: &[u8]) -> Option<(String, u64)> {
+        if packet.len() < MIN || packet.len() > MAX {
             return None;
         }
-        let label = String::from_utf8_lossy(&packet[4..4 + LABEL]).to_string();
-        Some((label, &packet[4 + LABEL..]))
+        let plain = super::seal::open(key, packet)?;
+        if plain.len() < LABEL + 8 {
+            return None;
+        }
+        let label = String::from_utf8_lossy(&plain[..LABEL]).to_string();
+        let millis = u64::from_be_bytes(plain[LABEL..LABEL + 8].try_into().ok()?);
+        Some((label, millis))
     }
 }
 
@@ -413,6 +427,31 @@ mod tests {
         assert!(is_base64(&encoded));
         assert_eq!(b64_decode(&encoded).unwrap(), b"merhaba");
         assert_eq!(b64_decode("!!"), None);
+    }
+}
+
+#[cfg(test)]
+mod beacon_tests {
+    use crate::beacon;
+
+    #[test]
+    fn beacon_has_no_fixed_shape() {
+        let key = [5u8; 32];
+        let mut lengths = std::collections::HashSet::new();
+        let mut prefixes = std::collections::HashSet::new();
+        for _ in 0..60 {
+            let packet = beacon::packet("0123456789abcdef", &key, 7);
+            assert!(packet.len() >= beacon::MIN && packet.len() <= beacon::MAX);
+            lengths.insert(packet.len());
+            prefixes.insert(packet[0]);
+            assert_eq!(
+                beacon::open(&key, &packet),
+                Some(("0123456789abcdef".to_string(), 7))
+            );
+        }
+        assert!(lengths.len() > 5, "lengths must vary");
+        assert!(prefixes.len() > 5, "no fixed magic byte");
+        assert!(beacon::open(&[6u8; 32], &beacon::packet("0123456789abcdef", &key, 7)).is_none());
     }
 }
 

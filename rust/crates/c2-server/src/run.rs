@@ -613,7 +613,15 @@ pub async fn run(args: ServeArgs) {
     // the only way in from another machine is an ssh port forward.
     let mut ui_bound: Option<u16> = None;
     if settings.ui_token.is_some() {
-        let ui_port = derived(port, 2, settings.ui_port);
+        // Ephemeral http port means ephemeral everything: deriving +2 could
+        // collide with another process on a busy host.
+        let ui_port = if settings.ui_port != 0 {
+            settings.ui_port
+        } else if settings.http_port == 0 {
+            0
+        } else {
+            derived(port, 2, 0)
+        };
         match tokio::net::TcpListener::bind((settings.ui_bind.as_str(), ui_port)).await {
             Ok(ui_listener) => {
                 let bound = ui_listener.local_addr().expect("ui addr").port();
