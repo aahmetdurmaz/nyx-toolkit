@@ -12,8 +12,9 @@ pub mod logging;
 pub mod mail;
 pub mod provision;
 pub mod run;
-pub mod session;
 pub mod ws;
+
+pub use c2_identity as session;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -28,6 +29,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use c2_noise::KeyStore;
 use c2_registry::{Agent, Registry, Transport};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -81,11 +83,24 @@ pub struct AppState {
     /// Operator-surface allow list and the network firewall.
     pub access: Mutex<access::AccessPolicy>,
     /// Enrollment + session tokens (moka hot cache, redb persistence).
-    pub sessions: Arc<session::Sessions>,
-    pub snowflake: Mutex<session::Snowflake>,
+    pub sessions: Arc<c2_identity::Sessions>,
+    /// `agent_id -> static Noise public key`, TTL-less.
+    pub identities: Arc<c2_identity::Identities>,
+    pub snowflake: Mutex<c2_identity::Snowflake>,
+    /// Server static Noise keypair and the campaign bound into the prologue.
+    pub noise_keys: c2_noise::StaticKeys,
+    pub prologue: Vec<u8>,
     /// Default lifetimes, in seconds (set once at startup).
     pub session_ttl: AtomicU64,
     pub enroll_ttl: AtomicU64,
+}
+
+/// Durable file locations owned by the server.
+#[derive(Clone)]
+pub struct StorePaths {
+    pub sessions: std::path::PathBuf,
+    pub identities: std::path::PathBuf,
+    pub noise_key: std::path::PathBuf,
 }
 
 impl AppState {
@@ -95,7 +110,12 @@ impl AppState {
             admin_keys,
             std::path::PathBuf::from("downloads"),
             std::path::PathBuf::from("c2.db"),
-            std::path::PathBuf::from("c2-sessions.redb"),
+            StorePaths {
+                sessions: std::path::PathBuf::from("c2-sessions.redb"),
+                identities: std::path::PathBuf::from("c2-identities.redb"),
+                noise_key: std::path::PathBuf::from("c2-server.key"),
+            },
+            "default",
         )
     }
 
@@ -104,12 +124,18 @@ impl AppState {
         admin_keys: Arc<admin_auth::AuthorizedKeys>,
         downloads_dir: std::path::PathBuf,
         db_path: std::path::PathBuf,
-        sessions_path: std::path::PathBuf,
+        paths: StorePaths,
+        campaign: &str,
     ) -> Self {
         let provision = provision::ProvisionStore::open(&db_path)
             .unwrap_or_else(|error| panic!("provision db: {error}"));
-        let sessions = session::Sessions::open(&sessions_path, 1_000_000)
+        let sessions = c2_identity::Sessions::open(&paths.sessions, 1_000_000)
             .unwrap_or_else(|error| panic!("session db: {error}"));
+        let identities = c2_identity::Identities::open(&paths.identities)
+            .unwrap_or_else(|error| panic!("identity db: {error}"));
+        let noise_keys = c2_noise::FileKeyStore::new(paths.noise_key)
+            .load_or_create()
+            .unwrap_or_else(|error| panic!("noise key: {error}"));
         let db_path_for_broker = db_path.clone();
         Self {
             registry: Arc::new(Registry::new()),
@@ -129,7 +155,10 @@ impl AppState {
             ),
             access: Mutex::new(access::AccessPolicy::default()),
             sessions: Arc::new(sessions),
-            snowflake: Mutex::new(session::Snowflake::new()),
+            identities: Arc::new(identities),
+            snowflake: Mutex::new(c2_identity::Snowflake::new()),
+            prologue: c2_noise::prologue(campaign),
+            noise_keys,
             session_ttl: AtomicU64::new(12 * 60 * 60),
             enroll_ttl: AtomicU64::new(60 * 60),
         }

@@ -110,6 +110,16 @@ fn http(port: u16, method: &str, path: &str, token: &str, body: Option<&str>) ->
     )
 }
 
+
+fn noise_pubkey(text: &str) -> Option<String> {
+    let rest = text.split("noise public key: ").nth(1)?;
+    let key: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
+        .collect();
+    (key.len() == 64).then_some(key)
+}
+
 fn port_after(text: &str, marker: &str) -> Option<u16> {
     let rest = text.split(marker).nth(1)?;
     let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
@@ -133,6 +143,7 @@ struct Server {
     port: u16,
     gateway: u16,
     ui: u16,
+    pubkey: String,
 }
 
 fn start_server(dir: &std::path::Path, keys_path: &std::path::Path) -> Server {
@@ -165,16 +176,18 @@ fn start_server(dir: &std::path::Path, keys_path: &std::path::Path) -> Server {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let text = proc.text();
-        if let (Some(port), Some(gateway), Some(ui)) = (
+        if let (Some(port), Some(gateway), Some(ui), Some(pubkey)) = (
             port_after(&text, "listening on "),
             port_after(&text, "gateway listening on "),
             port_after(&text, "ui listening on "),
+            noise_pubkey(&text),
         ) {
             return Server {
                 proc,
                 port,
                 gateway,
                 ui,
+                pubkey,
             };
         }
         assert!(Instant::now() < deadline, "server did not start: {text:?}");
@@ -182,7 +195,7 @@ fn start_server(dir: &std::path::Path, keys_path: &std::path::Path) -> Server {
     }
 }
 
-fn spawn_agent(gateway: u16, state: &std::path::Path) -> Proc {
+fn spawn_agent(gateway: u16, state: &std::path::Path, pubkey: &str, key: &std::path::Path) -> Proc {
     Proc::spawn({
         let mut command = Command::new(rust_bin("c2-agent"));
         command.args([
@@ -192,6 +205,10 @@ fn spawn_agent(gateway: u16, state: &std::path::Path) -> Proc {
             "broker-token",
             "--enroll",
             "broker-enroll",
+            "--server-pubkey",
+            pubkey,
+            "--key",
+            key.to_str().expect("utf8"),
             "--state",
             state.to_str().expect("utf8"),
             "--id",
@@ -242,7 +259,12 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     ));
 
     // ---- the agent finally comes online ----
-    let mut agent = spawn_agent(server.gateway, &dir.join("agent.state"));
+    let mut agent = spawn_agent(
+        server.gateway,
+        &dir.join("agent.state"),
+        &server.pubkey,
+        &dir.join("agent.key"),
+    );
 
     let delivered = wait_for(Duration::from_secs(60), || {
         let (_, body) = http(
@@ -311,7 +333,12 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     );
     checks.push(("publish-after-restart", status == 200));
 
-    let mut agent = spawn_agent(server.gateway, &dir.join("agent.state"));
+    let mut agent = spawn_agent(
+        server.gateway,
+        &dir.join("agent.state"),
+        &server.pubkey,
+        &dir.join("agent.key"),
+    );
     let delivered_after = wait_for(Duration::from_secs(60), || {
         let (_, body) = http(
             server.ui,
@@ -359,7 +386,12 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     );
     checks.push(("publish-while-offline-on-dns", status == 200));
 
-    let mut agent = spawn_agent(server.gateway, &dir.join("agent.state"));
+    let mut agent = spawn_agent(
+        server.gateway,
+        &dir.join("agent.state"),
+        &server.pubkey,
+        &dir.join("agent.key"),
+    );
     let on_dns = wait_for(Duration::from_secs(30), || {
         let (_, body) = http(server.ui, "GET", "/api/agents", "uisecret", None);
         body.contains("\"transport\":\"dns\"")

@@ -1163,8 +1163,8 @@ function renderSessions() {
     actions.appendChild(el("button", {
       class: "btn", text: "Revoke", onclick: async () => {
         try {
-          await api("/api/sessions/" + encodeURIComponent(session.agent), { method: "DELETE" });
-          toast(session.agent + ": session revoked", "ok");
+          await api("/api/agents/" + encodeURIComponent(session.agent) + "/revoke", { method: "POST", body: JSON.stringify({}) });
+          toast(session.agent + ": identity revoked", "ok");
           refreshProvisioning();
         } catch (error) { toast(error.message, "err"); }
       },

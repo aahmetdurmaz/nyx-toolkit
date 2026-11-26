@@ -55,6 +55,15 @@ pub struct ServeArgs {
     /// redb file with enrollment + session tokens.
     #[arg(long)]
     session_db: Option<PathBuf>,
+    /// redb file with `agent_id -> static public key`.
+    #[arg(long)]
+    identity_db: Option<PathBuf>,
+    /// Server static Noise private key (generated when missing).
+    #[arg(long)]
+    noise_key: Option<PathBuf>,
+    /// Campaign id mixed into the handshake prologue.
+    #[arg(long)]
+    campaign: Option<String>,
     /// Session token lifetime in seconds (refreshed on every check-in).
     #[arg(long)]
     session_ttl: Option<u64>,
@@ -110,6 +119,9 @@ struct Settings {
     downloads_dir: PathBuf,
     db: PathBuf,
     session_db: PathBuf,
+    identity_db: PathBuf,
+    noise_key: PathBuf,
+    campaign: String,
     session_ttl: u64,
     enroll_ttl: u64,
     enroll_tokens: Vec<String>,
@@ -191,6 +203,10 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
         .db
         .clone()
         .unwrap_or_else(|| PathBuf::from(&file.server.db));
+    let file_stem = db
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "c2".to_string());
     let session_db = args
         .session_db
         .clone()
@@ -204,6 +220,16 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
                 .unwrap_or_else(|| "c2".to_string());
             db.with_file_name(format!("{stem}-sessions.redb"))
         });
+    let identity_db = args
+        .identity_db
+        .clone()
+        .or_else(|| file.server.identity_db.clone().map(PathBuf::from))
+        .unwrap_or_else(|| db.with_file_name(format!("{file_stem}-identities.redb")));
+    let noise_key = args
+        .noise_key
+        .clone()
+        .or_else(|| file.server.noise_key.clone().map(PathBuf::from))
+        .unwrap_or_else(|| db.with_file_name(format!("{file_stem}-server.key")));
 
     Ok(Settings {
         http_bind: args.bind.clone().unwrap_or_else(|| file.server.bind.clone()),
@@ -219,6 +245,12 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             .unwrap_or_else(|| PathBuf::from(&file.server.downloads_dir)),
         db,
         session_db,
+        identity_db,
+        noise_key,
+        campaign: args
+            .campaign
+            .clone()
+            .unwrap_or_else(|| file.server.campaign.clone()),
         session_ttl: args.session_ttl.unwrap_or(file.server.session_ttl_secs),
         enroll_ttl: args.enroll_ttl.unwrap_or(file.server.enroll_ttl_secs),
         enroll_tokens: args.enroll_token.clone(),
@@ -314,8 +346,14 @@ pub async fn run(args: ServeArgs) {
         admin_keys,
         settings.downloads_dir,
         settings.db,
-        settings.session_db,
+        crate::StorePaths {
+            sessions: settings.session_db,
+            identities: settings.identity_db,
+            noise_key: settings.noise_key,
+        },
+        &settings.campaign,
     ));
+    println!("noise public key: {}", state.noise_keys.public_hex());
     state
         .session_ttl
         .store(settings.session_ttl, std::sync::atomic::Ordering::Relaxed);

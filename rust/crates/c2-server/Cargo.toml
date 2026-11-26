@@ -7,16 +7,15 @@ edition = "2021"
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
-blake3 = "1"
 bytes = "1"
-moka = { version = "0.12", features = ["sync"] }
-redb = "2"
 c2-protocol = { path = "../c2-protocol" }
 c2-registry = { path = "../c2-registry" }
 c2-dns = { path = "../c2-dns" }
 c2-download = { path = "../c2-download" }
 c2-mail = { path = "../c2-mail" }
 c2-broker = { path = "../c2-broker" }
+c2-identity = { path = "../c2-identity" }
+c2-noise = { path = "../c2-noise" }
 c2-transport = { path = "../c2-transport" }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"

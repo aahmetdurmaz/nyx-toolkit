@@ -673,15 +673,20 @@ async fn handle_request(
         }
         "admin-revoke" => {
             let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
-            let revoked = state.sessions.revoke_agent(agent);
-            tracing::info!(agent = %agent, revoked, "session revoked");
+            // Revocation removes the identity (so the static key can never
+            // re-activate) and every live session.
+            let identity = state.identities.revoke(agent);
+            let session = state.sessions.revoke_agent(agent);
+            tracing::info!(agent = %agent, identity, session, "identity revoked");
             send(
                 out,
                 json!({
                     "type": "admin-revoke-result",
                     "request": request,
                     "agent": agent,
-                    "revoked": revoked,
+                    "revoked": identity || session,
+                    "identity": identity,
+                    "session": session,
                 }),
             )
             .await

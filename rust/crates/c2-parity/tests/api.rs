@@ -144,6 +144,16 @@ fn content_length(port: u16, path: &str) -> Option<usize> {
     digits.parse().ok()
 }
 
+
+fn noise_pubkey(text: &str) -> Option<String> {
+    let rest = text.split("noise public key: ").nth(1)?;
+    let key: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
+        .collect();
+    (key.len() == 64).then_some(key)
+}
+
 fn port_after(text: &str, marker: &str) -> Option<u16> {
     let rest = text.split(marker).nth(1)?;
     let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
@@ -202,16 +212,17 @@ fn rest_api_drives_an_agent_end_to_end() {
         command
     });
 
-    let (port, gateway_port, ui_port) = {
+    let (port, gateway_port, ui_port, pubkey) = {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let text = server.text();
-            if let (Some(port), Some(gateway), Some(ui)) = (
+            if let (Some(port), Some(gateway), Some(ui), Some(key)) = (
                 port_after(&text, "listening on "),
                 port_after(&text, "gateway listening on "),
                 port_after(&text, "ui listening on "),
+                noise_pubkey(&text),
             ) {
-                break (port, gateway, ui);
+                break (port, gateway, ui, key);
             }
             assert!(Instant::now() < deadline, "server did not start: {text:?}");
             std::thread::sleep(Duration::from_millis(25));
@@ -228,6 +239,10 @@ fn rest_api_drives_an_agent_end_to_end() {
             "api-token",
             "--enroll",
             "api-enroll",
+            "--server-pubkey",
+            &pubkey,
+            "--key",
+            dir.join("agent.key").to_str().expect("utf8"),
             "--state",
             state_path.to_str().expect("utf8"),
             "--id",

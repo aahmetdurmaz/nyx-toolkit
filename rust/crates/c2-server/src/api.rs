@@ -484,6 +484,46 @@ async fn list_sessions(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     Json(json!({ "sessions": sessions })).into_response()
 }
 
+async fn revoke_identity(
+    State(state): State<Arc<AppState>>,
+    Path(agent): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let identity = state.identities.revoke(&agent);
+    let session = state.sessions.revoke_agent(&agent);
+    tracing::info!(agent = %agent, identity, session, "identity revoked (api)");
+    Json(json!({
+        "agent": agent,
+        "revoked": identity || session,
+        "identity": identity,
+        "session": session,
+    }))
+    .into_response()
+}
+
+async fn list_identities(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let rows: Vec<Value> = state
+        .identities
+        .list()
+        .into_iter()
+        .map(|row| {
+            json!({
+                "agent": row.agent,
+                "pubkey": c2_noise::hex(&row.pubkey),
+                "revoked": row.revoked,
+                "registeredAt": row.registered_at,
+            })
+        })
+        .collect();
+    Json(json!({ "identities": rows })).into_response()
+}
+
 async fn revoke_session(
     State(state): State<Arc<AppState>>,
     Path(agent): Path<String>,
@@ -521,5 +561,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/enrollments", post(create_enrollment))
         .route("/sessions", get(list_sessions))
         .route("/sessions/{agent}", delete(revoke_session))
+        .route("/identities", get(list_identities))
+        .route("/agents/{id}/revoke", post(revoke_identity))
         .route("/ui", get(ui))
 }

@@ -1,20 +1,29 @@
-//! Provisioning gateway: the only address an agent is configured with. On
-//! the first TCP connection the agent sends a hello-like request and receives
-//! its full transport configuration from the SQLite provisioning table.
+//! Provisioning gateway: the only address an agent is configured with.
+//!
+//! Every connection is a fresh Noise XK handshake (agent = initiator), so the
+//! transport is encrypted, forward secret and authenticated in both
+//! directions before a single provisioning byte is exchanged. Inside that
+//! channel the agent sends one JSON request and gets one JSON reply.
+//!
+//! Check-in has three outcomes, all decided after the handshake:
+//!
+//! * a valid session token (moka hot path) — the fast path;
+//! * no valid session but a known, non-revoked static key — re-activation:
+//!   a fresh session token is minted;
+//! * an unknown static key — only an enrollment token can register it.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWrite, BufReader};
 use tokio::net::TcpListener;
 
 use crate::provision::{self, Endpoints, MailSpec, ProvisionStore};
 use crate::session;
 use crate::AppState;
 
-const MAX_REQUEST: u64 = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
@@ -39,11 +48,11 @@ pub async fn start(
             let Ok((stream, peer)) = listener.accept().await else {
                 break;
             };
-            let allowed = state
-                .access
-                .lock()
-                .expect("access")
-                .network_allows_addr(peer);
+            let allowed = match state.access.lock() {
+                Ok(policy) => policy.network_allows_addr(peer),
+                // A poisoned policy lock must not silently open the port.
+                Err(_) => false,
+            };
             if !allowed {
                 tracing::warn!(ip = %peer.ip(), "gateway connection refused by firewall");
                 continue;
@@ -65,37 +74,158 @@ async fn handle(stream: tokio::net::TcpStream, state: Arc<AppState>, config: Gat
         .local_addr()
         .map(|addr| addr.ip().to_string())
         .unwrap_or_else(|_| "127.0.0.1".to_string());
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader).take(MAX_REQUEST);
-    let mut line = String::new();
-    let read = tokio::time::timeout(REQUEST_TIMEOUT, reader.read_line(&mut line)).await;
-    if !matches!(read, Ok(Ok(_))) {
-        return;
+    let local_ip = stream
+        .local_addr()
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    match tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        converse(stream, &state, &config, &local_ip),
+    )
+    .await
+    {
+        Ok(Ok((agent, method))) => {
+            tracing::debug!(agent = %agent, ip = %ip, auth = method, "check-in complete");
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(ip = %ip, error = %error, "check-in failed");
+        }
+        Err(_) => tracing::warn!(ip = %ip, "check-in timed out"),
     }
-    let Ok(request) = serde_json::from_str::<Value>(line.trim()) else {
-        let _ = writer
-            .write_all(b"{\"type\":\"provision-error\",\"error\":\"bad-json\"}\n")
-            .await;
-        return;
-    };
+}
+
+async fn converse(
+    stream: tokio::net::TcpStream,
+    state: &AppState,
+    config: &GatewayConfig,
+    local_ip: &str,
+) -> Result<(String, &'static str), String> {
+    let (read_half, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // ---- Noise XK: responder side ----
+    let mut responder = c2_noise::Responder::new(&state.noise_keys, &state.prologue)
+        .map_err(|error| format!("handshake init: {error}"))?;
+    let first = c2_noise::read_frame(&mut reader)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "closed during handshake".to_string())?;
+    responder
+        .read(&first)
+        .map_err(|error| format!("handshake message 1: {error}"))?;
+    let second = responder
+        .write(&[])
+        .map_err(|error| format!("handshake message 2: {error}"))?;
+    c2_noise::write_frame(&mut writer, &second)
+        .await
+        .map_err(|error| error.to_string())?;
+    let third = c2_noise::read_frame(&mut reader)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "closed during handshake".to_string())?;
+    responder
+        .read(&third)
+        .map_err(|error| format!("handshake message 3: {error}"))?;
+    if !responder.is_finished() {
+        return Err("handshake did not finish".to_string());
+    }
+    let peer_static = responder
+        .remote_static()
+        .ok_or_else(|| "handshake carried no static key".to_string())?;
+    let mut transport = responder
+        .into_transport()
+        .map_err(|error| error.to_string())?;
+
+    // ---- one encrypted request / reply ----
+    let frame = c2_noise::read_frame(&mut reader)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "closed before request".to_string())?;
+    let plain = transport
+        .decrypt(&frame)
+        .map_err(|error| format!("request: {error}"))?;
+    let request: Value = serde_json::from_slice(&plain)
+        .map_err(|_| "request is not json".to_string())?;
     if request.get("type").and_then(Value::as_str) != Some("provision") {
-        let _ = writer
-            .write_all(b"{\"type\":\"provision-error\",\"error\":\"bad-type\"}\n")
-            .await;
-        return;
+        // Still answer inside the channel so the agent sees a reason.
+        let reply = json!({ "type": "provision-error", "error": "bad-type" });
+        return match encrypt_and_send(&mut transport, &mut writer, &reply).await {
+            Ok(()) => Err("bad request type".to_string()),
+            Err(error) => Err(error),
+        };
     }
-    // Check-in authentication: a live session token, or the one-time
-    // enrollment token for the very first connection.
+
+    let auth = match authorize(state, &request, &peer_static) {
+        Ok(auth) => auth,
+        Err(reason) => {
+            let reply = json!({ "type": "provision-error", "error": reason });
+            encrypt_and_send(&mut transport, &mut writer, &reply).await?;
+            return Err(format!("refused: {reason}"));
+        }
+    };
+
+    if let Ok(mut ips) = state.agent_ips.lock() {
+        ips.insert(auth.agent.clone(), local_ip.to_string());
+    }
+
+    let endpoints = Endpoints {
+        ip: local_ip.to_string(),
+        http_port: config.http_port,
+        dns_port: config.dns_port,
+        mail: config.mail.as_ref(),
+        default_transport: &config.default_transport,
+    };
+    let (transport_name, agent_config) =
+        provision::provision(&state.provision, &auth.agent, &endpoints);
+    tracing::info!(
+        agent = %auth.agent,
+        transport = %transport_name,
+        auth = auth.method,
+        "agent provisioned"
+    );
+    let reply = json!({
+        "type": "provision",
+        "agent": auth.agent,
+        "id": auth.agent,
+        "session": auth.session,
+        "transport": transport_name,
+        "config": agent_config,
+    });
+    encrypt_and_send(&mut transport, &mut writer, &reply).await?;
+    Ok((auth.agent, auth.method))
+}
+
+async fn encrypt_and_send<W: AsyncWrite + Unpin>(
+    transport: &mut c2_noise::Transport,
+    writer: &mut W,
+    value: &Value,
+) -> Result<(), String> {
+    let frame = transport
+        .encrypt(value.to_string().as_bytes())
+        .map_err(|error| error.to_string())?;
+    c2_noise::write_frame(writer, &frame)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+struct Authorized {
+    agent: String,
+    session: String,
+    method: &'static str,
+}
+
+/// Decides who this is. The handshake has already proved possession of the
+/// static private key behind `peer_static`; what is left is deciding whether
+/// that key is allowed in, and minting/validating its session.
+fn authorize(state: &AppState, request: &Value, peer_static: &[u8]) -> Result<Authorized, String> {
     let host = request
         .get("host")
         .and_then(Value::as_str)
-        .unwrap_or("agent")
-        .to_string();
+        .unwrap_or("agent");
     let machineid = request
         .get("machineid")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
     let binding = format!("{host}|{machineid}");
     let presented_session = request
         .get("session")
@@ -110,87 +240,89 @@ async fn handle(stream: tokio::net::TcpStream, state: Arc<AppState>, config: Gat
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
+    let ttl = Duration::from_secs(state.session_ttl.load(Ordering::Relaxed));
 
-    let verified = presented_session
-        .and_then(|token| state.sessions.verify(token, &binding).map(|live| (live, token)));
+    let identity = state.identities.by_pubkey(peer_static);
 
-    let (agent_id, session_token) = if let Some((live, token)) = verified {
-        state.sessions.touch(&live);
-        (live.agent, token.to_string())
-    } else {
-        // No usable session: an enrollment token can (re)open the door.
-        let Some(enroll) = presented_enroll else {
-            let reason = if presented_session.is_some() {
-                "session-invalid"
-            } else {
-                "enrollment-required"
+    // Flow B: a live session. The token must belong to the key that is
+    // talking to us right now, so a stolen token is useless without the key.
+    if let Some(token) = presented_session {
+        if let Some(live) = state.sessions.verify(token, &binding) {
+            match &identity {
+                Some(row) if row.agent == live.agent && !row.revoked => {
+                    state.sessions.touch(&live);
+                    return Ok(Authorized {
+                        agent: live.agent,
+                        session: token.to_string(),
+                        method: "session",
+                    });
+                }
+                Some(row) if row.revoked => {
+                    state.sessions.revoke_agent(&live.agent);
+                    return Err("identity-revoked".to_string());
+                }
+                _ => return Err("identity-mismatch".to_string()),
+            }
+        }
+    }
+
+    match identity {
+        // Flow D: revocation beats a valid handshake.
+        Some(row) if row.revoked => {
+            state.sessions.revoke_agent(&row.agent);
+            Err("identity-revoked".to_string())
+        }
+        // Flow C: the key is known and healthy — mint a fresh session.
+        Some(row) => {
+            let token = state.sessions.issue(&row.agent, &binding, ttl)?;
+            tracing::info!(agent = %row.agent, "agent re-activated");
+            Ok(Authorized {
+                agent: row.agent,
+                session: token,
+                method: "re-activation",
+            })
+        }
+        // Flow A: unknown key — the enrollment credential opens the door once.
+        None => {
+            let Some(enroll) = presented_enroll else {
+                let reason = if presented_session.is_some() {
+                    "session-invalid"
+                } else {
+                    "enrollment-required"
+                };
+                return Err(reason.to_string());
             };
-            tracing::warn!(ip = %ip, reason, "provision refused");
-            deny(&mut writer, reason).await;
-            return;
-        };
-        if let Err(error) = state.sessions.redeem_enrollment(enroll) {
-            tracing::warn!(ip = %ip, error = %error, "provision refused: enrollment");
-            deny(&mut writer, &error).await;
-            return;
+            state.sessions.redeem_enrollment(enroll)?;
+            let agent_id = match requested_id {
+                Some(id) => {
+                    if let Some(existing) = state.identities.lookup(&id) {
+                        if !c2_noise::constant_time_eq(&existing.pubkey, peer_static) {
+                            return Err("identity-conflict".to_string());
+                        }
+                    }
+                    id
+                }
+                None => {
+                    let snowflake = match state.snowflake.lock() {
+                        Ok(mut generator) => generator.next_id(),
+                        Err(_) => return Err("id-generator-unavailable".to_string()),
+                    };
+                    session::compose_agent_id(host, machineid, snowflake)
+                }
+            };
+            state
+                .identities
+                .register(&agent_id, peer_static)
+                .map_err(|error| error.to_string())?;
+            let token = state.sessions.issue(&agent_id, &binding, ttl)?;
+            tracing::info!(agent = %agent_id, "agent enrolled");
+            Ok(Authorized {
+                agent: agent_id,
+                session: token,
+                method: "enrollment",
+            })
         }
-        let agent_id = match requested_id {
-            Some(id) => id,
-            None => {
-                let snowflake = state.snowflake.lock().expect("snowflake").next_id();
-                session::compose_agent_id(&host, &machineid, snowflake)
-            }
-        };
-        let ttl = Duration::from_secs(state.session_ttl.load(Ordering::Relaxed));
-        match state.sessions.issue(&agent_id, &binding, ttl) {
-            Ok(token) => {
-                tracing::info!(agent = %agent_id, "agent enrolled");
-                (agent_id, token)
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "session issue failed");
-                deny(&mut writer, "session-error").await;
-                return;
-            }
-        }
-    };
-
-    state
-        .agent_ips
-        .lock()
-        .expect("agent ips")
-        .insert(agent_id.to_string(), ip.clone());
-    let endpoints = Endpoints {
-        ip: ip.clone(),
-        http_port: config.http_port,
-        dns_port: config.dns_port,
-        mail: config.mail.as_ref(),
-        default_transport: &config.default_transport,
-    };
-    let (transport, agent_config) =
-        provision::provision(&state.provision, &agent_id, &endpoints);
-    let peer_ip = ip.clone();
-    tracing::info!(agent = %agent_id, transport = %transport, ip = %peer_ip, "agent provisioned");
-    let reply = json!({
-        "type": "provision",
-        "agent": agent_id,
-        "id": agent_id,
-        // The agent keeps this (or its hash) and presents it next time.
-        "session": session_token,
-        "transport": transport,
-        "config": agent_config,
-    });
-    let mut text = reply.to_string();
-    text.push('\n');
-    let _ = writer.write_all(text.as_bytes()).await;
-    let _ = writer.flush().await;
-}
-
-async fn deny(writer: &mut tokio::net::tcp::OwnedWriteHalf, reason: &str) {
-    let mut text = json!({ "type": "provision-error", "error": reason }).to_string();
-    text.push('\n');
-    let _ = writer.write_all(text.as_bytes()).await;
-    let _ = writer.flush().await;
+    }
 }
 
 /// Shared with the admin channel: store a desired transport.

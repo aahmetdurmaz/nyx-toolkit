@@ -125,7 +125,12 @@ mod tests {
             Arc::new(crate::admin_auth::AuthorizedKeys::empty()),
             dir.to_path_buf(),
             dir.join("c2.db"),
-            dir.join("sessions.redb"),
+            crate::StorePaths {
+                sessions: dir.join("sessions.redb"),
+                identities: dir.join("identities.redb"),
+                noise_key: dir.join("server.key"),
+            },
+            "test",
         )
     }
 

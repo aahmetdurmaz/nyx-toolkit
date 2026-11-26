@@ -1,15 +1,17 @@
-//! Enrollment and session tokens end to end: one-time enrollment, the
-//! snowflake id the server composes, sliding sessions that survive a restart,
-//! and revocation.
+//! Enrollment, re-activation and revocation over the Noise gateway.
+//!
+//! The check-ins here are made by a real Noise XK initiator, so the test
+//! covers the same bytes an agent would send.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use c2_noise::{Initiator, StaticKeys, KEY_LEN};
 use serde_json::{json, Value};
 use ssh_key::{Algorithm, PrivateKey};
 
@@ -112,25 +114,80 @@ fn http(port: u16, method: &str, path: &str, token: &str, body: Option<&str>) ->
     )
 }
 
-/// One provisioning check-in, exactly as an agent would send it.
-fn check_in(port: u16, request: Value) -> Value {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+fn write_frame(stream: &mut TcpStream, payload: &[u8]) {
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
-    let mut line = request.to_string();
-    line.push('\n');
-    stream.write_all(line.as_bytes()).expect("write");
-    let mut reader = BufReader::new(stream);
-    let mut reply = String::new();
-    reader.read_line(&mut reply).expect("read");
-    serde_json::from_str(reply.trim()).unwrap_or(Value::Null)
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .expect("length");
+    stream.write_all(payload).expect("payload");
+    stream.flush().expect("flush");
+}
+
+fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length).ok()?;
+    let mut payload = vec![0u8; u32::from_be_bytes(length) as usize];
+    stream.read_exact(&mut payload).ok()?;
+    Some(payload)
+}
+
+/// One provisioning check-in, exactly as an agent would send it: Noise XK,
+/// then one encrypted JSON request and one encrypted reply.
+struct Agent {
+    keys: StaticKeys,
+}
+
+impl Agent {
+    fn new() -> Self {
+        Self {
+            keys: StaticKeys::generate().expect("keys"),
+        }
+    }
+
+    fn check_in(&self, gateway: u16, pinned: &[u8; KEY_LEN], request: Value) -> Value {
+        let mut stream = TcpStream::connect(("127.0.0.1", gateway)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        let prologue = c2_noise::prologue("default");
+        let mut initiator = Initiator::new(pinned, &self.keys, &prologue).expect("initiator");
+        let first = initiator.write(&[]).expect("m1");
+        write_frame(&mut stream, &first);
+        let Some(second) = read_frame(&mut stream) else {
+            return Value::Null;
+        };
+        if initiator.read(&second).is_err() {
+            return Value::Null;
+        }
+        let third = initiator.write(&[]).expect("m3");
+        write_frame(&mut stream, &third);
+        let mut transport = initiator.into_transport().expect("transport");
+        let frame = transport
+            .encrypt(request.to_string().as_bytes())
+            .expect("encrypt");
+        write_frame(&mut stream, &frame);
+        let Some(reply) = read_frame(&mut stream) else {
+            return Value::Null;
+        };
+        let Ok(plain) = transport.decrypt(&reply) else {
+            return Value::Null;
+        };
+        serde_json::from_slice(&plain).unwrap_or(Value::Null)
+    }
 }
 
 fn port_after(text: &str, marker: &str) -> Option<u16> {
     let rest = text.split(marker).nth(1)?;
     let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
     digits.parse().ok()
+}
+
+fn noise_pubkey(text: &str) -> Option<String> {
+    let rest = text.split("noise public key: ").nth(1)?;
+    let key: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
+        .collect();
+    (key.len() == 64).then_some(key)
 }
 
 fn wait_for(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
@@ -148,6 +205,8 @@ struct Server {
     proc: Proc,
     gateway: u16,
     ui: u16,
+    pubkey: [u8; KEY_LEN],
+    pubkey_hex: String,
 }
 
 fn start_server(dir: &Path, keys: &Path) -> Server {
@@ -172,17 +231,27 @@ fn start_server(dir: &Path, keys: &Path) -> Server {
             "0",
             "--ui-token",
             "uisecret",
+            "--session-ttl",
+            "3600",
         ]);
         command
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let text = proc.text();
-        if let (Some(gateway), Some(ui)) = (
+        if let (Some(gateway), Some(ui), Some(pubkey_hex)) = (
             port_after(&text, "gateway listening on "),
             port_after(&text, "ui listening on "),
+            noise_pubkey(&text),
         ) {
-            return Server { proc, gateway, ui };
+            let pubkey = c2_noise::unhex(&pubkey_hex).expect("pubkey");
+            return Server {
+                proc,
+                gateway,
+                ui,
+                pubkey,
+                pubkey_hex,
+            };
         }
         assert!(Instant::now() < deadline, "server did not start: {text:?}");
         std::thread::sleep(Duration::from_millis(25));
@@ -190,7 +259,7 @@ fn start_server(dir: &Path, keys: &Path) -> Server {
 }
 
 #[test]
-fn enrollment_grants_a_session_that_survives_restarts() {
+fn noise_enrollment_reactivation_and_revocation() {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_nanos())
@@ -206,14 +275,17 @@ fn enrollment_grants_a_session_that_survives_restarts() {
     let mut checks: Vec<(&str, bool)> = Vec::new();
 
     let mut server = start_server(&dir, &keys_path);
+    let agent = Agent::new();
+    let stranger = Agent::new();
 
-    // no enrollment token, no session: refused
-    let refused = check_in(
+    // unknown key, no session, no enrollment: refused
+    let refused = agent.check_in(
         server.gateway,
+        &server.pubkey,
         json!({"type": "provision", "host": "box", "machineid": "mb-1"}),
     );
     checks.push((
-        "check-in-without-token-refused",
+        "check-in-without-credential-refused",
         refused.get("type").and_then(Value::as_str) == Some("provision-error"),
     ));
 
@@ -235,8 +307,9 @@ fn enrollment_grants_a_session_that_survives_restarts() {
     ));
 
     // first check-in: the server composes the id from host + machine + snowflake
-    let reply = check_in(
+    let reply = agent.check_in(
         server.gateway,
+        &server.pubkey,
         json!({
             "type": "provision",
             "host": "box",
@@ -261,13 +334,13 @@ fn enrollment_grants_a_session_that_survives_restarts() {
     ));
     checks.push((
         "session-issued",
-        reply.get("type").and_then(Value::as_str) == Some("provision")
-            && session.len() == 64,
+        reply.get("type").and_then(Value::as_str) == Some("provision") && session.len() == 64,
     ));
 
-    // the token was one-time
-    let reused = check_in(
+    // the enrollment token was one-time
+    let reused = stranger.check_in(
         server.gateway,
+        &server.pubkey,
         json!({"type": "provision", "host": "box2", "machineid": "mb-2", "enroll": enrollment}),
     );
     checks.push((
@@ -275,9 +348,10 @@ fn enrollment_grants_a_session_that_survives_restarts() {
         reused.get("type").and_then(Value::as_str) == Some("provision-error"),
     ));
 
-    // the session is the fast path
-    let repeat = check_in(
+    // flow B: the session token on the moka hot path
+    let repeat = agent.check_in(
         server.gateway,
+        &server.pubkey,
         json!({
             "type": "provision",
             "host": "box",
@@ -291,36 +365,55 @@ fn enrollment_grants_a_session_that_survives_restarts() {
         repeat.get("id").and_then(Value::as_str) == Some(id.as_str()),
     ));
 
-    // bound to the machine: another board cannot borrow it
-    let stolen = check_in(
+    // a different static key cannot borrow the token
+    let stolen = stranger.check_in(
         server.gateway,
-        json!({
-            "type": "provision",
-            "host": "other",
-            "machineid": "mb-9",
-            "id": id,
-            "session": session,
-        }),
-    );
-    checks.push((
-        "session-bound-to-machine",
-        stolen.get("type").and_then(Value::as_str) == Some("provision-error"),
-    ));
-
-    let (_, body) = http(server.ui, "GET", "/api/sessions", "uisecret", None);
-    checks.push(("session-listed", body.contains(&id)));
-
-    // ---- restart the server: the session comes back from redb ----
-    server.proc.kill();
-    let mut server = start_server(&dir, &keys_path);
-    let after_restart = check_in(
-        server.gateway,
+        &server.pubkey,
         json!({
             "type": "provision",
             "host": "box",
             "machineid": "mb-1",
             "id": id,
             "session": session,
+        }),
+    );
+    checks.push((
+        "session-needs-the-matching-key",
+        stolen.get("type").and_then(Value::as_str) == Some("provision-error"),
+    ));
+
+    let (_, body) = http(server.ui, "GET", "/api/sessions", "uisecret", None);
+    checks.push(("session-listed", body.contains(&id)));
+
+    // ---- flow C: no session at all, the static key re-activates ----
+    let reactivated = agent.check_in(
+        server.gateway,
+        &server.pubkey,
+        json!({"type": "provision", "host": "box", "machineid": "mb-1"}),
+    );
+    let fresh_session = reactivated
+        .get("session")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    checks.push((
+        "reactivation-without-session",
+        reactivated.get("type").and_then(Value::as_str) == Some("provision")
+            && fresh_session.len() == 64,
+    ));
+
+    // ---- restart: the session comes back from redb ----
+    server.proc.kill();
+    let mut server = start_server(&dir, &keys_path);
+    let after_restart = agent.check_in(
+        server.gateway,
+        &server.pubkey,
+        json!({
+            "type": "provision",
+            "host": "box",
+            "machineid": "mb-1",
+            "id": id,
+            "session": fresh_session,
         }),
     );
     checks.push((
@@ -328,61 +421,45 @@ fn enrollment_grants_a_session_that_survives_restarts() {
         after_restart.get("type").and_then(Value::as_str) == Some("provision"),
     ));
 
-    // ---- revoke: gone from the hot cache and from disk ----
+    // ---- flow D: revocation kills the session and the identity ----
     let (_, body) = http(
         server.ui,
-        "DELETE",
-        &format!("/api/sessions/{id}"),
+        "POST",
+        &format!("/api/agents/{id}/revoke"),
         "uisecret",
-        None,
+        Some("{}"),
     );
     checks.push(("revoke-reported", body.contains("\"revoked\":true")));
-    let revoked = check_in(
+    let revoked = agent.check_in(
         server.gateway,
-        json!({
-            "type": "provision",
-            "host": "box",
-            "machineid": "mb-1",
-            "id": id,
-            "session": session,
-        }),
+        &server.pubkey,
+        json!({"type": "provision", "host": "box", "machineid": "mb-1"}),
     );
     checks.push((
-        "revoked-session-refused",
+        "revoked-agent-refused",
         revoked.get("type").and_then(Value::as_str) == Some("provision-error"),
     ));
 
     server.proc.kill();
     let mut server = start_server(&dir, &keys_path);
-    let still_revoked = check_in(
+    let still_revoked = agent.check_in(
         server.gateway,
-        json!({
-            "type": "provision",
-            "host": "box",
-            "machineid": "mb-1",
-            "id": id,
-            "session": session,
-        }),
+        &server.pubkey,
+        json!({"type": "provision", "host": "box", "machineid": "mb-1"}),
     );
     checks.push((
         "revoke-survives-restart",
         still_revoked.get("type").and_then(Value::as_str) == Some("provision-error"),
     ));
 
-    // ---- a real agent enrolls and shows up in the fleet ----
-    let (_, body) = http(
-        server.ui,
-        "POST",
-        "/api/enrollments",
-        "uisecret",
-        Some("{}"),
-    );
+    // ---- a real agent binary enrolls and shows up in the fleet ----
+    let (_, body) = http(server.ui, "POST", "/api/enrollments", "uisecret", Some("{}"));
     let agent_enrollment = serde_json::from_str::<Value>(&body)
         .ok()
         .and_then(|value| value["token"].as_str().map(str::to_string))
         .unwrap_or_default();
     let state_path = dir.join("agent.state");
-    let mut agent = Proc::spawn({
+    let mut agent_proc = Proc::spawn({
         let mut command = Command::new(rust_bin("c2-agent"));
         command.args([
             "--gateway",
@@ -391,6 +468,10 @@ fn enrollment_grants_a_session_that_survives_restarts() {
             "enroll-token-shared",
             "--enroll",
             &agent_enrollment,
+            "--server-pubkey",
+            &server.pubkey_hex,
+            "--key",
+            dir.join("agent.key").to_str().expect("utf8"),
             "--state",
             state_path.to_str().expect("utf8"),
         ]);
@@ -418,8 +499,12 @@ fn enrollment_grants_a_session_that_survives_restarts() {
             .unwrap_or_default()
             .contains(&agent_enrollment),
     ));
+    checks.push((
+        "agent-key-on-disk",
+        dir.join("agent.key").exists(),
+    ));
 
-    agent.kill();
+    agent_proc.kill();
     server.proc.kill();
     let _ = fs::remove_dir_all(&dir);
 

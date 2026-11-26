@@ -36,6 +36,12 @@ pub struct Server {
     pub log_file: String,
     /// redb file holding enrollment + session tokens (default: next to `db`).
     pub session_db: Option<String>,
+    /// redb file holding `agent_id -> static public key` (default: next to `db`).
+    pub identity_db: Option<String>,
+    /// Server static Noise private key file (default: next to `db`).
+    pub noise_key: Option<String>,
+    /// Campaign id mixed into the handshake prologue.
+    pub campaign: String,
     /// Lifetime of a session token, refreshed on every check-in.
     pub session_ttl_secs: u64,
     /// Lifetime of a freshly created enrollment token.
@@ -58,6 +64,9 @@ impl Default for Server {
             downloads_dir: "downloads".to_string(),
             log_file: "c2-server.log".to_string(),
             session_db: None,
+            identity_db: None,
+            noise_key: None,
+            campaign: "default".to_string(),
             session_ttl_secs: 12 * 60 * 60,
             enroll_ttl_secs: 60 * 60,
             token: None,

@@ -17,3 +17,4 @@ downloads/
 c2.toml
 c2-agent*.state
 *.redb
+*.key

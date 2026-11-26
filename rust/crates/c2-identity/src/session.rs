@@ -42,52 +42,6 @@ pub fn token_for(agent_id: &str) -> String {
     hash(agent_id)
 }
 
-/// Time-ordered 64-bit ids: 41 bits of milliseconds, 10 bits of node, 12 bits
-/// of sequence. The node is random per process.
-pub struct Snowflake {
-    node: u64,
-    last_ms: u64,
-    seq: u64,
-}
-
-/// 2024-01-01T00:00:00Z.
-const SNOWFLAKE_EPOCH: u64 = 1_704_067_200_000;
-
-impl Snowflake {
-    pub fn new() -> Self {
-        let mut node_bytes = [0u8; 2];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut node_bytes);
-        Self {
-            node: u64::from(u16::from_le_bytes(node_bytes)) & 0x3FF,
-            last_ms: 0,
-            seq: 0,
-        }
-    }
-
-    pub fn next_id(&mut self) -> u64 {
-        let mut now = now_ms().max(SNOWFLAKE_EPOCH);
-        if now == self.last_ms {
-            self.seq = (self.seq + 1) & 0xFFF;
-            if self.seq == 0 {
-                while now <= self.last_ms {
-                    std::thread::sleep(Duration::from_millis(1));
-                    now = now_ms().max(SNOWFLAKE_EPOCH);
-                }
-            }
-        } else {
-            self.seq = 0;
-        }
-        self.last_ms = now;
-        ((now - SNOWFLAKE_EPOCH) << 22) | (self.node << 12) | self.seq
-    }
-}
-
-impl Default for Snowflake {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// `hostname-machineid-snowflake`, with the parts made id-safe.
 pub fn compose_agent_id(hostname: &str, machine: &str, snowflake: u64) -> String {
     let clean = |text: &str| -> String {
@@ -206,7 +160,7 @@ impl Sessions {
     }
 
     /// Rebuilds the hot cache from disk, dropping records whose TTL is gone.
-    fn restore(&self) -> Result<(), String> {
+    pub fn restore(&self) -> Result<usize, String> {
         let now = now_ms();
         let mut expired: Vec<String> = Vec::new();
         {
@@ -238,7 +192,7 @@ impl Sessions {
             self.delete_sessions(&expired);
         }
         self.prune_enrollments(now);
-        Ok(())
+        Ok(self.cache.entry_count() as usize)
     }
 
     fn delete_sessions(&self, keys: &[String]) {
@@ -308,6 +262,25 @@ impl Sessions {
                 .map_err(|error| error.to_string())?;
         }
         txn.commit().map_err(db_error)
+    }
+
+    /// Stores an entry under an already-computed token hash.
+    pub fn insert_hashed(
+        &self,
+        key: &str,
+        agent: &str,
+        machine: &str,
+        ttl: Duration,
+    ) -> Result<(), String> {
+        let session = Session {
+            agent: agent.to_string(),
+            machine: machine.to_string(),
+            expires_at: now_ms() + ttl.as_millis() as u64,
+            ttl,
+        };
+        self.persist_session(key, &session)?;
+        self.cache.insert(key.to_string(), session);
+        Ok(())
     }
 
     /// Mints (or refreshes) the session for `agent` and returns the token.
@@ -512,6 +485,25 @@ mod tests {
 
         assert!(store.revoke_token(&token));
         assert!(store.verify(&token, "host|board").is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn an_expired_session_falls_off_the_hot_path() {
+        let path = temp_db();
+        let store = Sessions::open(&path, 1024).expect("open");
+        let token = store
+            .issue("a1", "m", Duration::from_millis(30))
+            .expect("issue");
+        assert!(store.verify(&token, "m").is_some());
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(store.verify(&token, "m").is_none());
+        // The identity is still there, so a fresh token can be issued.
+        let fresh = store
+            .issue("a1", "m", Duration::from_secs(60))
+            .expect("reissue");
+        assert_eq!(fresh, token, "the token is derived from the agent id");
+        assert!(store.verify(&fresh, "m").is_some());
         let _ = std::fs::remove_file(path);
     }
 
