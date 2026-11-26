@@ -1,0 +1,46 @@
+# c2-server yapılandırması.  Kopyala:  cp c2.example.toml c2.toml
+# Komut satırı argümanları bu dosyayı ezer.
+
+[server]
+# Ajanların (ws/poll) ve admin kanalının bağlandığı adres.
+bind = "0.0.0.0"
+port = 8080
+# Provisioning gateway.
+gateway_bind = "0.0.0.0"
+# gateway_port verilmezse port + 1
+# dns_port = 5353
+dns_bind = "0.0.0.0"
+db = "c2.db"
+downloads_dir = "downloads"
+log_file = "c2-server.log"
+# token = "..."        # ya burada ya --token ya da C2_TOKEN
+
+[ui]
+# Operatör arayüzü AYRI bir dinleyicidir ve varsayılan olarak sadece
+# loopback'tedir; uzaktan erişim ssh tüneli ile yapılır:
+#   ssh -L 8082:127.0.0.1:8082 kullanici@sunucu
+bind = "127.0.0.1"
+# port verilmezse port + 2
+# port = 8082
+# Ek olarak izin verilen kaynaklar; boş = bind adresinin izin verdiği herkes.
+# Dış ağa açacaksanız burayı da doldurun.
+allow = []
+# token = "..."        # UI'ı açmak için gerekli (yoksa UI hiç başlamaz)
+
+[firewall]
+# off      : ağ katmanında filtre yok
+# native   : sunucu her bağlantıda kaynak IP'yi kendisi denetler
+# iptables : açılışta kural yazılır, çıkışta geri alınır (Linux)
+mode = "off"
+
+# Yalnızca bu kaynaklar geçebilir (tek IP veya CIDR).
+allow = ["127.0.0.1", "10.0.0.0/8"]
+
+# allow içinde olmasa bile loopback açık kalsın (ssh tüneli için gerekli).
+allow_loopback = true
+
+# iptables modunda korunacak portlar; boş = tüm dinleyiciler.
+ports = []
+
+# iptables zincir adı.
+chain = "C2_SERVER"

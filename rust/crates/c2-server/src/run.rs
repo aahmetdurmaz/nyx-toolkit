@@ -1,25 +1,35 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::access::{self, AccessPolicy, Firewall, FirewallMode, PortRule, Rules};
 use crate::admin_auth::AuthorizedKeys;
-use crate::{app, AppState};
+use crate::config::{self, FileConfig};
+use crate::{api_app, app, AppState};
 use tokio::io::AsyncBufReadExt;
 
 #[derive(clap::Args)]
 pub struct ServeArgs {
-    #[arg(long, default_value_t = 8080)]
-    port: u16,
+    /// TOML config file; a missing file just means "built-in defaults".
+    #[arg(long, default_value = config::DEFAULT_CONFIG)]
+    config: PathBuf,
+    /// Where agents reach ws/poll and the admin channel.
+    #[arg(long)]
+    bind: Option<String>,
+    #[arg(long)]
+    port: Option<u16>,
     #[arg(long)]
     token: Option<String>,
     /// OpenSSH public keys allowed to connect as admin (`authorized_keys`).
     #[arg(long)]
-    admin_keys: PathBuf,
+    admin_keys: Option<PathBuf>,
     /// DNS TXT tunnel UDP port; on by default (0 = ephemeral).
-    #[arg(long, default_value_t = 5353)]
-    dns_port: u16,
+    #[arg(long)]
+    dns_port: Option<u16>,
+    #[arg(long)]
+    dns_bind: Option<String>,
     /// Where downloaded files are reassembled.
-    #[arg(long, default_value = "downloads")]
-    downloads_dir: PathBuf,
+    #[arg(long)]
+    downloads_dir: Option<PathBuf>,
     /// Mail transport: SMTP endpoint for sending, e.g. 127.0.0.1:25
     #[arg(long)]
     mail_smtp: Option<String>,
@@ -40,36 +50,214 @@ pub struct ServeArgs {
     #[arg(long)]
     mail_agent_pop: Option<String>,
     /// SQLite database with the provisioning records.
-    #[arg(long, default_value = "c2.db")]
-    db: PathBuf,
+    #[arg(long)]
+    db: Option<PathBuf>,
     /// Provisioning gateway TCP port (default: --port + 1).
     #[arg(long)]
     gateway_port: Option<u16>,
+    /// Provisioning gateway bind address.
+    #[arg(long)]
+    gateway_bind: Option<String>,
     /// Transport handed to agents that have no provisioning record yet.
-    #[arg(long, default_value = "ws")]
-    default_transport: String,
+    #[arg(long)]
+    default_transport: Option<String>,
     /// Log every command and frame, not just connections and sessions.
     #[arg(long)]
     debug: bool,
     /// Plain text log file (same events as the terminal output).
-    #[arg(long, default_value = "c2-server.log")]
-    log_file: PathBuf,
-    /// Bearer token for the REST API and the web UI at /ui (unset = disabled).
+    #[arg(long)]
+    log_file: Option<PathBuf>,
+    /// Bearer token for the REST API and the web UI (unset = disabled).
     #[arg(long)]
     ui_token: Option<String>,
+    /// Operator surface bind address; loopback by default (reach it over ssh).
+    #[arg(long)]
+    ui_bind: Option<String>,
+    /// Operator surface port (default: --port + 2).
+    #[arg(long)]
+    ui_port: Option<u16>,
+    /// Extra peer allowed to reach the UI (repeatable, ip or cidr).
+    #[arg(long = "ui-allow", value_name = "IP")]
+    ui_allow: Vec<String>,
+    /// Network firewall: off, native or iptables.
+    #[arg(long)]
+    firewall: Option<String>,
+    /// Peer allowed through the firewall (repeatable, ip or cidr).
+    #[arg(long = "allow", value_name = "IP")]
+    allow: Vec<String>,
+    /// iptables chain name.
+    #[arg(long)]
+    firewall_chain: Option<String>,
+}
+
+struct Settings {
+    http_bind: String,
+    http_port: u16,
+    token: String,
+    admin_keys: PathBuf,
+    downloads_dir: PathBuf,
+    db: PathBuf,
+    log_file: PathBuf,
+    debug: bool,
+    dns_bind: String,
+    dns_port: u16,
+    gateway_bind: String,
+    gateway_port: Option<u16>,
+    default_transport: String,
+    ui_token: Option<String>,
+    ui_bind: String,
+    ui_port: u16,
+    ui_allow: Rules,
+    firewall: Firewall,
+    /// Ports listed in the config file (empty = every listener).
+    firewall_ports: Vec<u16>,
+    mail: MailArgs,
+}
+
+struct MailArgs {
+    smtp: Option<String>,
+    read: Option<String>,
+    user: Option<String>,
+    pass: Option<String>,
+    address: Option<String>,
+    agent_imap: Option<String>,
+    agent_pop: Option<String>,
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn resolve(args: &ServeArgs) -> Result<Settings, String> {
+    let file = config::load(&args.config)?.unwrap_or_else(FileConfig::default);
+
+    let token = args
+        .token
+        .clone()
+        .or_else(|| env("C2_TOKEN"))
+        .or_else(|| file.server.token.clone())
+        .filter(|value| !value.is_empty())
+        .ok_or("token required: --token <t>, C2_TOKEN or [server] token")?;
+
+    let ui_token = args
+        .ui_token
+        .clone()
+        .or_else(|| env("C2_UI_TOKEN"))
+        .or_else(|| file.ui.token.clone())
+        .filter(|value| !value.is_empty());
+
+    let firewall_mode = match &args.firewall {
+        Some(mode) => FirewallMode::parse(mode)?,
+        None => FirewallMode::parse(&file.firewall.mode)?,
+    };
+    let allow_list = if args.allow.is_empty() {
+        file.firewall.allow.clone()
+    } else {
+        args.allow.clone()
+    };
+    let firewall = Firewall {
+        mode: firewall_mode,
+        allow: Rules::parse(&allow_list)?,
+        allow_loopback: file.firewall.allow_loopback,
+        ports: Vec::new(),
+        chain: args
+            .firewall_chain
+            .clone()
+            .unwrap_or_else(|| file.firewall.chain.clone()),
+    };
+    let ui_allow = if args.ui_allow.is_empty() {
+        Rules::parse(&file.ui.allow)?
+    } else {
+        Rules::parse(&args.ui_allow)?
+    };
+
+    Ok(Settings {
+        http_bind: args.bind.clone().unwrap_or_else(|| file.server.bind.clone()),
+        http_port: args.port.unwrap_or(file.server.port),
+        token,
+        admin_keys: args
+            .admin_keys
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("authorized_keys")),
+        downloads_dir: args
+            .downloads_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&file.server.downloads_dir)),
+        db: args
+            .db
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&file.server.db)),
+        log_file: args
+            .log_file
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&file.server.log_file)),
+        debug: args.debug || std::env::var("C2_DEBUG").ok().as_deref() == Some("1"),
+        dns_bind: args
+            .dns_bind
+            .clone()
+            .unwrap_or_else(|| file.server.dns_bind.clone()),
+        dns_port: args.dns_port.unwrap_or(file.server.dns_port),
+        gateway_bind: args
+            .gateway_bind
+            .clone()
+            .unwrap_or_else(|| file.server.gateway_bind.clone()),
+        gateway_port: args.gateway_port.or(file.server.gateway_port),
+        default_transport: args
+            .default_transport
+            .clone()
+            .unwrap_or_else(|| file.server.default_transport.clone()),
+        ui_token,
+        ui_bind: args
+            .ui_bind
+            .clone()
+            .unwrap_or_else(|| file.ui.bind.clone()),
+        ui_port: args.ui_port.unwrap_or(file.ui.port),
+        ui_allow,
+        firewall,
+        firewall_ports: file.firewall.ports.clone(),
+        mail: MailArgs {
+            smtp: args.mail_smtp.clone(),
+            read: args.mail_read.clone(),
+            user: args.mail_user.clone(),
+            pass: args.mail_pass.clone(),
+            address: args.mail_address.clone(),
+            agent_imap: args.mail_agent_imap.clone(),
+            agent_pop: args.mail_agent_pop.clone(),
+        },
+    })
+}
+
+fn looks_loopback(bind: &str) -> bool {
+    let bind = bind.trim();
+    if bind.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bind.parse()
+        .map(access::is_loopback)
+        .unwrap_or(false)
+}
+
+/// `0` means "pick one": start from `base` when it is a real port.
+fn derived(base: u16, offset: u16, requested: u16) -> u16 {
+    if requested != 0 {
+        requested
+    } else if base != 0 {
+        base.saturating_add(offset)
+    } else {
+        0
+    }
 }
 
 pub async fn run(args: ServeArgs) {
-    let token = args
-        .token
-        .or_else(|| std::env::var("C2_TOKEN").ok())
-        .filter(|value| !value.is_empty());
-    let Some(token) = token else {
-        eprintln!("token required: --token <t> or C2_TOKEN");
-        std::process::exit(1);
+    let settings = match resolve(&args) {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     };
 
-    let admin_keys = match AuthorizedKeys::load(&args.admin_keys) {
+    let admin_keys = match AuthorizedKeys::load(&settings.admin_keys) {
         Ok(keys) => Arc::new(keys),
         Err(error) => {
             eprintln!("admin keys: {error}");
@@ -77,51 +265,63 @@ pub async fn run(args: ServeArgs) {
         }
     };
 
-    let debug_enabled = args.debug || std::env::var("C2_DEBUG").ok().as_deref() == Some("1");
-    let _log_guard = crate::logging::init(debug_enabled, &args.log_file);
+    let _log_guard = crate::logging::init(settings.debug, &settings.log_file);
     tracing::info!(
-        db = %args.db.display(),
-        downloads = %args.downloads_dir.display(),
-        log = %args.log_file.display(),
-        debug = debug_enabled,
+        db = %settings.db.display(),
+        downloads = %settings.downloads_dir.display(),
+        log = %settings.log_file.display(),
+        debug = settings.debug,
         "c2-server starting"
     );
 
     let state = Arc::new(AppState::with_downloads(
-        token,
+        settings.token,
         admin_keys,
-        args.downloads_dir,
-        args.db,
+        settings.downloads_dir,
+        settings.db,
     ));
-    *state.ui_token.lock().expect("ui token") = args.ui_token.clone();
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", args.port))
-        .await
-        .expect("bind");
+    *state.ui_token.lock().expect("ui token") = settings.ui_token.clone();
+    // Set the policy before the first listener accepts a connection.
+    *state.access.lock().expect("access") = AccessPolicy {
+        ui: settings.ui_allow.clone(),
+        firewall: settings.firewall.clone(),
+    };
+
+    let listener = match tokio::net::TcpListener::bind((settings.http_bind.as_str(), settings.http_port)).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("bind {}:{}: {error}", settings.http_bind, settings.http_port);
+            std::process::exit(1);
+        }
+    };
     let port = listener.local_addr().expect("local addr").port();
     println!("listening on {port}");
-    tracing::info!(port, "http/websocket listener up");
+    tracing::info!(bind = %settings.http_bind, port, "http/websocket listener up");
 
     let mut dns_bound: Option<u16> = None;
-    match crate::dns::start(state.clone(), args.dns_port).await {
+    match crate::dns::start(state.clone(), &settings.dns_bind, settings.dns_port).await {
         Ok(port) => {
             dns_bound = Some(port);
             println!("dns listening on {port}");
-            tracing::info!(port, "dns tunnel listener up");
+            tracing::info!(bind = %settings.dns_bind, port, "dns tunnel listener up");
         }
         Err(error) => {
             // A port already in use must not take the whole daemon down:
             // ws/http/mail keep working without the DNS path.
-            eprintln!("dns bind on {}: {error} (dns disabled)", args.dns_port);
+            eprintln!(
+                "dns bind on {}:{}: {error} (dns disabled)",
+                settings.dns_bind, settings.dns_port
+            );
         }
     }
 
     let mut mail_spec: Option<crate::provision::MailSpec> = None;
-    if let Some(smtp) = args.mail_smtp.clone() {
+    if let Some(smtp) = settings.mail.smtp.clone() {
         let (Some(read), Some(user), Some(pass), Some(address)) = (
-            args.mail_read.clone(),
-            args.mail_user.clone(),
-            args.mail_pass.clone(),
-            args.mail_address.clone(),
+            settings.mail.read.clone(),
+            settings.mail.user.clone(),
+            settings.mail.pass.clone(),
+            settings.mail.address.clone(),
         ) else {
             eprintln!("mail icin --mail-read, --mail-user, --mail-pass, --mail-address gerekli");
             std::process::exit(1);
@@ -139,12 +339,14 @@ pub async fn run(args: ServeArgs) {
         let is_pop = read.starts_with("pop://");
         mail_spec = Some(crate::provision::MailSpec {
             smtp,
-            imap: args
-                .mail_agent_imap
+            imap: settings
+                .mail
+                .agent_imap
                 .clone()
                 .or_else(|| is_imap.then(|| read.clone())),
-            pop: args
-                .mail_agent_pop
+            pop: settings
+                .mail
+                .agent_pop
                 .clone()
                 .or_else(|| is_pop.then(|| read.clone())),
             pass,
@@ -153,49 +355,164 @@ pub async fn run(args: ServeArgs) {
         println!("mail transport enabled");
     }
 
-    let gateway_port =
-        args.gateway_port
-            .unwrap_or(if port != 0 { port.saturating_add(1) } else { 0 });
+    let gateway_port = match settings.gateway_port {
+        Some(gateway) => gateway,
+        None if port != 0 => port.saturating_add(1),
+        None => 0,
+    };
     let gateway_config = crate::gateway::GatewayConfig {
         http_port: port,
         dns_port: dns_bound,
         mail: mail_spec,
-        default_transport: args.default_transport.clone(),
+        default_transport: settings.default_transport.clone(),
     };
     *state.gateway_config.lock().expect("gateway config") = Some(gateway_config.clone());
 
-    let mut gateway_bound = gateway_port;
-    match crate::gateway::start(state.clone(), gateway_port, gateway_config).await {
+    let mut gateway_bound: Option<u16> = None;
+    match crate::gateway::start(
+        state.clone(),
+        &settings.gateway_bind,
+        gateway_port,
+        gateway_config,
+    )
+    .await
+    {
         Ok(bound) => {
-            gateway_bound = bound;
+            gateway_bound = Some(bound);
             println!("gateway listening on {bound}");
-            let default_transport = args.default_transport.clone();
             tracing::info!(
+                bind = %settings.gateway_bind,
                 port = bound,
-                default_transport = %default_transport,
+                default_transport = %settings.default_transport,
                 "provisioning gateway up"
             );
         }
         Err(error) => {
-            eprintln!("gateway bind on {gateway_port}: {error} (provisioning disabled)");
+            eprintln!(
+                "gateway bind on {}:{gateway_port}: {error} (provisioning disabled)",
+                settings.gateway_bind
+            );
         }
+    }
+
+    // The operator surface is a separate listener. It defaults to loopback so
+    // the only way in from another machine is an ssh port forward.
+    let mut ui_bound: Option<u16> = None;
+    if settings.ui_token.is_some() {
+        let ui_port = derived(port, 2, settings.ui_port);
+        match tokio::net::TcpListener::bind((settings.ui_bind.as_str(), ui_port)).await {
+            Ok(ui_listener) => {
+                let bound = ui_listener.local_addr().expect("ui addr").port();
+                ui_bound = Some(bound);
+                println!("ui listening on {bound}");
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let _ = axum::serve(
+                        ui_listener,
+                        api_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await;
+                });
+                let loopback_only = looks_loopback(&settings.ui_bind);
+                if loopback_only {
+                    tracing::info!(port = bound, "web ui and rest api up (loopback only)");
+                    println!("web ui: http://127.0.0.1:{bound}/api/ui");
+                    println!(
+                        "uzaktan erisim: ssh -L {bound}:127.0.0.1:{bound} <kullanici>@<sunucu>"
+                    );
+                } else {
+                    tracing::warn!(
+                        bind = %settings.ui_bind,
+                        port = bound,
+                        "web ui exposed on the network"
+                    );
+                    println!(
+                        "uyari: web ui {}:{} uzerinde acik (sadece ssh ile erisim icin [ui] bind = \"127.0.0.1\")",
+                        settings.ui_bind, bound
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "ui bind on {}:{ui_port}: {error} (web ui disabled)",
+                    settings.ui_bind
+                );
+            }
+        }
+    } else {
+        tracing::info!("web ui disabled (start with --ui-token to enable)");
+    }
+
+    // Firewall: in-process rules live in the state; iptables rules are
+    // inserted now that every port is known.
+    let mut firewall = settings.firewall.clone();
+    firewall.ports = if settings.firewall_ports.is_empty() {
+        let mut ports = vec![PortRule::tcp(port)];
+        if let Some(gateway) = gateway_bound {
+            ports.push(PortRule::tcp(gateway));
+        }
+        if let Some(ui) = ui_bound {
+            ports.push(PortRule::tcp(ui));
+        }
+        if let Some(dns) = dns_bound {
+            ports.push(PortRule::udp(dns));
+        }
+        ports
+    } else {
+        settings
+            .firewall_ports
+            .iter()
+            .copied()
+            .map(PortRule::tcp)
+            .collect()
+    };
+    if firewall.mode == FirewallMode::Native && firewall.allow.is_empty() && !firewall.allow_loopback
+    {
+        eprintln!("uyari: firewall native ve allow listesi bos - loopback disinda herkes engelli");
+    }
+    if let Err(error) = access::apply_iptables(&firewall) {
+        // Fail closed: a configured firewall that cannot be installed must
+        // not leave the operator believing the ports are protected.
+        eprintln!("firewall: {error}");
+        std::process::exit(1);
+    }
+    match firewall.mode {
+        FirewallMode::Off => tracing::warn!("firewall kapali"),
+        FirewallMode::Native => tracing::info!(
+            allow = ?firewall.allow.source_list(),
+            loopback = firewall.allow_loopback,
+            "firewall native"
+        ),
+        FirewallMode::Iptables => tracing::info!(
+            chain = %firewall.chain,
+            allow = ?firewall.allow.source_list(),
+            ports = firewall.ports.len(),
+            "firewall iptables"
+        ),
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let router = app(state);
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                let _ = shutdown_rx.await;
-            })
-            .await;
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = shutdown_rx.await;
+        })
+        .await;
     });
 
-    match &args.ui_token {
-        Some(_) => tracing::info!("web ui and rest api enabled at /api/ui"),
-        None => tracing::info!("web ui disabled (start with --ui-token to enable)"),
-    }
-    tracing::info!("ready: ws/poll on {port}, gateway on {gateway_bound}");
+    tracing::info!(
+        "ready: ws/poll on {port}, gateway on {}, ui on {}",
+        gateway_bound
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        ui_bound
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    );
     println!("stop with Ctrl+C or by typing exit");
     let mut stdin_open = true;
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
@@ -220,6 +537,7 @@ pub async fn run(args: ServeArgs) {
     // Live websocket agents and long-poll waiters would keep graceful
     // shutdown open; give it a moment, then leave.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
+    access::cleanup_iptables(&firewall);
     println!("stopped");
     std::process::exit(0);
 }

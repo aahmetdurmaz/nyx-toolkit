@@ -200,15 +200,16 @@ fn rest_api_drives_an_agent_end_to_end() {
         command
     });
 
-    let (port, gateway_port) = {
+    let (port, gateway_port, ui_port) = {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let text = server.text();
-            if let (Some(port), Some(gateway)) = (
+            if let (Some(port), Some(gateway), Some(ui)) = (
                 port_after(&text, "listening on "),
                 port_after(&text, "gateway listening on "),
+                port_after(&text, "ui listening on "),
             ) {
-                break (port, gateway);
+                break (port, gateway, ui);
             }
             assert!(Instant::now() < deadline, "server did not start: {text:?}");
             std::thread::sleep(Duration::from_millis(25));
@@ -230,21 +231,30 @@ fn rest_api_drives_an_agent_end_to_end() {
 
     let mut checks: Vec<(&str, bool)> = Vec::new();
 
-    let (status, _) = http(port, "GET", "/api/agents", None, None);
+    let (status, _) = http(ui_port, "GET", "/api/agents", None, None);
     checks.push(("api-requires-token", status == 401));
 
-    let (status, body) = http(port, "GET", "/api/health", Some("uisecret"), None);
+    // The operator surface has its own listener; the agent port must not
+    // serve the API at all (even with the right token).
+    let (status, _) = http(port, "GET", "/api/agents", Some("uisecret"), None);
+    checks.push(("api-not-on-agent-port", status == 404));
+    checks.push((
+        "ui-listener-separate",
+        ui_port != port && ui_port != gateway_port,
+    ));
+
+    let (status, body) = http(ui_port, "GET", "/api/health", Some("uisecret"), None);
     checks.push(("health", status == 200 && body.contains("\"ok\":true")));
 
     let listed = wait_for(Duration::from_secs(20), || {
-        let (status, body) = http(port, "GET", "/api/agents", Some("uisecret"), None);
+        let (status, body) = http(ui_port, "GET", "/api/agents", Some("uisecret"), None);
         status == 200 && body.contains("\"a1\"") && body.contains("\"online\":true")
     });
     checks.push(("agents-listed", listed));
 
     // run a command and read its output back through the API
     let (status, body) = http(
-        port,
+        ui_port,
         "POST",
         "/api/agents/a1/run",
         Some("uisecret"),
@@ -262,7 +272,7 @@ fn rest_api_drives_an_agent_end_to_end() {
 
     let finished = wait_for(Duration::from_secs(30), || {
         let (_, body) = http(
-            port,
+            ui_port,
             "GET",
             &format!("/api/tasks/{task}"),
             Some("uisecret"),
@@ -274,7 +284,7 @@ fn rest_api_drives_an_agent_end_to_end() {
 
     // batch across all agents
     let (_, body) = http(
-        port,
+        ui_port,
         "POST",
         "/api/batch",
         Some("uisecret"),
@@ -290,7 +300,7 @@ fn rest_api_drives_an_agent_end_to_end() {
         .unwrap_or(0);
     let batch_ok = wait_for(Duration::from_secs(30), || {
         let (_, body) = http(
-            port,
+            ui_port,
             "GET",
             &format!("/api/batches/{batch}"),
             Some("uisecret"),
@@ -302,7 +312,7 @@ fn rest_api_drives_an_agent_end_to_end() {
 
     // reconfigure and download
     let (status, body) = http(
-        port,
+        ui_port,
         "POST",
         "/api/agents/a1/reconfigure",
         Some("uisecret"),
@@ -315,7 +325,7 @@ fn rest_api_drives_an_agent_end_to_end() {
     checks.push((
         "transport-switched-via-api",
         wait_for(Duration::from_secs(20), || {
-            let (_, body) = http(port, "GET", "/api/agents", Some("uisecret"), None);
+            let (_, body) = http(ui_port, "GET", "/api/agents", Some("uisecret"), None);
             body.contains("\"transport\":\"poll\"")
         }),
     ));
@@ -328,7 +338,7 @@ fn rest_api_drives_an_agent_end_to_end() {
         serde_json::to_string(&payload_path.to_string_lossy().to_string()).expect("json")
     );
     let (status, body) = http(
-        port,
+        ui_port,
         "POST",
         "/api/downloads",
         Some("uisecret"),
@@ -348,11 +358,11 @@ fn rest_api_drives_an_agent_end_to_end() {
         }),
     ));
 
-    let (_, body) = http(port, "GET", "/api/provisioning", Some("uisecret"), None);
+    let (_, body) = http(ui_port, "GET", "/api/provisioning", Some("uisecret"), None);
     checks.push(("provisioning-listed", body.contains("\"a1\"")));
 
-    let (status, body) = http(port, "GET", "/api/ui", None, None);
-    let declared = content_length(port, "/api/ui").unwrap_or(0);
+    let (status, body) = http(ui_port, "GET", "/api/ui", None, None);
+    let declared = content_length(ui_port, "/api/ui").unwrap_or(0);
     checks.push((
         "ui-served",
         status == 200 && body.contains("c2 console") && declared > 8000,

@@ -133,8 +133,8 @@ fn accept_fragment(shared: &Shared, state: &AppState, fragment: c2_dns::SendFrag
     }
 }
 
-pub async fn start(state: Arc<AppState>, port: u16) -> std::io::Result<u16> {
-    let socket = Arc::new(UdpSocket::bind(("0.0.0.0", port)).await?);
+pub async fn start(state: Arc<AppState>, bind: &str, port: u16) -> std::io::Result<u16> {
+    let socket = Arc::new(UdpSocket::bind((bind, port)).await?);
     let local_port = socket.local_addr()?.port();
     let shared = Arc::new(Shared::default());
 
@@ -183,6 +183,17 @@ pub async fn start(state: Arc<AppState>, port: u16) -> std::io::Result<u16> {
                 Ok(value) => value,
                 Err(_) => continue,
             };
+            let allowed = {
+                state
+                    .access
+                    .lock()
+                    .expect("access")
+                    .network_allows_addr(peer)
+            };
+            if !allowed {
+                tracing::debug!(ip = %peer.ip(), "dns packet refused by firewall");
+                continue;
+            }
             let Some(query) = parse_query(&buffer[..size]) else {
                 continue;
             };

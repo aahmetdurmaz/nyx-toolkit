@@ -1,8 +1,10 @@
 //! Server: HTTP long-poll + WebSocket push on one port, plus the operator CLI.
 
+pub mod access;
 pub mod admin;
 pub mod admin_auth;
 pub mod api;
+pub mod config;
 pub mod dns;
 pub mod downloads;
 pub mod gateway;
@@ -13,12 +15,13 @@ pub mod run;
 pub mod ws;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Query, Request, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{header::AUTHORIZATION, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -74,6 +77,8 @@ pub struct AppState {
     pub ui_token: Mutex<Option<String>>,
     /// Durable message broker (topics, per-agent cursors, acks).
     pub broker: Arc<c2_broker::Broker>,
+    /// Operator-surface allow list and the network firewall.
+    pub access: Mutex<access::AccessPolicy>,
 }
 
 impl AppState {
@@ -111,6 +116,7 @@ impl AppState {
                 c2_broker::Broker::open(&db_path_for_broker)
                     .unwrap_or_else(|error| panic!("broker db: {error}")),
             ),
+            access: Mutex::new(access::AccessPolicy::default()),
         }
     }
 
@@ -514,6 +520,56 @@ async fn ws_upgrade(
     ws.on_upgrade(move |socket| ws::handle_socket(socket, state))
 }
 
+fn forbidden(reason: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "forbidden", "reason": reason })),
+    )
+        .into_response()
+}
+
+/// In-process firewall for the agent-facing listener.
+async fn network_guard(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let allowed = state
+        .access
+        .lock()
+        .expect("access")
+        .network_allows_addr(peer);
+    if allowed {
+        next.run(request).await
+    } else {
+        tracing::warn!(
+            ip = %peer.ip(),
+            path = %request.uri().path(),
+            "connection refused by firewall"
+        );
+        forbidden("firewall")
+    }
+}
+
+/// The UI is its own listener, so remote peers can only get in when the
+/// operator opens it on purpose (or forwards it over ssh).
+async fn ui_guard(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let allowed = state.access.lock().expect("access").ui_allows(peer.ip());
+    if allowed {
+        next.run(request).await
+    } else {
+        tracing::warn!(ip = %peer.ip(), path = %request.uri().path(), "ui access refused");
+        forbidden("ui-loopback-only")
+    }
+}
+
+/// Agent-facing listener: websocket, long-poll, results, admin channel.
 pub fn app(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/health", get(health))
@@ -525,13 +581,30 @@ pub fn app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(ws_upgrade))
         .route("/admin", get(admin::upgrade))
+        .merge(protected)
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            network_guard,
+        ))
+        .with_state(state)
+}
+
+/// Operator listener: REST API and the web UI. Nothing else is mounted here,
+/// so exposing this port never exposes the agent channel.
+pub fn api_app(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route(
+            "/",
+            axum::routing::get(|| async { axum::response::Redirect::permanent("/api/ui") }),
+        )
         .route(
             "/ui",
             axum::routing::get(|| async { axum::response::Redirect::permanent("/api/ui") }),
         )
         .nest("/api", api::router())
-        .merge(protected)
         .fallback(not_found)
+        .layer(middleware::from_fn_with_state(state.clone(), ui_guard))
         .with_state(state)
 }
 

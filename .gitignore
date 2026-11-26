@@ -14,3 +14,4 @@ c2.db
 c2.db-journal
 c2.db-wal
 downloads/
+c2.toml

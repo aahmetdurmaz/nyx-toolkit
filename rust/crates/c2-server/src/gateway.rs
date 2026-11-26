@@ -23,15 +23,29 @@ pub struct GatewayConfig {
     pub default_transport: String,
 }
 
-pub async fn start(state: Arc<AppState>, port: u16, config: GatewayConfig) -> std::io::Result<u16> {
-    let listener = TcpListener::bind(("0.0.0.0", port)).await?;
+pub async fn start(
+    state: Arc<AppState>,
+    bind: &str,
+    port: u16,
+    config: GatewayConfig,
+) -> std::io::Result<u16> {
+    let listener = TcpListener::bind((bind, port)).await?;
     let local = listener.local_addr()?;
 
     tokio::spawn(async move {
         loop {
-            let Ok((stream, _peer)) = listener.accept().await else {
+            let Ok((stream, peer)) = listener.accept().await else {
                 break;
             };
+            let allowed = state
+                .access
+                .lock()
+                .expect("access")
+                .network_allows_addr(peer);
+            if !allowed {
+                tracing::warn!(ip = %peer.ip(), "gateway connection refused by firewall");
+                continue;
+            }
             let state = state.clone();
             let config = config.clone();
             tokio::spawn(async move {

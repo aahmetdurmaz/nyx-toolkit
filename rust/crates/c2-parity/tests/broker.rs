@@ -129,8 +129,10 @@ fn wait_for(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
 
 struct Server {
     proc: Proc,
+    #[allow(dead_code)]
     port: u16,
     gateway: u16,
+    ui: u16,
 }
 
 fn start_server(dir: &std::path::Path, keys_path: &std::path::Path) -> Server {
@@ -161,14 +163,16 @@ fn start_server(dir: &std::path::Path, keys_path: &std::path::Path) -> Server {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let text = proc.text();
-        if let (Some(port), Some(gateway)) = (
+        if let (Some(port), Some(gateway), Some(ui)) = (
             port_after(&text, "listening on "),
             port_after(&text, "gateway listening on "),
+            port_after(&text, "ui listening on "),
         ) {
             return Server {
                 proc,
                 port,
                 gateway,
+                ui,
             };
         }
         assert!(Instant::now() < deadline, "server did not start: {text:?}");
@@ -211,7 +215,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     let mut server = start_server(&dir, &keys_path);
 
     let (status, _) = http(
-        server.port,
+        server.ui,
         "POST",
         "/api/agents/a1/subscribe",
         "uisecret",
@@ -220,7 +224,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     checks.push(("subscribe-before-online", status == 200));
 
     let (status, body) = http(
-        server.port,
+        server.ui,
         "POST",
         "/api/topics/ops/publish",
         "uisecret",
@@ -236,7 +240,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
 
     let delivered = wait_for(Duration::from_secs(60), || {
         let (_, body) = http(
-            server.port,
+            server.ui,
             "GET",
             "/api/topics/ops/messages",
             "uisecret",
@@ -248,7 +252,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
 
     let acked = wait_for(Duration::from_secs(30), || {
         let (_, body) = http(
-            server.port,
+            server.ui,
             "GET",
             "/api/topics/ops/messages",
             "uisecret",
@@ -284,7 +288,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     });
     checks.push(("message-acked", acked));
 
-    let (_, before) = http(server.port, "GET", "/api/topics", "uisecret", None);
+    let (_, before) = http(server.ui, "GET", "/api/topics", "uisecret", None);
     checks.push(("topic-listed", before.contains("\"topic\":\"ops\"")));
 
     // ---- restart the server: topics and cursors live in sqlite ----
@@ -293,7 +297,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     let mut server = start_server(&dir, &keys_path);
 
     let (status, _) = http(
-        server.port,
+        server.ui,
         "POST",
         "/api/topics/ops/publish",
         "uisecret",
@@ -304,7 +308,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     let mut agent = spawn_agent(server.gateway);
     let delivered_after = wait_for(Duration::from_secs(60), || {
         let (_, body) = http(
-            server.port,
+            server.ui,
             "GET",
             "/api/topics/ops/messages",
             "uisecret",
@@ -317,7 +321,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     // seq 1 was acked before the restart and must not run a second time
     let duplicated = wait_for(Duration::from_secs(4), || {
         let (_, body) = http(
-            server.port,
+            server.ui,
             "GET",
             "/api/topics/ops/messages",
             "uisecret",
@@ -330,7 +334,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     // ---- the same flow over the dns channel: the agent is put on dns, then
     // goes offline, a message is published, and it must arrive on reconnect ----
     let (status, _) = http(
-        server.port,
+        server.ui,
         "POST",
         "/api/agents/a1/reconfigure",
         "uisecret",
@@ -341,7 +345,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     agent.kill();
     std::thread::sleep(Duration::from_millis(500));
     let (status, _) = http(
-        server.port,
+        server.ui,
         "POST",
         "/api/topics/ops/publish",
         "uisecret",
@@ -351,14 +355,14 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
 
     let mut agent = spawn_agent(server.gateway);
     let on_dns = wait_for(Duration::from_secs(30), || {
-        let (_, body) = http(server.port, "GET", "/api/agents", "uisecret", None);
+        let (_, body) = http(server.ui, "GET", "/api/agents", "uisecret", None);
         body.contains("\"transport\":\"dns\"")
     });
     checks.push(("agent-on-dns", on_dns));
 
     let dns_delivered = wait_for(Duration::from_secs(60), || {
         let (_, body) = http(
-            server.port,
+            server.ui,
             "GET",
             "/api/topics/ops/messages",
             "uisecret",
