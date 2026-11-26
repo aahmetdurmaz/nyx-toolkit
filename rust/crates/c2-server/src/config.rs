@@ -14,6 +14,7 @@ pub const DEFAULT_CONFIG: &str = "c2.toml";
 pub struct FileConfig {
     pub server: Server,
     pub ui: Ui,
+    pub mail: MailSection,
     pub firewall: FirewallSection,
 }
 
@@ -48,6 +49,10 @@ pub struct Server {
     pub enroll_ttl_secs: u64,
     /// Agent/admin shared secret (`C2_TOKEN` also works).
     pub token: Option<String>,
+    /// OpenSSH `authorized_keys` of admins (default `authorized_keys`).
+    pub admin_keys: String,
+    /// Pre-registered enrollment token, handy for the very first boot.
+    pub enroll_token: Option<String>,
 }
 
 impl Default for Server {
@@ -70,8 +75,23 @@ impl Default for Server {
             session_ttl_secs: 12 * 60 * 60,
             enroll_ttl_secs: 60 * 60,
             token: None,
+            admin_keys: "authorized_keys".to_string(),
+            enroll_token: None,
         }
     }
+}
+
+/// Outbound mail transport. Every field also has a `--mail-*` flag.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MailSection {
+    pub smtp: Option<String>,
+    pub read: Option<String>,
+    pub user: Option<String>,
+    pub pass: Option<String>,
+    pub address: Option<String>,
+    pub agent_imap: Option<String>,
+    pub agent_pop: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -182,6 +202,19 @@ mod tests {
         assert_eq!(config.firewall.mode, "native");
         assert_eq!(config.firewall.allow.len(), 2);
         assert!(!config.firewall.allow_loopback);
+    }
+
+    #[test]
+    fn parses_a_mail_section() {
+        let config = FileConfig::parse(
+            "[mail]
+smtp = \"127.0.0.1:25\"
+read = \"imap://127.0.0.1:143\"
+",
+        )
+        .expect("parse");
+        assert_eq!(config.mail.smtp.as_deref(), Some("127.0.0.1:25"));
+        assert_eq!(config.mail.read.as_deref(), Some("imap://127.0.0.1:143"));
     }
 
     #[test]

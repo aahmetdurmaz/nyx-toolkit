@@ -156,8 +156,32 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+/// Relative paths in the config are taken relative to the config file, so a
+/// single `--config` invocation can find its keys, databases and downloads.
+fn from_base(base: &std::path::Path, value: &str) -> PathBuf {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
+}
+
 fn resolve(args: &ServeArgs) -> Result<Settings, String> {
-    let file = config::load(&args.config)?.unwrap_or_else(FileConfig::default);
+    let loaded = config::load(&args.config)?;
+    if loaded.is_none() {
+        eprintln!(
+            "not: config dosyasi yok ({}), varsayilanlar kullaniliyor",
+            args.config.display()
+        );
+    }
+    let file = loaded.unwrap_or_else(FileConfig::default);
+    let base = args
+        .config
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
 
     let token = args
         .token
@@ -202,7 +226,7 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
     let db = args
         .db
         .clone()
-        .unwrap_or_else(|| PathBuf::from(&file.server.db));
+        .unwrap_or_else(|| from_base(&base, &file.server.db));
     let file_stem = db
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
@@ -210,7 +234,12 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
     let session_db = args
         .session_db
         .clone()
-        .or_else(|| file.server.session_db.clone().map(PathBuf::from))
+        .or_else(|| {
+            file.server
+                .session_db
+                .as_deref()
+                .map(|value| from_base(&base, value))
+        })
         .unwrap_or_else(|| {
             // Next to the provisioning db, so two instances never share a
             // redb file (and its lock).
@@ -223,12 +252,22 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
     let identity_db = args
         .identity_db
         .clone()
-        .or_else(|| file.server.identity_db.clone().map(PathBuf::from))
+        .or_else(|| {
+            file.server
+                .identity_db
+                .as_deref()
+                .map(|value| from_base(&base, value))
+        })
         .unwrap_or_else(|| db.with_file_name(format!("{file_stem}-identities.redb")));
     let noise_key = args
         .noise_key
         .clone()
-        .or_else(|| file.server.noise_key.clone().map(PathBuf::from))
+        .or_else(|| {
+            file.server
+                .noise_key
+                .as_deref()
+                .map(|value| from_base(&base, value))
+        })
         .unwrap_or_else(|| db.with_file_name(format!("{file_stem}-server.key")));
 
     Ok(Settings {
@@ -238,11 +277,11 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
         admin_keys: args
             .admin_keys
             .clone()
-            .unwrap_or_else(|| PathBuf::from("authorized_keys")),
+            .unwrap_or_else(|| from_base(&base, &file.server.admin_keys)),
         downloads_dir: args
             .downloads_dir
             .clone()
-            .unwrap_or_else(|| PathBuf::from(&file.server.downloads_dir)),
+            .unwrap_or_else(|| from_base(&base, &file.server.downloads_dir)),
         db,
         session_db,
         identity_db,
@@ -253,11 +292,15 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             .unwrap_or_else(|| file.server.campaign.clone()),
         session_ttl: args.session_ttl.unwrap_or(file.server.session_ttl_secs),
         enroll_ttl: args.enroll_ttl.unwrap_or(file.server.enroll_ttl_secs),
-        enroll_tokens: args.enroll_token.clone(),
+        enroll_tokens: if args.enroll_token.is_empty() {
+            file.server.enroll_token.clone().into_iter().collect()
+        } else {
+            args.enroll_token.clone()
+        },
         log_file: args
             .log_file
             .clone()
-            .unwrap_or_else(|| PathBuf::from(&file.server.log_file)),
+            .unwrap_or_else(|| from_base(&base, &file.server.log_file)),
         debug: args.debug || std::env::var("C2_DEBUG").ok().as_deref() == Some("1"),
         dns_bind: args
             .dns_bind
@@ -283,13 +326,22 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
         firewall,
         firewall_ports: file.firewall.ports.clone(),
         mail: MailArgs {
-            smtp: args.mail_smtp.clone(),
-            read: args.mail_read.clone(),
-            user: args.mail_user.clone(),
-            pass: args.mail_pass.clone(),
-            address: args.mail_address.clone(),
-            agent_imap: args.mail_agent_imap.clone(),
-            agent_pop: args.mail_agent_pop.clone(),
+            smtp: args.mail_smtp.clone().or_else(|| file.mail.smtp.clone()),
+            read: args.mail_read.clone().or_else(|| file.mail.read.clone()),
+            user: args.mail_user.clone().or_else(|| file.mail.user.clone()),
+            pass: args.mail_pass.clone().or_else(|| file.mail.pass.clone()),
+            address: args
+                .mail_address
+                .clone()
+                .or_else(|| file.mail.address.clone()),
+            agent_imap: args
+                .mail_agent_imap
+                .clone()
+                .or_else(|| file.mail.agent_imap.clone()),
+            agent_pop: args
+                .mail_agent_pop
+                .clone()
+                .or_else(|| file.mail.agent_pop.clone()),
         },
     })
 }

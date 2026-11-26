@@ -13,7 +13,11 @@ dns_bind = "0.0.0.0"
 db = "c2.db"
 downloads_dir = "downloads"
 log_file = "c2-server.log"
-# token = "..."        # ya burada ya --token ya da C2_TOKEN
+token = "degistir-beni"
+# Yol, bu dosyanin bulundugu klasore gore cozulur.
+admin_keys = "authorized_keys"
+# Ilk acilista gecerli bir enrollment token hazir olsun isterseniz:
+# enroll_token = "..."
 
 # Kayıt / oturum tokenları. Session token'lar moka'da (RAM, TTL'li) tutulur,
 # her yazma/iptal redb'ye de yansır ve açılışta redb'den geri yüklenir.
@@ -35,7 +39,17 @@ bind = "127.0.0.1"
 # Ek olarak izin verilen kaynaklar; boş = bind adresinin izin verdiği herkes.
 # Dış ağa açacaksanız burayı da doldurun.
 allow = []
-# token = "..."        # UI'ı açmak için gerekli (yoksa UI hiç başlamaz)
+token = "degistir-beni-ui"
+
+[mail]
+# Mail tasimasi kullanacaksaniz; CLI'daki --mail-* bayraklarinin karsiligi.
+# smtp = "127.0.0.1:25"
+# read = "imap://127.0.0.1:143"     # veya pop://127.0.0.1:110
+# user = "..."
+# pass = "..."
+# address = "server@c2.local"
+# agent_imap = "imap://127.0.0.1:143"
+# agent_pop = "pop://127.0.0.1:110"
 
 [firewall]
 # off      : ağ katmanında filtre yok
