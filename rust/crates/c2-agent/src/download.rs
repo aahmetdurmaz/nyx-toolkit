@@ -49,6 +49,13 @@ pub(crate) async fn handle(rt: Arc<Runtime>, request: Value) {
     };
 
     let chunks = prepared.compressed.len().div_ceil(params.chunk_size);
+    // One BLAKE3 per part plus the main hash of the whole file; the server
+    // checks each part on arrival and the file once it is reassembled.
+    let hashes: Vec<String> = prepared
+        .compressed
+        .chunks(params.chunk_size)
+        .map(c2_download::blake3_hex)
+        .collect();
     let begin = json!({
         "type": "dl-begin",
         "id": id,
@@ -56,6 +63,8 @@ pub(crate) async fn handle(rt: Arc<Runtime>, request: Value) {
         "size": prepared.original_size,
         "compressed": prepared.compressed.len(),
         "sha256": prepared.sha256,
+        "blake3": prepared.blake3,
+        "hashes": hashes,
         "chunks": chunks,
     });
     rt.outbox.enqueue(begin.to_string());
@@ -152,13 +161,23 @@ async fn spread(
 }
 
 async fn post(client: &reqwest::Client, plan: &crate::NodePlan, agent: &str, frame: &Value) -> bool {
-    client
+    let kind = frame.get("type").and_then(Value::as_str).unwrap_or("");
+    match client
         .post(format!("{}/result", plan.http_url))
         .bearer_auth(&plan.token)
         .header("X-C2-Agent", agent)
         .json(frame)
         .send()
         .await
-        .map(|response| response.status().is_success())
-        .unwrap_or(false)
+    {
+        Ok(response) if response.status().is_success() => true,
+        Ok(response) => {
+            tracing::debug!(node = %plan.node, kind, status = %response.status(), "download post rejected");
+            false
+        }
+        Err(error) => {
+            tracing::debug!(node = %plan.node, kind, error = %error, "download post failed");
+            false
+        }
+    }
 }

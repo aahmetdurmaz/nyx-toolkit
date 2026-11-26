@@ -104,7 +104,14 @@ pub struct Prepared {
     pub name: String,
     pub original_size: u64,
     pub sha256: String,
+    /// BLAKE3 of the original file: the end-to-end check after reassembly.
+    pub blake3: String,
     pub compressed: Vec<u8>,
+}
+
+/// BLAKE3, hex encoded.
+pub fn blake3_hex(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
@@ -141,6 +148,7 @@ pub fn prepare(path: &Path, params: &DownloadParams) -> std::io::Result<Prepared
         name,
         original_size: data.len() as u64,
         sha256: digest,
+        blake3: blake3_hex(&data),
         compressed,
     })
 }
@@ -184,6 +192,10 @@ pub struct DownloadInfo {
     pub chunks_total: usize,
     pub chunks_received: usize,
     pub sha256: Option<String>,
+    /// BLAKE3 of the original file, as announced by the agent.
+    pub blake3: Option<String>,
+    /// Chunks whose own BLAKE3 matched the announced hash.
+    pub chunks_verified: usize,
     pub saved_path: Option<String>,
     pub error: Option<String>,
     pub created_at: u64,
@@ -202,7 +214,9 @@ impl DownloadInfo {
             "compressedSize": self.compressed_size,
             "chunksTotal": self.chunks_total,
             "chunksReceived": self.chunks_received,
+            "chunksVerified": self.chunks_verified,
             "sha256": self.sha256,
+            "blake3": self.blake3,
             "savedPath": self.saved_path,
             "error": self.error,
             "createdAt": self.created_at,
@@ -214,6 +228,10 @@ impl DownloadInfo {
 struct Job {
     info: DownloadInfo,
     chunks: Vec<Option<Vec<u8>>>,
+    /// Per-chunk BLAKE3 announced by the agent.
+    hashes: Vec<String>,
+    /// BLAKE3 of the whole original file.
+    expected_blake3: String,
     /// Set while one finalize pass is assembling/decompressing; a duplicate
     /// trigger (last chunk plus dl-end) must not run a second pass.
     finishing: bool,
@@ -296,6 +314,8 @@ impl DownloadStore {
             chunks_total: 0,
             chunks_received: 0,
             sha256: None,
+            blake3: None,
+            chunks_verified: 0,
             saved_path: None,
             error: None,
             created_at: timestamp,
@@ -306,6 +326,8 @@ impl DownloadStore {
             Job {
                 info: info.clone(),
                 chunks: Vec::new(),
+                hashes: Vec::new(),
+                expected_blake3: String::new(),
                 finishing: false,
             },
         );
@@ -324,6 +346,7 @@ impl DownloadStore {
         items
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn begin(
         &self,
         id: u64,
@@ -331,21 +354,43 @@ impl DownloadStore {
         original_size: u64,
         compressed_size: u64,
         sha256: &str,
+        blake3: &str,
         chunks: usize,
+        hashes: Vec<String>,
     ) -> bool {
         let mut inner = self.lock();
         let Some(job) = inner.jobs.get_mut(&id) else {
             return false;
         };
+        if !hashes.is_empty() && hashes.len() != chunks {
+            job.info.state = DownloadState::Error;
+            job.info.error = Some(format!(
+                "hash-list-mismatch: {} hashes for {chunks} chunks",
+                hashes.len()
+            ));
+            job.info.updated_at = now_ms();
+            return false;
+        }
+        // Several nodes may announce the same transfer (striping): a repeat
+        // begin must not wipe chunks that already arrived.
+        let restarted = !(job.info.state == DownloadState::Receiving
+            && job.info.chunks_total == chunks
+            && job.chunks.len() == chunks);
         job.info.state = DownloadState::Receiving;
         job.info.name = safe_name(name);
         job.info.original_size = Some(original_size);
         job.info.compressed_size = Some(compressed_size);
         job.info.sha256 = Some(sha256.to_string());
+        job.info.blake3 = Some(blake3.to_string());
         job.info.chunks_total = chunks;
-        job.info.chunks_received = 0;
         job.info.updated_at = now_ms();
-        job.chunks = vec![None; chunks];
+        if restarted {
+            job.info.chunks_received = 0;
+            job.info.chunks_verified = 0;
+            job.chunks = vec![None; chunks];
+        }
+        job.hashes = hashes;
+        job.expected_blake3 = blake3.to_string();
         true
     }
 
@@ -361,9 +406,26 @@ impl DownloadStore {
         let Some(slot) = job.chunks.get_mut(seq) else {
             return Err("seq-out-of-range".to_string());
         };
+        // Verify every part against the hash the agent announced.
+        let mut checked = false;
+        if let Some(expected) = job.hashes.get(seq) {
+            if !expected.is_empty() {
+                let actual = blake3_hex(&data);
+                if !c2_noise::constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
+                    job.info.state = DownloadState::Error;
+                    job.info.error = Some(format!("chunk-hash-mismatch at {seq}"));
+                    job.info.updated_at = now_ms();
+                    return Err(job.info.error.clone().unwrap_or_default());
+                }
+                checked = true;
+            }
+        }
         if slot.is_none() {
             *slot = Some(data);
             job.info.chunks_received = job.chunks.iter().filter(|item| item.is_some()).count();
+            if checked {
+                job.info.chunks_verified += 1;
+            }
             job.info.updated_at = now_ms();
         }
         Ok(job.info.chunks_received == job.info.chunks_total && job.info.chunks_total > 0)
@@ -371,7 +433,7 @@ impl DownloadStore {
 
     /// Assembles, decompresses, verifies and writes the file. Blocking.
     pub fn finalize(&self, id: u64) -> Result<DownloadInfo, String> {
-        let (agent, name, expected_sha, total) = {
+        let (agent, name, expected_sha, expected_blake3, total) = {
             let mut inner = self.lock();
             let Some(job) = inner.jobs.get_mut(&id) else {
                 return Err("no-such-download".to_string());
@@ -390,6 +452,7 @@ impl DownloadStore {
                 job.info.agent.clone(),
                 job.info.name.clone(),
                 job.info.sha256.clone().unwrap_or_default(),
+                job.expected_blake3.clone(),
                 job.info.chunks_total,
             )
         };
@@ -400,12 +463,11 @@ impl DownloadStore {
                 return Err("no-such-download".to_string());
             };
             if job.chunks.iter().any(Option::is_none) || total == 0 {
-                let received = job.info.chunks_received;
+                // A stripe may finish its share first: never treat that as a
+                // failure or poison the job. The chunk that completes the set
+                // triggers finalize again.
                 job.finishing = false;
-                job.info.state = DownloadState::Error;
-                job.info.error = Some(format!("incomplete {received}/{total} chunks"));
-                job.info.updated_at = now_ms();
-                return Err(job.info.error.clone().unwrap_or_default());
+                return Ok(job.info.clone());
             }
             let parts = std::mem::take(&mut job.chunks);
             let mut buffer = Vec::new();
@@ -417,6 +479,13 @@ impl DownloadStore {
 
         let result = (|| -> Result<Vec<u8>, String> {
             let data = decompress(&compressed).map_err(|error| format!("decompress: {error}"))?;
+            // The main hash: the whole file, after every part verified.
+            if !expected_blake3.is_empty() {
+                let digest = blake3_hex(&data);
+                if !c2_noise::constant_time_eq(digest.as_bytes(), expected_blake3.as_bytes()) {
+                    return Err("blake3-mismatch".to_string());
+                }
+            }
             let digest = sha256_hex(&data);
             if !expected_sha.is_empty() && digest != expected_sha {
                 return Err("sha256-mismatch".to_string());
@@ -526,7 +595,17 @@ mod tests {
         let job = store.create("a1", "race.bin");
         let packed = zstd::stream::encode_all(&b"race payload"[..], 3).unwrap();
         let digest = sha256_hex(b"race payload");
-        assert!(store.begin(job.id, "race.bin", 12, packed.len() as u64, &digest, 1));
+        let hashes = vec![blake3_hex(&packed)];
+        assert!(store.begin(
+            job.id,
+            "race.bin",
+            12,
+            packed.len() as u64,
+            &digest,
+            &blake3_hex(b"race payload"),
+            1,
+            hashes
+        ));
         assert!(store.chunk(job.id, 0, packed.clone()).unwrap());
         let mut handles = Vec::new();
         for _ in 0..4 {
@@ -546,6 +625,58 @@ mod tests {
     }
 
     #[test]
+    fn a_tampered_chunk_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("c2-dl-bad-{}", now_ms()));
+        let store = DownloadStore::new(dir.clone());
+        let job = store.create("a1", "bad.bin");
+        let packed = zstd::stream::encode_all(&b"good payload"[..], 3).unwrap();
+        let hashes = vec![blake3_hex(&packed)];
+        assert!(store.begin(
+            job.id,
+            "bad.bin",
+            12,
+            packed.len() as u64,
+            &sha256_hex(b"good payload"),
+            &blake3_hex(b"good payload"),
+            1,
+            hashes
+        ));
+        let mut tampered = packed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x20;
+        assert!(store.chunk(job.id, 0, tampered).is_err());
+        let info = store.get(job.id).expect("job");
+        assert_eq!(info.state, DownloadState::Error);
+        assert!(info.error.unwrap_or_default().contains("chunk-hash"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_main_hash_is_checked_at_the_end() {
+        let dir = std::env::temp_dir().join(format!("c2-dl-main-{}", now_ms()));
+        let store = DownloadStore::new(dir.clone());
+        let job = store.create("a1", "main.bin");
+        let packed = zstd::stream::encode_all(&b"hello world"[..], 3).unwrap();
+        let hashes = vec![blake3_hex(&packed)];
+        // Every part is fine, but the announced file hash is wrong.
+        assert!(store.begin(
+            job.id,
+            "main.bin",
+            11,
+            packed.len() as u64,
+            &sha256_hex(b"hello world"),
+            &blake3_hex(b"other world"),
+            1,
+            hashes
+        ));
+        assert!(store.chunk(job.id, 0, packed).unwrap());
+        let error = store.finalize(job.id).expect_err("must fail");
+        assert!(error.contains("blake3-mismatch"), "{error}");
+        assert_eq!(store.get(job.id).expect("job").state, DownloadState::Error);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn store_reassembles_out_of_order_chunks() {
         let dir = std::env::temp_dir().join(format!("c2-dl-{}", now_ms()));
         let store = DownloadStore::new(dir.clone());
@@ -558,7 +689,17 @@ mod tests {
             packed[third..third * 2].to_vec(),
             packed[third * 2..].to_vec(),
         ];
-        assert!(store.begin(job.id, "hello.txt", 11, packed.len() as u64, &digest, 3));
+        let hashes = parts.iter().map(|part| blake3_hex(part)).collect();
+        assert!(store.begin(
+            job.id,
+            "hello.txt",
+            11,
+            packed.len() as u64,
+            &digest,
+            &blake3_hex(b"hello world"),
+            3,
+            hashes
+        ));
         assert!(!store.chunk(job.id, 2, parts[2].clone()).unwrap());
         assert!(!store.chunk(job.id, 0, parts[0].clone()).unwrap());
         assert!(store.chunk(job.id, 1, parts[1].clone()).unwrap());

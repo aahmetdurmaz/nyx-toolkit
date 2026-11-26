@@ -92,6 +92,18 @@ pub fn route_frame(state: &AppState, agent: &str, value: &Value) -> bool {
             let size = value.get("size").and_then(Value::as_u64).unwrap_or(0);
             let compressed = value.get("compressed").and_then(Value::as_u64).unwrap_or(0);
             let sha256 = value.get("sha256").and_then(Value::as_str).unwrap_or("");
+            let blake3 = value.get("blake3").and_then(Value::as_str).unwrap_or("");
+            let hashes: Vec<String> = value
+                .get("hashes")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             let chunks = value
                 .get("chunks")
                 .and_then(Value::as_u64)
@@ -99,7 +111,7 @@ pub fn route_frame(state: &AppState, agent: &str, value: &Value) -> bool {
                 .min(1_000_000) as usize;
             state
                 .downloads
-                .begin(id, name, size, compressed, sha256, chunks);
+                .begin(id, name, size, compressed, sha256, blake3, chunks, hashes);
         }
         "dl-chunk" => {
             let Some(seq) = value.get("seq").and_then(Value::as_u64) else {

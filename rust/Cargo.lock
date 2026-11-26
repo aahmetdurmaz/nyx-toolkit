@@ -339,6 +339,8 @@ name = "c2-download"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "blake3",
+ "c2-noise",
  "serde_json",
  "sha2",
  "zstd",

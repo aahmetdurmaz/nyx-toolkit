@@ -494,6 +494,23 @@ fn download_stripes_across_nodes() {
     let (_, body) = http(beta.ui, "GET", "/api/downloads", "uisecret", None);
     checks.push(("helper-has-no-job", body.contains("\"downloads\":[]")));
 
+    // Every part was checked against its BLAKE3 on arrival, and the head
+    // verified the main hash of the reassembled file.
+    let (_, body) = http(alpha.ui, "GET", "/api/downloads", "uisecret", None);
+    let job = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|value| value["downloads"].get(0).cloned())
+        .unwrap_or(Value::Null);
+    checks.push((
+        "all-parts-verified",
+        job["chunksVerified"].as_u64() == job["chunksTotal"].as_u64()
+            && job["chunksTotal"].as_u64().unwrap_or(0) > 0,
+    ));
+    checks.push((
+        "main-hash-exposed",
+        job["blake3"].as_str().map(|value| value.len() == 64).unwrap_or(false),
+    ));
+
     agent.kill();
     let mut alpha = alpha;
     let mut beta = beta;

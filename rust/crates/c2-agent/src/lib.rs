@@ -1206,6 +1206,12 @@ pub async fn run(args: AgentArgs) {
         current_node: Mutex::new(current_node.clone()),
     });
 
+    tracing::debug!(
+        plans = node_plans.len(),
+        beacons = beacons.len(),
+        node = %current_node,
+        "mesh plans ready"
+    );
     let mut epoch = 0u64;
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     start_transport(&rt, &resolved, epoch, &mut handles);
