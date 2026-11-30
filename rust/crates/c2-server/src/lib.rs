@@ -21,7 +21,7 @@ pub mod ws;
 
 pub use c2_identity as session;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -115,6 +115,9 @@ pub struct AppState {
     pub http_port: AtomicU16,
     /// Live websocket attaches (poll agent -> ephemeral ws).
     pub attaches: Mutex<HashMap<String, attach::Entry>>,
+    /// Agents whose uninstall frame is queued: purge as soon as a poll
+    /// collects it, since the identity must stay valid until then.
+    pub uninstalling: Mutex<HashSet<String>>,
 }
 
 /// Durable file locations owned by the server.
@@ -193,6 +196,7 @@ impl AppState {
             poll_window: Mutex::new((0, 0)),
             http_port: AtomicU16::new(0),
             attaches: Mutex::new(HashMap::new()),
+            uninstalling: Mutex::new(HashSet::new()),
         }
     }
 
@@ -212,7 +216,9 @@ impl AppState {
     }
 
     /// Removes an agent from the fleet. A connected (or queued) agent also
-    /// receives the self-delete frame; the server forgets it either way.
+    /// receives the self-delete frame; the server forgets it once the frame
+    /// has gone out (a pull agent keeps its identity until then, otherwise it
+    /// could not authenticate the poll that carries the frame).
     pub fn uninstall_agent(self: &Arc<Self>, agent: &str) -> bool {
         let known = self.registry.get_agent(agent).is_some() || self.provision.get(agent).is_some();
         let connected = self.is_connected(agent);
@@ -223,11 +229,16 @@ impl AppState {
         if connected {
             self.send_to_agent(agent, &frame);
         }
-        self.sessions.revoke_agent(agent);
-        let identity_removed = self.identities.remove(agent);
-        tracing::info!(agent = %agent, identity = identity_removed, "agent uninstalled");
+        self.uninstalling
+            .lock()
+            .expect("uninstalling")
+            .insert(agent.to_string());
+        tracing::info!(agent = %agent, "agent uninstalled");
         let state = self.clone();
         let agent = agent.to_string();
+        // A live socket is delivered at once; a pull agent is purged as soon
+        // as its next poll picks the frame up (see `poll`). This fallback
+        // covers agents that never poll again.
         let delay = if connected { 5 } else { 45 };
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(delay)).await;
@@ -238,6 +249,12 @@ impl AppState {
 
     /// Drops every server-side record of an agent.
     pub fn purge_agent(&self, agent: &str) {
+        self.uninstalling
+            .lock()
+            .expect("uninstalling")
+            .remove(agent);
+        self.sessions.revoke_agent(agent);
+        self.identities.remove(agent);
         if let Err(error) = self.provision.remove(agent) {
             tracing::warn!(agent = %agent, error = %error, "provision record removal failed");
         }
@@ -544,6 +561,22 @@ async fn poll(
         tokio::time::sleep(Duration::from_millis(wait.min(settings.interval_ms()))).await;
     }
     let work = state.registry.collect_work(&agent);
+    // An uninstall frame just left: the identity can be revoked now that the
+    // agent has it in hand.
+    if !work.is_empty()
+        && state
+            .uninstalling
+            .lock()
+            .expect("uninstalling")
+            .contains(&agent)
+    {
+        let state = state.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            state.purge_agent(&agent);
+        });
+    }
     if !work.is_empty() {
         tracing::debug!(
             agent = %agent,
