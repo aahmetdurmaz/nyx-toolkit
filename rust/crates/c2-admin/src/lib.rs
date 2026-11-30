@@ -745,6 +745,15 @@ async fn run_once(args: &AdminArgs, command: &[String]) -> i32 {
         return error.exit;
     }
     let parsed = parse_command(&command.join(" "));
+    if is_destructive(&parsed) && !args.allow_destructive {
+        let error = CliError::new(
+            "destructive-not-allowed",
+            "destructive command requires --allow-destructive",
+            1,
+        );
+        envelope_error(&error);
+        return error.exit;
+    }
 
     let identity = args
         .identity
@@ -778,15 +787,41 @@ async fn run_once(args: &AdminArgs, command: &[String]) -> i32 {
         return error.exit;
     }
 
-    let request = 1u64;
-    let (frame, expected) = match &parsed {
-        Parsed::List => (json!({ "type": "admin-list", "request": request }), "admin-list-result"),
-        other => {
-            let error = CliError::new(
-                "unknown-command",
-                format!("one-shot mode does not support `{}` yet", summarize(other)),
-                2,
-            );
+    // Agent-targeted commands accept the same index/id forms as the console:
+    // fetch the list once and resolve before sending anything.
+    let mut request = 1u64;
+    let mut agents: Vec<AgentView> = Vec::new();
+    if needs_agents(&parsed) {
+        let frame = json!({ "type": "admin-list", "request": request });
+        if sink
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .is_err()
+        {
+            let error = CliError::new("connect-failed", "the admin connection closed", 4);
+            envelope_error(&error);
+            return error.exit;
+        }
+        match await_reply(&mut stream, request, "admin-list-result").await {
+            Ok(value) => {
+                agents = serde_json::from_value(
+                    value
+                        .get("agents")
+                        .cloned()
+                        .unwrap_or(Value::Array(Vec::new())),
+                )
+                .unwrap_or_default();
+            }
+            Err(error) => {
+                envelope_error(&error);
+                return error.exit;
+            }
+        }
+        request += 1;
+    }
+    let (frame, expected) = match frame_for(&parsed, &agents, request) {
+        Ok(pair) => pair,
+        Err(error) => {
             envelope_error(&error);
             return error.exit;
         }
@@ -810,6 +845,214 @@ async fn run_once(args: &AdminArgs, command: &[String]) -> i32 {
             error.exit
         }
     }
+}
+
+fn is_destructive(parsed: &Parsed) -> bool {
+    matches!(
+        parsed,
+        Parsed::Uninstall(_) | Parsed::Revoke(_) | Parsed::Provision { .. } | Parsed::Enroll { .. }
+    )
+}
+
+/// Commands whose target has to be resolved against the agent list first.
+fn needs_agents(parsed: &Parsed) -> bool {
+    matches!(
+        parsed,
+        Parsed::Run { .. }
+            | Parsed::Download { .. }
+            | Parsed::Config(_)
+            | Parsed::Revoke(_)
+            | Parsed::Uninstall(_)
+            | Parsed::Provision { .. }
+            | Parsed::Subscribe { .. }
+            | Parsed::Subscriptions(_)
+    )
+}
+
+fn resolve_target(agents: &[AgentView], target: &str) -> Result<String, CliError> {
+    resolve_agent(agents, target)
+        .map(|agent| agent.id)
+        .ok_or_else(|| CliError::new("unknown-agent", format!("no such agent: {target}"), 1))
+}
+
+/// Builds the admin frame for one parsed command and the reply type it expects.
+fn frame_for(
+    parsed: &Parsed,
+    agents: &[AgentView],
+    request: u64,
+) -> Result<(Value, &'static str), CliError> {
+    Ok(match parsed {
+        Parsed::List => (
+            json!({ "type": "admin-list", "request": request }),
+            "admin-list-result",
+        ),
+        Parsed::Run { target, cmd } => (
+            json!({
+                "type": "admin-run",
+                "agent": resolve_target(agents, target)?,
+                "cmd": cmd,
+                "request": request,
+            }),
+            "admin-run-result",
+        ),
+        Parsed::All { cmd } => (
+            json!({ "type": "admin-batch", "target": "all", "cmd": cmd, "request": request }),
+            "admin-batch-result",
+        ),
+        Parsed::Tag { tag, cmd } => (
+            json!({
+                "type": "admin-batch",
+                "target": "tag",
+                "tag": tag,
+                "cmd": cmd,
+                "request": request,
+            }),
+            "admin-batch-result",
+        ),
+        Parsed::Batch(batch) => (
+            json!({ "type": "admin-batch-summary", "batch": batch, "request": request }),
+            "admin-batch-summary-result",
+        ),
+        Parsed::Download { target, path, opts } => {
+            let mut frame = json!({
+                "type": "admin-download",
+                "agent": resolve_target(agents, target)?,
+                "path": path,
+                "request": request,
+            });
+            if let (Some(object), Value::Object(extra)) =
+                (frame.as_object_mut(), download_params(opts))
+            {
+                object.extend(extra);
+            }
+            (frame, "admin-download-result")
+        }
+        Parsed::Downloads => (
+            json!({ "type": "admin-downloads", "request": request }),
+            "admin-downloads-result",
+        ),
+        Parsed::DownloadStatus(id) => (
+            json!({ "type": "admin-download-status", "id": id, "request": request }),
+            "admin-download-status-result",
+        ),
+        Parsed::Provisioning => (
+            json!({ "type": "admin-provisioning", "request": request }),
+            "admin-provisioning-result",
+        ),
+        Parsed::Topics => (
+            json!({ "type": "admin-topics", "request": request }),
+            "admin-topics-result",
+        ),
+        Parsed::History { topic, limit } => (
+            json!({
+                "type": "admin-history",
+                "topic": topic,
+                "limit": limit,
+                "request": request,
+            }),
+            "admin-history-result",
+        ),
+        Parsed::Publish { topic, body } => {
+            let payload = if let Ok(value) = serde_json::from_str::<Value>(body) {
+                value
+            } else {
+                json!({ "cmd": body })
+            };
+            (
+                json!({
+                    "type": "admin-publish",
+                    "topic": topic,
+                    "payload": payload.to_string(),
+                    "request": request,
+                }),
+                "admin-publish-result",
+            )
+        }
+        Parsed::Config(target) => (
+            json!({
+                "type": "admin-agent-config",
+                "agent": resolve_target(agents, target)?,
+                "request": request,
+            }),
+            "admin-agent-config-result",
+        ),
+        Parsed::Sessions => (
+            json!({ "type": "admin-sessions", "request": request }),
+            "admin-sessions-result",
+        ),
+        Parsed::Uninstall(target) => (
+            json!({
+                "type": "admin-uninstall",
+                "agent": resolve_target(agents, target)?,
+                "request": request,
+            }),
+            "admin-uninstall-result",
+        ),
+        Parsed::Revoke(target) => (
+            json!({
+                "type": "admin-revoke",
+                "agent": resolve_target(agents, target)?,
+                "request": request,
+            }),
+            "admin-revoke-result",
+        ),
+        Parsed::Provision { target, transport } => {
+            let agent = if target == "all" {
+                "all".to_string()
+            } else {
+                resolve_target(agents, target)?
+            };
+            (
+                json!({
+                    "type": "admin-provision",
+                    "agent": agent,
+                    "transport": transport,
+                    "request": request,
+                }),
+                "admin-provision-result",
+            )
+        }
+        Parsed::Enroll { ttl, uses } => (
+            json!({ "type": "admin-enroll", "ttl": ttl, "uses": uses, "request": request }),
+            "admin-enroll-result",
+        ),
+        Parsed::Subscribe {
+            target,
+            topic,
+            remove,
+        } => (
+            json!({
+                "type": "admin-subscribe",
+                "agent": resolve_target(agents, target)?,
+                "topic": topic,
+                "remove": remove,
+                "request": request,
+            }),
+            "admin-subscribe-result",
+        ),
+        Parsed::Subscriptions(target) => (
+            json!({
+                "type": "admin-subscriptions",
+                "agent": resolve_target(agents, target)?,
+                "request": request,
+            }),
+            "admin-subscriptions-result",
+        ),
+        Parsed::Use(_) => {
+            return Err(CliError::new(
+                "interactive-only",
+                "attach/use needs the interactive console; run commands one by one instead",
+                2,
+            ))
+        }
+        other => {
+            return Err(CliError::new(
+                "unknown-command",
+                format!("unsupported command: {}", summarize(other)),
+                2,
+            ))
+        }
+    })
 }
 
 fn summarize(parsed: &Parsed) -> &'static str {

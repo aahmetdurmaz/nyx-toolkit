@@ -301,3 +301,47 @@ fn json_without_command_is_a_usage_error() {
     rig.agent.kill();
     rig.server.kill();
 }
+
+#[test]
+fn json_run_returns_a_task_id() {
+    let mut rig = rig();
+    let (code, value) = rig.json(&["--json"], &["run", "a1", "Write-Output ('JSON'+'RUN')"]);
+    assert_eq!(code, 0, "value: {value}");
+    assert_eq!(value["ok"], true);
+    assert!(value["data"]["task"].as_u64().is_some(), "no task id: {value}");
+    assert_eq!(value["data"]["agent"], "a1");
+    rig.agent.kill();
+    rig.server.kill();
+}
+
+#[test]
+fn json_unknown_agent_is_reported_before_sending() {
+    let mut rig = rig();
+    let (code, value) = rig.json(&["--json"], &["run", "ghost", "hostname"]);
+    assert_eq!(code, 1);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "unknown-agent");
+    rig.agent.kill();
+    rig.server.kill();
+}
+
+#[test]
+fn json_destructive_command_needs_the_flag() {
+    let mut rig = rig();
+    let (code, value) = rig.json(&["--json"], &["uninstall", "a1"]);
+    assert_eq!(code, 1);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "destructive-not-allowed");
+    rig.agent.kill();
+    rig.server.kill();
+}
+
+#[test]
+fn json_use_is_interactive_only() {
+    let mut rig = rig();
+    let (code, value) = rig.json(&["--json"], &["use", "a1"]);
+    assert_eq!(code, 2);
+    assert_eq!(value["code"], "interactive-only");
+    rig.agent.kill();
+    rig.server.kill();
+}
