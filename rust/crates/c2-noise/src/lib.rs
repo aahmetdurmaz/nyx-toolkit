@@ -1,13 +1,13 @@
-
-
-
-
-
-
-
-
-
-
+//! Noise XK between the agent (initiator) and the server (responder).
+//!
+//! The server's static public key is pinned in the agent, so a rogue server
+//! cannot answer a handshake. The agent's static key is transmitted inside
+//! the handshake and the server checks it against its identity table. All
+//! authentication is done by the DH operations of the pattern: there is no
+//! separate nonce or signature challenge, and the fresh ephemeral keys give
+//! replay resistance and forward secrecy.
+//!
+//! Every message on the wire is one length-prefixed frame (u32 BE).
 
 use std::fmt;
 use std::io;
@@ -20,16 +20,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const PATTERN: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const KEY_LEN: usize = 32;
-
+/// Largest frame we accept from the peer.
 pub const MAX_FRAME: usize = 64 * 1024;
-
+/// Both sides rekey their cipher states every this many messages.
 pub const REKEY_AFTER: u64 = 1024;
 
 #[derive(Debug)]
 pub enum NoiseError {
-    
+    /// The peer speaks a different version, campaign or pattern.
     Prologue,
-    
+    /// A handshake or transport message failed to authenticate.
     Rejected(&'static str),
     Io(String),
     Key(String),
@@ -56,13 +56,13 @@ impl From<io::Error> for NoiseError {
 
 impl From<snow::Error> for NoiseError {
     fn from(_error: snow::Error) -> Self {
-        
-        
+        // snow's error text is not helpful to an attacker and can include
+        // state details; keep it out of logs and the wire.
         Self::Rejected("handshake")
     }
 }
 
-
+/// Compares secrets without an early exit.
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -74,8 +74,8 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
-
-
+/// Version + campaign id. Both sides derive it from configuration, so a
+/// build pointed at another campaign cannot complete the handshake.
 pub fn prologue(campaign: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(24 + campaign.len());
     out.extend_from_slice(b"c2-noise");
@@ -125,7 +125,7 @@ impl StaticKeys {
 
 impl fmt::Debug for StaticKeys {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        
+        // Never let a private key into a log line.
         write!(out, "StaticKeys(pub={})", self.public_hex())
     }
 }
@@ -153,14 +153,14 @@ pub fn unhex(text: &str) -> Result<[u8; KEY_LEN], NoiseError> {
     Ok(out)
 }
 
-
-
-
-
-
-
-
-
+/// Where the long-lived static private key lives.
+///
+/// The file backend stores `private_hex:public_hex` with 0600 permissions.
+/// This is the weakest link in the model: anyone who can read the file can
+/// impersonate the agent until the identity is revoked. On Windows the same
+/// trait should be implemented over DPAPI (`CryptProtectData`) and on Linux
+/// over a TPM-backed key; the interface is deliberately narrow so that swap
+/// does not touch the handshake code.
 pub trait KeyStore: Send + Sync {
     fn load(&self) -> Result<Option<StaticKeys>, NoiseError>;
     fn store(&self, keys: &StaticKeys) -> Result<(), NoiseError>;
@@ -223,7 +223,7 @@ impl KeyStore for FileKeyStore {
     }
 }
 
-
+/// Agent side of XK. The remote static key is pinned, never learned.
 pub struct Initiator {
     state: HandshakeState,
 }
@@ -263,7 +263,7 @@ impl Initiator {
         self.state.is_handshake_finished()
     }
 
-    
+    /// The server's static key we actually completed the handshake with.
     pub fn remote_static(&self) -> Option<[u8; KEY_LEN]> {
         self.state
             .get_remote_static()
@@ -278,7 +278,7 @@ impl Initiator {
     }
 }
 
-
+/// Server side of XK.
 pub struct Responder {
     state: HandshakeState,
 }
@@ -298,7 +298,7 @@ impl Responder {
     pub fn read(&mut self, message: &[u8]) -> Result<Vec<u8>, NoiseError> {
         let mut buffer = vec![0u8; MAX_FRAME];
         let len = self.state.read_message(message, &mut buffer)?;
-        
+        // An oversized decrypted payload is a protocol violation.
         if len > MAX_FRAME {
             return Err(NoiseError::Rejected("frame-too-large"));
         }
@@ -317,7 +317,7 @@ impl Responder {
         self.state.is_handshake_finished()
     }
 
-    
+    /// Available once the initiator's `s` token has been processed (msg 3).
     pub fn remote_static(&self) -> Option<[u8; KEY_LEN]> {
         self.state
             .get_remote_static()
@@ -332,9 +332,9 @@ impl Responder {
     }
 }
 
-
-
-
+/// Post-handshake cipher states. Encryption is symmetric in pacing: both
+/// sides rekey their sending cipher every `REKEY_AFTER` messages and their
+/// receiving cipher at the same counts.
 pub struct Transport {
     state: TransportState,
     max_plain: usize,
@@ -345,9 +345,8 @@ impl Transport {
         if plain.len() > self.max_plain {
             return Err(NoiseError::Rejected("frame-too-large"));
         }
-        
-        if self.state.sending_nonce() > 0
-            && self.state.sending_nonce().is_multiple_of(REKEY_AFTER)
+        // Rekey before message number REKEY_AFTER + 1 on each direction.
+        if self.state.sending_nonce() > 0 && self.state.sending_nonce().is_multiple_of(REKEY_AFTER)
         {
             self.state.rekey_outgoing();
         }
@@ -389,7 +388,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-
+/// Reads one frame; `Ok(None)` when the peer closed cleanly.
 pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<Vec<u8>>, NoiseError> {
@@ -448,7 +447,8 @@ mod tests {
     #[test]
     fn round_trip_and_transport() {
         let (server, agent) = paired();
-        let (mut client, mut server_side) = handshake(&server, &agent, "thesis").expect("handshake");
+        let (mut client, mut server_side) =
+            handshake(&server, &agent, "thesis").expect("handshake");
         let frame = client.encrypt(b"hello").expect("encrypt");
         assert_ne!(frame, b"hello");
         let plain = server_side.decrypt(&frame).expect("decrypt");
@@ -462,12 +462,12 @@ mod tests {
         let (server, agent) = paired();
         let (rogue, _) = paired();
         let prologue = prologue("thesis");
-        
+        // The agent pins `rogue`, the real server answers.
         let mut initiator = Initiator::new(&rogue.public, &agent, &prologue).expect("init");
         let mut responder = Responder::new(&server, &prologue).expect("resp");
         let m1 = initiator.write(&[]).expect("m1");
-        
-        
+        // The first message is already keyed with `es`, so a responder that
+        // does not own the pinned static key rejects it immediately.
         assert!(responder.read(&m1).is_err());
     }
 
@@ -493,8 +493,8 @@ mod tests {
         let m3 = initiator.write(&[]).expect("m3");
         responder.read(&m3).expect("s m3");
 
-        
-        
+        // Replaying the captured third message into a fresh handshake fails:
+        // the responder's fresh ephemeral key changed the transcript.
         let mut second = Responder::new(&server, &prologue).expect("resp2");
         assert!(second.read(&m3).is_err());
     }
@@ -521,7 +521,8 @@ mod tests {
     #[test]
     fn rekey_keeps_both_sides_in_sync() {
         let (server, agent) = paired();
-        let (mut client, mut server_side) = handshake(&server, &agent, "thesis").expect("handshake");
+        let (mut client, mut server_side) =
+            handshake(&server, &agent, "thesis").expect("handshake");
         for index in 0..(REKEY_AFTER + 8) {
             let text = format!("client-{index}");
             let frame = client.encrypt(text.as_bytes()).expect("encrypt");
@@ -533,10 +534,7 @@ mod tests {
         for index in 0..(REKEY_AFTER + 8) {
             let text = format!("server-{index}");
             let frame = server_side.encrypt(text.as_bytes()).expect("encrypt");
-            assert_eq!(
-                client.decrypt(&frame).expect("decrypt"),
-                text.as_bytes()
-            );
+            assert_eq!(client.decrypt(&frame).expect("decrypt"), text.as_bytes());
         }
     }
 

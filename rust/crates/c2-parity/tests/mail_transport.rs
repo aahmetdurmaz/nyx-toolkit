@@ -1,5 +1,5 @@
-
-
+//! Mail transport end-to-end: the agent and the server only exchange SMTP
+//! mail and read their inboxes over IMAP.
 
 use std::fs;
 use std::io::{Read, Write};

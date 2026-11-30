@@ -1,18 +1,18 @@
-
+//! Time-ordered 64-bit ids.
 
 use std::time::Duration;
 
 use crate::session::now_ms;
 
-
-
+/// Time-ordered 64-bit ids: 41 bits of milliseconds, 10 bits of node, 12 bits
+/// of sequence. The node is random per process.
 pub struct Snowflake {
     node: u64,
     last_ms: u64,
     seq: u64,
 }
 
-
+/// 2024-01-01T00:00:00Z.
 const SNOWFLAKE_EPOCH: u64 = 1_704_067_200_000;
 
 impl Snowflake {

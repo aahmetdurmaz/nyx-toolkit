@@ -18,7 +18,3 @@ c2.toml
 c2-agent*.state
 *.redb
 *.key
-
-# fetched at build time (xterm 5.5.0, see build scripts)
-rust/crates/c2-server/ui/xterm.js
-rust/crates/c2-server/ui/xterm.css

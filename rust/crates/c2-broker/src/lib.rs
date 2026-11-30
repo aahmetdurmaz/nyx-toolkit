@@ -1,12 +1,13 @@
+//! Durable, Kafka-like message broker on top of SQLite.
+//!
+//! Topics are append-only sequences; every agent has its own cursor per
+//! subscribed topic. Publishing never depends on the agent being online: an
+//! agent that connects later receives everything published since its last
+//! ack (at least once, deduplicated by message id on the agent side).
+//!
+//! Tables live in the same database file the server already uses.
 
-
-
-
-
-
-
-
-
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-
+/// Kept per topic; older messages are pruned on publish.
 pub const DEFAULT_RETENTION: i64 = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +28,7 @@ pub struct Message {
 }
 
 impl Message {
-    
+    /// Frame sent to agents.
     pub fn to_frame(&self) -> Value {
         let payload: Value = serde_json::from_str(&self.payload).unwrap_or(Value::Null);
         serde_json::json!({
@@ -48,13 +49,17 @@ pub struct TopicInfo {
     pub subscribers: i64,
 }
 
-
+/// A message plus every agent's ack result.
 pub type HistoryRow = (Message, Vec<(String, Option<String>)>);
 
 pub struct Broker {
     path: PathBuf,
     retention: i64,
     lock: Mutex<()>,
+    /// Agents whose inbox was empty at the last check. A poll on a quiet
+    /// fleet then costs no SQLite round-trip; publish/ack/subscribe clear the
+    /// entry so nothing is ever missed.
+    empty: Mutex<HashSet<String>>,
 }
 
 fn now_ms() -> u64 {
@@ -77,6 +82,7 @@ impl Broker {
             path: path.to_path_buf(),
             retention: retention.max(1),
             lock: Mutex::new(()),
+            empty: Mutex::new(HashSet::new()),
         };
         broker
             .conn()?
@@ -110,12 +116,27 @@ impl Broker {
     }
 
     fn conn(&self) -> Result<Connection, String> {
-        Connection::open(&self.path)
-            .map_err(|error| format!("broker db {}: {error}", self.path.display()))
+        let conn = Connection::open(&self.path)
+            .map_err(|error| format!("broker db {}: {error}", self.path.display()))?;
+        // WAL keeps a burst of first-contact writes from serialising on the
+        // rollback journal's fsyncs; NORMAL is safe with WAL, and the busy
+        // timeout turns lock contention into a short wait instead of an error.
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        );
+        Ok(conn)
     }
 
-    
-    
+    fn forget(&self, agent: &str) {
+        if let Ok(mut set) = self.empty.lock() {
+            set.remove(agent);
+        }
+    }
+
+    /// Registers the agent and its default subscriptions: everything
+    /// broadcast plus a private topic for direct messages.
     pub fn ensure_agent(&self, agent: &str) -> Result<(), String> {
         let conn = self.conn()?;
         for topic in ["broadcast", &format!("agent:{agent}")] {
@@ -125,6 +146,7 @@ impl Broker {
             )
             .map_err(|error| error.to_string())?;
         }
+        self.forget(agent);
         Ok(())
     }
 
@@ -135,6 +157,7 @@ impl Broker {
                 params![agent, topic],
             )
             .map_err(|error| error.to_string())?;
+        self.forget(agent);
         Ok(())
     }
 
@@ -163,8 +186,8 @@ impl Broker {
             .unwrap_or_default()
     }
 
-    
-    
+    /// Appends a message to a topic. Returns the stored message and the list
+    /// of agents that should be woken up for delivery.
     pub fn publish(&self, topic: &str, payload: &str) -> Result<(Message, Vec<String>), String> {
         let _guard = self.lock.lock().expect("broker lock");
         let conn = self.conn()?;
@@ -201,6 +224,9 @@ impl Broker {
         )
         .map_err(|error| error.to_string())?;
         let subscribers = self.subscribers_with(&conn, topic);
+        for subscriber in &subscribers {
+            self.forget(subscriber);
+        }
         Ok((message, subscribers))
     }
 
@@ -223,7 +249,7 @@ impl Broker {
         }
     }
 
-    
+    /// Messages this agent has not acknowledged yet, oldest first.
     pub fn pending(&self, agent: &str, limit: usize) -> Vec<Message> {
         let Ok(conn) = self.conn() else {
             return Vec::new();
@@ -252,7 +278,35 @@ impl Broker {
             .unwrap_or_default()
     }
 
-    
+    /// Same as [`pending`], but an inbox known to be empty skips SQLite.
+    /// Idle poll traffic is the hot path; publishes and acks clear the cache.
+    pub fn pending_fast(&self, agent: &str, limit: usize) -> Vec<Message> {
+        if self
+            .empty
+            .lock()
+            .map(|set| set.contains(agent))
+            .unwrap_or(false)
+        {
+            return Vec::new();
+        }
+        let rows = self.pending(agent, limit);
+        if rows.is_empty() {
+            if let Ok(mut set) = self.empty.lock() {
+                set.insert(agent.to_string());
+            }
+        }
+        rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cached_empty(&self, agent: &str) -> bool {
+        self.empty
+            .lock()
+            .map(|set| set.contains(agent))
+            .unwrap_or(false)
+    }
+
+    /// Records the agent's result and advances its cursor for the topic.
     pub fn ack(
         &self,
         agent: &str,
@@ -285,6 +339,7 @@ impl Broker {
             params![agent, topic, seq],
         )
         .map_err(|error| error.to_string())?;
+        self.forget(agent);
         Ok(())
     }
 
@@ -312,7 +367,7 @@ impl Broker {
             .unwrap_or_default()
     }
 
-    
+    /// Newest messages of a topic with every agent's ack result.
     pub fn history(&self, topic: &str, limit: usize) -> Vec<HistoryRow> {
         let Ok(conn) = self.conn() else {
             return Vec::new();
@@ -372,6 +427,19 @@ mod tests {
     }
 
     #[test]
+    fn empty_cache_skips_sql_and_publish_invalidates_it() {
+        let path = temp_db();
+        let broker = Broker::open(&path).expect("open");
+        broker.subscribe("a1", "ops").expect("subscribe");
+        assert!(broker.pending_fast("a1", 16).is_empty());
+        assert!(broker.is_cached_empty("a1"));
+        broker.publish("ops", "{}").expect("publish");
+        assert!(!broker.is_cached_empty("a1"));
+        assert_eq!(broker.pending_fast("a1", 16).len(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn messages_wait_for_an_offline_agent() {
         let path = temp_db();
         let broker = Broker::open(&path).expect("open");
@@ -382,7 +450,7 @@ mod tests {
         assert_eq!(message.seq, 1);
         assert_eq!(subscribers, vec!["a1".to_string()]);
 
-        
+        // the agent was "offline": nothing acked yet
         let pending = broker.pending("a1", 10);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].payload, "{\"cmd\":\"whoami\"}");

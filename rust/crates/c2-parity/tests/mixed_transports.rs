@@ -1,6 +1,6 @@
-
-
-
+//! One server, every transport: websocket, http poll, dns and mail agents
+//! connect to the same daemon and all of them can run commands and upload
+//! files.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -97,7 +97,6 @@ impl Proc {
     }
 }
 
-
 fn noise_pubkey(text: &str) -> Option<String> {
     let rest = text.split("noise public key: ").nth(1)?;
     let key: String = rest
@@ -151,8 +150,8 @@ fn one_server_serves_every_transport() {
     let imap = format!("imap://127.0.0.1:{}", mail_ports.1);
     let pop = format!("pop://127.0.0.1:{}", mail_ports.2);
 
-    
-    
+    // One fixed server command: ws + poll on the TCP port, dns on the UDP
+    // port, mail through the mailbox.
     let mut server = Proc::spawn({
         let mut command = bin_command("server");
         command.args([
@@ -285,8 +284,8 @@ fn one_server_serves_every_transport() {
     while Instant::now() < deadline {
         admin.send("list");
         let text = admin.text();
-        
-        
+        // The provisioning table also names the agents; only the newest list
+        // table (after its "#  id" header) proves they actually connected.
         let latest = text.rsplit("#  id").next().unwrap_or("");
         if latest.contains("online")
             && ["ws1", "poll1", "dns1", "mail1", "pop1"]
@@ -378,9 +377,9 @@ fn one_server_serves_every_transport() {
     }
     checks.push(("every-transport-downloaded", downloaded == 5));
 
-    
-    
-    
+    // Default job parameters, incompressible payload: the agent itself must
+    // clamp the chunk size for dns so the frame stays inside the server's
+    // reassembly budget.
     let mut seed: u32 = 0x1234_5678;
     let random: Vec<u8> = (0..8192u32)
         .map(|_| {

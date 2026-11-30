@@ -1,5 +1,5 @@
-
-
+//! Message broker end to end: a message published while the agent is offline
+//! is delivered when it comes back, and everything survives a server restart.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -109,7 +109,6 @@ fn http(port: u16, method: &str, path: &str, token: &str, body: Option<&str>) ->
         text.split("\r\n\r\n").nth(1).unwrap_or("").to_string(),
     )
 }
-
 
 fn noise_pubkey(text: &str) -> Option<String> {
     let rest = text.split("noise public key: ").nth(1)?;
@@ -236,7 +235,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
 
     let mut checks: Vec<(&str, bool)> = Vec::new();
 
-    
+    // ---- first server life: nobody is online yet ----
     let mut server = start_server(&dir, &keys_path);
 
     let (status, _) = http(
@@ -260,7 +259,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
         status == 200 && body.contains("\"seq\":1"),
     ));
 
-    
+    // ---- the agent finally comes online ----
     let mut agent = spawn_agent(
         server.gateway,
         &dir.join("agent.state"),
@@ -321,7 +320,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     let (_, before) = http(server.ui, "GET", "/api/topics", "uisecret", None);
     checks.push(("topic-listed", before.contains("\"topic\":\"ops\"")));
 
-    
+    // ---- restart the server: topics and cursors live in sqlite ----
     agent.kill();
     server.proc.kill();
     let mut server = start_server(&dir, &keys_path);
@@ -353,7 +352,7 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     });
     checks.push(("delivered-after-restart", delivered_after));
 
-    
+    // seq 1 was acked before the restart and must not run a second time
     let duplicated = wait_for(Duration::from_secs(4), || {
         let (_, body) = http(
             server.ui,
@@ -366,8 +365,8 @@ fn broker_delivers_to_offline_agents_and_survives_restarts() {
     });
     checks.push(("no-redelivery-after-ack", !duplicated));
 
-    
-    
+    // ---- the same flow over the dns channel: the agent is put on dns, then
+    // goes offline, a message is published, and it must arrive on reconnect ----
     let (status, _) = http(
         server.ui,
         "POST",

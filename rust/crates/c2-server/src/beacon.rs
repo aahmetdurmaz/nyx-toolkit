@@ -1,12 +1,12 @@
-
-
-
-
-
-
-
-
-
+//! Tiny UDP health ping for agents with no working channel.
+//!
+//! The packet is deliberately not a protocol: four magic bytes, the opaque
+//! routing label and one sealed timestamp. Keeping it small matters — this
+//! is the only traffic a quiet agent produces.
+//!
+//! ```text
+//!   "C2B1" | label (16 hex) | XChaCha20-Poly1305(millis, fresh nonce)
+//! ```
 
 use std::sync::Arc;
 
@@ -14,8 +14,8 @@ use tokio::net::UdpSocket;
 
 use crate::AppState;
 
-
-
+/// Beacons older than this are ignored, so a captured packet cannot keep a
+/// dead agent "online" forever.
 pub const MAX_AGE_MS: u64 = 5 * 60 * 1000;
 
 pub async fn start(state: Arc<AppState>, bind: &str, port: u16) -> std::io::Result<u16> {
@@ -37,7 +37,7 @@ pub async fn start(state: Arc<AppState>, bind: &str, port: u16) -> std::io::Resu
                 continue;
             }
             let packet = &buffer[..size];
-            
+            // No header to look at: try the keys of the agents we know.
             let routes: Vec<_> = match state.dns_routes.lock() {
                 Ok(routes) => routes.values().cloned().collect(),
                 Err(_) => continue,
@@ -61,8 +61,8 @@ pub async fn start(state: Arc<AppState>, bind: &str, port: u16) -> std::io::Resu
                 continue;
             }
             if state.registry.get_agent(&route.agent).is_none() {
-                
-                
+                // First contact after a restart: bring the row back with the
+                // transport the server has stored for it.
                 let transport = state
                     .provision
                     .get(&route.agent)

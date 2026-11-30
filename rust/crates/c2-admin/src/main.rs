@@ -1,4 +1,4 @@
-
+//! `c2-admin`: SSH-key authenticated operator console.
 
 use clap::Parser;
 

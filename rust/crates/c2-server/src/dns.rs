@@ -1,13 +1,13 @@
-
-
-
-
-
-
-
-
-
-
+//! DNS TXT tunnel ingress.
+//!
+//! Two layers keep this channel from revealing the agent:
+//!
+//! * the wire carries an opaque, randomly generated routing label instead of
+//!   the agent id, and the suffix is configurable;
+//! * every frame (task, result, control, hello) is sealed with that agent's
+//!   transport key — XChaCha20-Poly1305 with a fresh nonce — before it is
+//!   split into base32 chunks. An on-path observer sees random-looking
+//!   labels and ciphertext, nothing else.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -156,7 +156,7 @@ fn accept_fragment(
                 return;
             }
         },
-        
+        // Direct-mode agents (no provisioning) still speak plain frames.
         None => (fragment.agent.clone(), sealed),
     };
     if let Ok(value) = serde_json::from_slice::<Value>(&payload) {

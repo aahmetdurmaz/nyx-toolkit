@@ -1,7 +1,7 @@
-
-
-
-
+//! Wire protocol shared by server and agent.
+//!
+//! Mirrors `agent/protocol.js`: the message type constants and the validation
+//! rules that guard every frame the server accepts.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
@@ -26,9 +26,9 @@ pub mod msg {
     pub const RECONFIGURE: &str = "reconfigure";
     pub const MSG: &str = "msg";
     pub const ACK: &str = "ack";
-    
+    /// Remove the agent from this host and exit.
     pub const UNINSTALL: &str = "uninstall";
-    
+    /// Operator changed the offline beacon mode.
     pub const BEACON: &str = "beacon";
 
     pub const ALL: &[&str] = &[
@@ -89,8 +89,8 @@ fn is_base64(text: &str) -> bool {
             .unwrap_or(false)
 }
 
-
-
+/// Validates a decoded JSON message. The error strings are part of the wire
+/// contract with the Node implementation and its tests.
 pub fn validate(value: &Value) -> Result<(), ValidationError> {
     let object = value.as_object().ok_or(ValidationError("not-object"))?;
     let kind = object
@@ -186,8 +186,8 @@ pub fn b64_encode(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
 }
 
-
-
+/// Application-layer AEAD for transports that are not covered by the Noise
+/// channel (DNS names/answers, mail bodies). `nonce(24) || ciphertext`.
 pub mod seal {
     use chacha20poly1305::aead::{Aead, KeyInit};
     use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
@@ -215,7 +215,7 @@ pub mod seal {
         out
     }
 
-    
+    /// Encrypts with a fresh random nonce; the nonce travels with the frame.
     pub fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
         let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
         let mut nonce = [0u8; NONCE];
@@ -227,8 +227,8 @@ pub mod seal {
                 out.append(&mut sealed);
                 out
             }
-            
-            
+            // Encryption only fails on absurd sizes; callers treat an empty
+            // frame as a dropped packet.
             Err(_) => Vec::new(),
         }
     }
@@ -243,17 +243,17 @@ pub mod seal {
     }
 }
 
-
-
-
-
-
-
+/// The offline health ping.
+///
+/// Deliberately pattern-free: a single AEAD blob of random-looking bytes
+/// with a random length. There is no magic header and no fixed size; the
+/// server finds the key by trial-opening with the agents it knows, so the
+/// datagram cannot be fingerprinted by content or length.
 pub mod beacon {
     pub const LABEL: usize = 16;
-    
+    /// Smallest possible datagram: nonce + tag + label + timestamp.
     pub const MIN: usize = 24 + 16 + LABEL + 8;
-    
+    /// Padding is uniform in `0..=MAX_PADDING`.
     pub const MAX_PADDING: usize = 48;
     pub const MAX: usize = MIN + MAX_PADDING;
 
@@ -263,13 +263,17 @@ pub mod beacon {
         label_bytes.resize(LABEL, b'0');
         plain.extend_from_slice(&label_bytes[..LABEL]);
         plain.extend_from_slice(&millis.to_be_bytes());
-        let mut pad = vec![0u8; rand_core::RngCore::next_u32(&mut rand_core::OsRng) as usize % (MAX_PADDING + 1)];
+        let mut pad = vec![
+            0u8;
+            rand_core::RngCore::next_u32(&mut rand_core::OsRng) as usize
+                % (MAX_PADDING + 1)
+        ];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut pad);
         plain.extend_from_slice(&pad);
         super::seal::seal(key, &plain)
     }
 
-    
+    /// Opens a datagram with one key and returns (label, timestamp).
     pub fn open(key: &[u8; 32], packet: &[u8]) -> Option<(String, u64)> {
         if packet.len() < MIN || packet.len() > MAX {
             return None;
@@ -423,9 +427,9 @@ mod tests {
 
     #[test]
     fn base64_helpers_round_trip() {
-        let encoded = b64_encode(b"hello");
+        let encoded = b64_encode(b"merhaba");
         assert!(is_base64(&encoded));
-        assert_eq!(b64_decode(&encoded).unwrap(), b"hello");
+        assert_eq!(b64_decode(&encoded).unwrap(), b"merhaba");
         assert_eq!(b64_decode("!!"), None);
     }
 }

@@ -1,4 +1,4 @@
-
+//! DNS tunnel end-to-end: agent talks to the server only over UDP/TXT.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -236,8 +236,8 @@ fn dns_tunnel_carries_tasks_and_results() {
     }
     checks.push(("dns-result", result_ok));
 
-    
-    
+    // DNS exfiltration: the file is compressed on the agent and shipped in
+    // small chunks, then reassembled by the server.
     let payload = "DNS-DOWNLOAD-MARKER-42\n".repeat(48);
     let payload_path = dir.join("dns-payload.txt");
     fs::write(&payload_path, payload.as_bytes()).expect("write payload");

@@ -1,6 +1,6 @@
-
-
-
+//! Remote operator console. Authenticates to `/admin` with an SSH key:
+//! the server sends a nonce, the admin signs it with ed25519 and the server
+//! checks the key against its authorized list.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -22,12 +22,27 @@ use tokio_tungstenite::tungstenite::Message;
 
 #[derive(clap::Args)]
 pub struct AdminArgs {
-    
+    /// Sunucu adresi, ör. ws://127.0.0.1:8080
     #[arg(long)]
     server: String,
-    
+    /// OpenSSH özel anahtarı (varsayılan: ~/.ssh/id_ed25519)
     #[arg(long)]
     identity: Option<PathBuf>,
+    /// Tek komut çalıştır, stdout'a tek bir JSON zarfı yaz ve çık.
+    #[arg(long)]
+    json: bool,
+    /// Yıkıcı komutlara (uninstall, revoke, provision, enroll) izin ver.
+    #[arg(long = "allow-destructive")]
+    allow_destructive: bool,
+    /// Tek-atım modunda görev/batch bitene kadar bekle.
+    #[arg(long)]
+    wait: bool,
+    /// Bekleme bütçesi, saniye (varsayılan 300).
+    #[arg(long, default_value_t = 300)]
+    timeout: u64,
+    /// Çalıştırılacak komut, ör. `run a1 hostname`. Bayraklar komuttan önce gelir.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,8 +247,8 @@ fn write_out(bytes: &[u8]) {
 
 fn enter_session_screen(is_tty: bool) {
     if is_tty {
-        
-        
+        // Draw the remote shell on its own screen so its redraws cannot
+        // corrupt the local console.
         write_out(b"[?1049h[2J[H");
     }
 }
@@ -244,8 +259,8 @@ fn leave_session_screen(is_tty: bool) {
     }
 }
 
-
-
+/// Lines starting with these are operator commands even while attached in
+/// line mode; everything else is a command for the agent.
 const ADMIN_COMMANDS: [&str; 20] = [
     "list",
     "use",
@@ -555,7 +570,7 @@ fn show_help() {
         b"commands: list | use <n> | run <n> \"<cmd>\" | all \"<cmd>\" | tag <tag> \"<cmd>\" | batch <id>\n\
           download <n> <path> [chunk=4096 interval=100 window=0 level=19 block=262144 delay=200]\n\
           downloads | download-status <id>\n\
-          provision <n|id> <ws|poll|dns|mail-imap|mail-pop> | provisioning | config <n|id>
+          provision <n|id|all> <ws|poll|dns|mail-imap|mail-pop> | provisioning | config <n|id>
           enroll [ttl_secs] [uses] | sessions | revoke <n|id> | uninstall <n|id>\n\
           pub <topic> <cmd|json> | topics | history <topic> [n] | sub <n|id> <topic> | unsub <n|id> <topic> | subs <n|id>\n\
 directives: .help .exit .reset <n>\n",
@@ -573,11 +588,11 @@ fn signing_key(path: &std::path::Path) -> Result<(ed25519_dalek::SigningKey, Str
     let private = PrivateKey::read_openssh_file(path)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     if private.is_encrypted() {
-        return Err("encrypted SSH keys are not supported (use an unencrypted key)".to_string());
+        return Err("şifreli SSH anahtarı desteklenmiyor (şifresiz anahtar kullanın)".to_string());
     }
     let seed = match private.key_data() {
         KeypairData::Ed25519(pair) => pair.private.to_bytes(),
-        _ => return Err("only ed25519 SSH keys are supported".to_string()),
+        _ => return Err("yalnızca ed25519 SSH anahtarı destekleniyor".to_string()),
     };
     let public = private
         .public_key()
@@ -603,18 +618,18 @@ async fn authenticate(
 ) -> Result<(), String> {
     let challenge = tokio::time::timeout(Duration::from_secs(10), stream.next())
         .await
-        .map_err(|_| "the server did not send a challenge".to_string())?
-        .ok_or_else(|| "connection closed".to_string())?
+        .map_err(|_| "sunucu challenge göndermedi".to_string())?
+        .ok_or_else(|| "bağlantı kapandı".to_string())?
         .map_err(|error| error.to_string())?;
     let Message::Text(text) = challenge else {
-        return Err("unexpected response".to_string());
+        return Err("beklenmeyen yanıt".to_string());
     };
     let value: Value = serde_json::from_str(text.as_str()).map_err(|error| error.to_string())?;
     let nonce = value
         .get("nonce")
         .and_then(Value::as_str)
         .and_then(|text| STANDARD.decode(text).ok())
-        .ok_or_else(|| "missing challenge".to_string())?;
+        .ok_or_else(|| "challenge eksik".to_string())?;
     let signature = STANDARD.encode(signing.sign(&nonce).to_bytes());
     let auth = json!({
         "type": "admin-auth",
@@ -627,20 +642,589 @@ async fn authenticate(
 
     let reply = tokio::time::timeout(Duration::from_secs(10), stream.next())
         .await
-        .map_err(|_| "no authentication response".to_string())?
-        .ok_or_else(|| "connection closed".to_string())?
+        .map_err(|_| "kimlik doğrulama yanıtı gelmedi".to_string())?
+        .ok_or_else(|| "bağlantı kapandı".to_string())?
         .map_err(|error| error.to_string())?;
     let Message::Text(text) = reply else {
-        return Err("unexpected response".to_string());
+        return Err("beklenmeyen yanıt".to_string());
     };
     let value: Value = serde_json::from_str(text.as_str()).map_err(|error| error.to_string())?;
     match value.get("type").and_then(Value::as_str) {
         Some("admin-auth-ok") => Ok(()),
-        _ => Err("SSH key is not authorized".to_string()),
+        _ => Err("SSH anahtarı yetkili değil".to_string()),
+    }
+}
+
+type AdminSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// One-shot failure with a machine code and the process exit status it maps to.
+struct CliError {
+    code: &'static str,
+    message: String,
+    exit: i32,
+}
+
+impl CliError {
+    fn new(code: &'static str, message: impl Into<String>, exit: i32) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            exit,
+        }
+    }
+}
+
+/// Prints exactly one JSON envelope on stdout.
+fn emit(value: &Value) {
+    match serde_json::to_string(value) {
+        Ok(text) => println!("{text}"),
+        Err(_) => println!(r#"{{"ok":false,"error":"serialize","code":"server-error"}}"#),
+    }
+}
+
+fn envelope_error(error: &CliError) {
+    emit(&json!({ "ok": false, "error": error.message, "code": error.code }));
+}
+
+/// The server reply without the transport fields the agent does not need.
+fn payload(mut value: Value) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        object.remove("type");
+        object.remove("request");
+    }
+    value
+}
+
+async fn await_reply(
+    stream: &mut futures_util::stream::SplitStream<AdminSocket>,
+    request: u64,
+    expected: &str,
+) -> Result<Value, CliError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let next = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .map_err(|_| CliError::new("timeout", "the server did not answer", 3))?;
+        let Some(Ok(Message::Text(text))) = next else {
+            return Err(CliError::new(
+                "connect-failed",
+                "the admin connection closed",
+                4,
+            ));
+        };
+        let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
+            continue;
+        };
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "admin-error" {
+            let message = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("server error")
+                .to_string();
+            return Err(CliError::new("server-error", message, 1));
+        }
+        let matches_request = value.get("request").and_then(Value::as_u64) == Some(request);
+        if matches_request && kind == expected {
+            return Ok(value);
+        }
+    }
+}
+
+/// Runs one command against the admin channel and prints a single JSON
+/// envelope. Used by `--json`; the interactive console never sees this path.
+async fn run_once(args: &AdminArgs, command: &[String]) -> i32 {
+    if command.is_empty() {
+        let error = CliError::new(
+            "usage",
+            "no command given; pass one, e.g. `list` or `run a1 hostname`",
+            2,
+        );
+        envelope_error(&error);
+        return error.exit;
+    }
+    let parsed = parse_command(&command.join(" "));
+    if is_destructive(&parsed) && !args.allow_destructive {
+        let error = CliError::new(
+            "destructive-not-allowed",
+            "destructive command requires --allow-destructive",
+            1,
+        );
+        envelope_error(&error);
+        return error.exit;
+    }
+
+    let identity = args
+        .identity
+        .clone()
+        .or_else(default_identity)
+        .unwrap_or_else(|| PathBuf::from("id_ed25519"));
+    let (signing, public_key) = match signing_key(&identity) {
+        Ok(pair) => pair,
+        Err(message) => {
+            let error = CliError::new("auth-failed", message, 4);
+            envelope_error(&error);
+            return error.exit;
+        }
+    };
+    let url = format!(
+        "{}/admin",
+        args.server.trim_end_matches('/').replace("http", "ws")
+    );
+    let socket = match tokio_tungstenite::connect_async(url.as_str()).await {
+        Ok((socket, _)) => socket,
+        Err(error) => {
+            let error = CliError::new("connect-failed", error.to_string(), 4);
+            envelope_error(&error);
+            return error.exit;
+        }
+    };
+    let (mut sink, mut stream) = socket.split();
+    if let Err(message) = authenticate(&mut stream, &mut sink, &signing, &public_key).await {
+        let error = CliError::new("auth-failed", message, 4);
+        envelope_error(&error);
+        return error.exit;
+    }
+
+    // Agent-targeted commands accept the same index/id forms as the console:
+    // fetch the list once and resolve before sending anything.
+    let mut request = 1u64;
+    let mut agents: Vec<AgentView> = Vec::new();
+    if needs_agents(&parsed) {
+        let frame = json!({ "type": "admin-list", "request": request });
+        if sink
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .is_err()
+        {
+            let error = CliError::new("connect-failed", "the admin connection closed", 4);
+            envelope_error(&error);
+            return error.exit;
+        }
+        match await_reply(&mut stream, request, "admin-list-result").await {
+            Ok(value) => {
+                agents = serde_json::from_value(
+                    value
+                        .get("agents")
+                        .cloned()
+                        .unwrap_or(Value::Array(Vec::new())),
+                )
+                .unwrap_or_default();
+            }
+            Err(error) => {
+                envelope_error(&error);
+                return error.exit;
+            }
+        }
+        request += 1;
+    }
+    let (frame, expected) = match frame_for(&parsed, &agents, request) {
+        Ok(pair) => pair,
+        Err(error) => {
+            envelope_error(&error);
+            return error.exit;
+        }
+    };
+    if sink
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .is_err()
+    {
+        let error = CliError::new("connect-failed", "the admin connection closed", 4);
+        envelope_error(&error);
+        return error.exit;
+    }
+    match await_reply(&mut stream, request, expected).await {
+        Ok(value) => {
+            let mut envelope = payload(value);
+            if args.wait {
+                let deadline =
+                    tokio::time::Instant::now() + Duration::from_secs(args.timeout.max(1));
+                let wait_request = request + 1;
+                match &parsed {
+                    Parsed::Run { .. } => {
+                        let Some(task) = envelope.get("task").and_then(Value::as_u64) else {
+                            let error = CliError::new("server-error", "no task id in the reply", 1);
+                            envelope_error(&error);
+                            return error.exit;
+                        };
+                        match await_task(&mut sink, &mut stream, task, wait_request, deadline).await
+                        {
+                            Ok(result) => envelope["result"] = payload(result),
+                            Err(error) => {
+                                envelope_error(&error);
+                                return error.exit;
+                            }
+                        }
+                    }
+                    Parsed::All { .. } | Parsed::Tag { .. } => {
+                        let rows = match envelope.get("batch").and_then(Value::as_u64) {
+                            Some(batch) => {
+                                match await_batch(
+                                    &mut sink,
+                                    &mut stream,
+                                    batch,
+                                    wait_request,
+                                    deadline,
+                                )
+                                .await
+                                {
+                                    Ok(value) => value
+                                        .get("rows")
+                                        .cloned()
+                                        .unwrap_or(Value::Array(Vec::new())),
+                                    Err(error) => {
+                                        envelope_error(&error);
+                                        return error.exit;
+                                    }
+                                }
+                            }
+                            // Nothing matched: an empty batch is already done.
+                            None => Value::Array(Vec::new()),
+                        };
+                        envelope["rows"] = rows;
+                    }
+                    _ => {}
+                }
+            }
+            emit(&json!({ "ok": true, "data": envelope }));
+            0
+        }
+        Err(error) => {
+            envelope_error(&error);
+            error.exit
+        }
+    }
+}
+
+fn is_destructive(parsed: &Parsed) -> bool {
+    matches!(
+        parsed,
+        Parsed::Uninstall(_) | Parsed::Revoke(_) | Parsed::Provision { .. } | Parsed::Enroll { .. }
+    )
+}
+
+/// Commands whose target has to be resolved against the agent list first.
+fn needs_agents(parsed: &Parsed) -> bool {
+    matches!(
+        parsed,
+        Parsed::Run { .. }
+            | Parsed::Download { .. }
+            | Parsed::Config(_)
+            | Parsed::Revoke(_)
+            | Parsed::Uninstall(_)
+            | Parsed::Provision { .. }
+            | Parsed::Subscribe { .. }
+            | Parsed::Subscriptions(_)
+    )
+}
+
+fn resolve_target(agents: &[AgentView], target: &str) -> Result<String, CliError> {
+    resolve_agent(agents, target)
+        .map(|agent| agent.id)
+        .ok_or_else(|| CliError::new("unknown-agent", format!("no such agent: {target}"), 1))
+}
+
+/// Builds the admin frame for one parsed command and the reply type it expects.
+fn frame_for(
+    parsed: &Parsed,
+    agents: &[AgentView],
+    request: u64,
+) -> Result<(Value, &'static str), CliError> {
+    Ok(match parsed {
+        Parsed::List => (
+            json!({ "type": "admin-list", "request": request }),
+            "admin-list-result",
+        ),
+        Parsed::Run { target, cmd } => (
+            json!({
+                "type": "admin-run",
+                "agent": resolve_target(agents, target)?,
+                "cmd": cmd,
+                "request": request,
+            }),
+            "admin-run-result",
+        ),
+        Parsed::All { cmd } => (
+            json!({ "type": "admin-batch", "target": "all", "cmd": cmd, "request": request }),
+            "admin-batch-result",
+        ),
+        Parsed::Tag { tag, cmd } => (
+            json!({
+                "type": "admin-batch",
+                "target": "tag",
+                "tag": tag,
+                "cmd": cmd,
+                "request": request,
+            }),
+            "admin-batch-result",
+        ),
+        Parsed::Batch(batch) => (
+            json!({ "type": "admin-batch-summary", "batch": batch, "request": request }),
+            "admin-batch-summary-result",
+        ),
+        Parsed::Download { target, path, opts } => {
+            let mut frame = json!({
+                "type": "admin-download",
+                "agent": resolve_target(agents, target)?,
+                "path": path,
+                "request": request,
+            });
+            if let (Some(object), Value::Object(extra)) =
+                (frame.as_object_mut(), download_params(opts))
+            {
+                object.extend(extra);
+            }
+            (frame, "admin-download-result")
+        }
+        Parsed::Downloads => (
+            json!({ "type": "admin-downloads", "request": request }),
+            "admin-downloads-result",
+        ),
+        Parsed::DownloadStatus(id) => (
+            json!({ "type": "admin-download-status", "id": id, "request": request }),
+            "admin-download-status-result",
+        ),
+        Parsed::Provisioning => (
+            json!({ "type": "admin-provisioning", "request": request }),
+            "admin-provisioning-result",
+        ),
+        Parsed::Topics => (
+            json!({ "type": "admin-topics", "request": request }),
+            "admin-topics-result",
+        ),
+        Parsed::History { topic, limit } => (
+            json!({
+                "type": "admin-history",
+                "topic": topic,
+                "limit": limit,
+                "request": request,
+            }),
+            "admin-history-result",
+        ),
+        Parsed::Publish { topic, body } => {
+            let payload = if let Ok(value) = serde_json::from_str::<Value>(body) {
+                value
+            } else {
+                json!({ "cmd": body })
+            };
+            (
+                json!({
+                    "type": "admin-publish",
+                    "topic": topic,
+                    "payload": payload.to_string(),
+                    "request": request,
+                }),
+                "admin-publish-result",
+            )
+        }
+        Parsed::Config(target) => (
+            json!({
+                "type": "admin-agent-config",
+                "agent": resolve_target(agents, target)?,
+                "request": request,
+            }),
+            "admin-agent-config-result",
+        ),
+        Parsed::Sessions => (
+            json!({ "type": "admin-sessions", "request": request }),
+            "admin-sessions-result",
+        ),
+        Parsed::Uninstall(target) => (
+            json!({
+                "type": "admin-uninstall",
+                "agent": resolve_target(agents, target)?,
+                "request": request,
+            }),
+            "admin-uninstall-result",
+        ),
+        Parsed::Revoke(target) => (
+            json!({
+                "type": "admin-revoke",
+                "agent": resolve_target(agents, target)?,
+                "request": request,
+            }),
+            "admin-revoke-result",
+        ),
+        Parsed::Provision { target, transport } => {
+            let agent = if target == "all" {
+                "all".to_string()
+            } else {
+                resolve_target(agents, target)?
+            };
+            (
+                json!({
+                    "type": "admin-provision",
+                    "agent": agent,
+                    "transport": transport,
+                    "request": request,
+                }),
+                "admin-provision-result",
+            )
+        }
+        Parsed::Enroll { ttl, uses } => (
+            json!({ "type": "admin-enroll", "ttl": ttl, "uses": uses, "request": request }),
+            "admin-enroll-result",
+        ),
+        Parsed::Subscribe {
+            target,
+            topic,
+            remove,
+        } => (
+            json!({
+                "type": "admin-subscribe",
+                "agent": resolve_target(agents, target)?,
+                "topic": topic,
+                "remove": remove,
+                "request": request,
+            }),
+            "admin-subscribe-result",
+        ),
+        Parsed::Subscriptions(target) => (
+            json!({
+                "type": "admin-subscriptions",
+                "agent": resolve_target(agents, target)?,
+                "request": request,
+            }),
+            "admin-subscriptions-result",
+        ),
+        Parsed::Use(_) => {
+            return Err(CliError::new(
+                "interactive-only",
+                "attach/use needs the interactive console; run commands one by one instead",
+                2,
+            ))
+        }
+        other => {
+            return Err(CliError::new(
+                "unknown-command",
+                format!("unsupported command: {}", summarize(other)),
+                2,
+            ))
+        }
+    })
+}
+
+fn is_terminal_state(state: &str) -> bool {
+    matches!(state, "done" | "error" | "timeout" | "unknown")
+}
+
+async fn send_frame_once(
+    sink: &mut futures_util::stream::SplitSink<AdminSocket, Message>,
+    frame: &Value,
+) -> Result<(), CliError> {
+    sink.send(Message::Text(frame.to_string().into()))
+        .await
+        .map_err(|_| CliError::new("connect-failed", "the admin connection closed", 4))
+}
+
+/// Polls `admin-task` until the task reaches a terminal state or the deadline
+/// passes. The task keeps running server-side on a client timeout.
+async fn await_task(
+    sink: &mut futures_util::stream::SplitSink<AdminSocket, Message>,
+    stream: &mut futures_util::stream::SplitStream<AdminSocket>,
+    task: u64,
+    request: u64,
+    deadline: tokio::time::Instant,
+) -> Result<Value, CliError> {
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CliError::new(
+                "timeout",
+                format!("task {task} did not finish in time; ask again with `task {task}`"),
+                3,
+            ));
+        }
+        send_frame_once(
+            sink,
+            &json!({ "type": "admin-task", "task": task, "request": request }),
+        )
+        .await?;
+        let value = await_reply(stream, request, "admin-task-result").await?;
+        let state = value.get("state").and_then(Value::as_str).unwrap_or("");
+        if is_terminal_state(state) {
+            return Ok(value);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Same for a batch: waits until every row is terminal.
+async fn await_batch(
+    sink: &mut futures_util::stream::SplitSink<AdminSocket, Message>,
+    stream: &mut futures_util::stream::SplitStream<AdminSocket>,
+    batch: u64,
+    request: u64,
+    deadline: tokio::time::Instant,
+) -> Result<Value, CliError> {
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CliError::new(
+                "timeout",
+                format!("batch {batch} did not finish in time; ask again with `batch {batch}`"),
+                3,
+            ));
+        }
+        send_frame_once(
+            sink,
+            &json!({ "type": "admin-batch-summary", "batch": batch, "request": request }),
+        )
+        .await?;
+        let value = await_reply(stream, request, "admin-batch-summary-result").await?;
+        let done = value
+            .get("rows")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter().all(|row| {
+                    is_terminal_state(row.get("state").and_then(Value::as_str).unwrap_or(""))
+                })
+            })
+            .unwrap_or(false);
+        if done {
+            return Ok(value);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+fn summarize(parsed: &Parsed) -> &'static str {
+    match parsed {
+        Parsed::Empty => "empty",
+        Parsed::List => "list",
+        Parsed::Use(_) => "use",
+        Parsed::Run { .. } => "run",
+        Parsed::All { .. } => "all",
+        Parsed::Tag { .. } => "tag",
+        Parsed::Batch(_) => "batch",
+        Parsed::Download { .. } => "download",
+        Parsed::Downloads => "downloads",
+        Parsed::DownloadStatus(_) => "download-status",
+        Parsed::Clear => "clear",
+        Parsed::Provision { .. } => "provision",
+        Parsed::Provisioning => "provisioning",
+        Parsed::Enroll { .. } => "enroll",
+        Parsed::Sessions => "sessions",
+        Parsed::Revoke(_) => "revoke",
+        Parsed::Uninstall(_) => "uninstall",
+        Parsed::Publish { .. } => "pub",
+        Parsed::Topics => "topics",
+        Parsed::History { .. } => "history",
+        Parsed::Subscribe { remove: false, .. } => "sub",
+        Parsed::Subscribe { remove: true, .. } => "unsub",
+        Parsed::Subscriptions(_) => "subs",
+        Parsed::Config(_) => "config",
+        Parsed::Directive { .. } => "directive",
+        Parsed::Unknown(_) => "unknown",
     }
 }
 
 pub async fn run(args: AdminArgs) {
+    if args.json {
+        let command = args.command.clone();
+        let code = run_once(&args, &command).await;
+        std::process::exit(code);
+    }
     let identity = args
         .identity
         .or_else(default_identity)
@@ -648,7 +1232,7 @@ pub async fn run(args: AdminArgs) {
     let (signing, public_key) = match signing_key(&identity) {
         Ok(pair) => pair,
         Err(error) => {
-            eprintln!("key: {error}");
+            eprintln!("anahtar: {error}");
             std::process::exit(1);
         }
     };
@@ -660,13 +1244,13 @@ pub async fn run(args: AdminArgs) {
     let socket = match tokio_tungstenite::connect_async(url.as_str()).await {
         Ok((socket, _)) => socket,
         Err(error) => {
-            eprintln!("connection error: {error}");
+            eprintln!("bağlantı hatası: {error}");
             std::process::exit(1);
         }
     };
     let (mut sink, mut stream) = socket.split();
     if let Err(error) = authenticate(&mut stream, &mut sink, &signing, &public_key).await {
-        eprintln!("authentication: {error}");
+        eprintln!("kimlik doğrulama: {error}");
         std::process::exit(1);
     }
 
@@ -680,13 +1264,13 @@ pub async fn run(args: AdminArgs) {
 
     let mut agents: Vec<AgentView> = Vec::new();
     let mut session: Option<String> = None;
-    
-    
+    // Line mode: the agent's channel has no PTY, so each entered line is run
+    // as a command and its output is printed when it comes back.
     let mut session_line = false;
     let mut session_pending = false;
     let mut session_host = String::new();
-    
-    
+    // Lines typed before the server answered the attach are replayed once the
+    // session mode is known, so nothing gets lost.
     let mut pending_lines: Vec<String> = Vec::new();
     let mut awaiting_task: Option<u64> = None;
     let mut typed_line = String::new();
@@ -740,7 +1324,7 @@ pub async fn run(args: AdminArgs) {
                             }
                         }
                         if detach_now {
-                            
+                            // Clear the remote input line, then detach.
                             let _ = send_frame(&mut sink, json!({
                                 "type": "admin-pty-in",
                                 "agent": agent,
@@ -799,7 +1383,7 @@ pub async fn run(args: AdminArgs) {
                         let task = value.get("task").and_then(Value::as_u64).unwrap_or(0);
                         let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
                         if session_line && session.is_some() {
-                            
+                            // Line mode: wait for this task's answer.
                             awaiting_task = Some(task);
                         } else {
                             write_out(format!("task {task} -> {agent}\n").as_bytes());
@@ -847,7 +1431,19 @@ pub async fn run(args: AdminArgs) {
                             .and_then(Value::as_str)
                             .unwrap_or("unknown");
                         let mode = value.get("mode").and_then(Value::as_str).unwrap_or("pty");
-                        if session.is_some() {
+                        if value.get("ok").and_then(Value::as_bool) == Some(false) {
+                            let error = value
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("attach failed");
+                            session.take();
+                            session_pending = false;
+                            in_session.store(false, Ordering::SeqCst);
+                            write_out(
+                                format!("-- attach to {agent} failed: {error} --\n").as_bytes(),
+                            );
+                            prompt(is_tty);
+                        } else if session.is_some() {
                             session_host = host.to_string();
                             session_pending = false;
                             let line_mode = mode.eq_ignore_ascii_case("line");
@@ -957,19 +1553,26 @@ pub async fn run(args: AdminArgs) {
                             .get("transport")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        let pushed = value
-                            .get("pushed")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let note = if pushed {
-                            "pushed to the live agent"
+                        if let Some(count) = value.get("agents").and_then(Value::as_u64) {
+                            write_out(
+                                format!("provisioned {count} agents -> {transport}\n").as_bytes(),
+                            );
+                            prompt(is_tty);
                         } else {
-                            "stored; applies on the next gateway connect"
-                        };
-                        write_out(
-                            format!("provisioned {agent} -> {transport} ({note})\n").as_bytes(),
-                        );
-                        prompt(is_tty);
+                            let pushed = value
+                                .get("pushed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let note = if pushed {
+                                "pushed to the live agent"
+                            } else {
+                                "stored; applies on the next gateway connect"
+                            };
+                            write_out(
+                                format!("provisioned {agent} -> {transport} ({note})\n").as_bytes(),
+                            );
+                            prompt(is_tty);
+                        }
                     }
                     Some("admin-publish-result") => {
                         let topic = value.get("topic").and_then(Value::as_str).unwrap_or("");
@@ -1035,11 +1638,11 @@ pub async fn run(args: AdminArgs) {
                         let uses = value.get("uses").and_then(Value::as_u64);
                         let uses = match uses {
                             Some(uses) => uses.to_string(),
-                            None => "unlimited".to_string(),
+                            None => "sinirsiz".to_string(),
                         };
                         write_out(
                             format!(
-                                "enrollment token: {token}\n  ttl: {ttl}s   uses: {uses}\n  agent: --enroll {token}\n"
+                                "enrollment token: {token}\n  ttl: {ttl}s   kullanim: {uses}\n  agent: --enroll {token}\n"
                             )
                             .as_bytes(),
                         );
@@ -1151,7 +1754,7 @@ pub async fn run(args: AdminArgs) {
                         prompt(is_tty);
                     }
                     Some("admin-auth-failed") => {
-                        write_out(b"SSH key is not authorized\n");
+                        write_out(b"SSH anahtari yetkili degil\n");
                         break;
                     }
                     _ => {}
@@ -1244,17 +1847,17 @@ async fn handle_line(
             return false;
         }
         if *session_pending {
-            
-            
+            // The attach answer has not arrived yet: hold the line so the
+            // first command the operator types is not lost.
             if !line.trim().is_empty() {
                 pending_lines.push(line.to_string());
             }
             return false;
         }
         if *session_line {
-            
-            
-            
+            // Line mode still lets you drive the operator console: commands
+            // like list/provision/use are admin commands, anything else runs
+            // on the agent.
             let head = line
                 .split_whitespace()
                 .next()
@@ -1301,9 +1904,9 @@ async fn handle_line(
         }
         Parsed::Use(target) => match resolve_agent(agents, &target) {
             Some(agent) => {
-                
-                
-                
+                // Which kind of session (PTY or line by line) is decided by
+                // the server from the agent's live transport, so a stale
+                // local list cannot pick the wrong one.
                 session.replace(agent.id.clone());
                 *session_line = false;
                 *session_pending = true;
@@ -1457,7 +2060,11 @@ async fn handle_line(
             .await;
         }
         Parsed::Sessions => {
-            let _ = send_frame(sink, json!({ "type": "admin-sessions", "request": request })).await;
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-sessions", "request": request }),
+            )
+            .await;
         }
         Parsed::Revoke(target) => {
             let agent = resolve_agent(agents, &target)

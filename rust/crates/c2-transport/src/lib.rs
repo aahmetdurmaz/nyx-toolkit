@@ -1,9 +1,9 @@
-
-
-
-
-
-
+//! Pluggable transport layer.
+//!
+//! A transport moves whole JSON frames between agent/server. Protocols with
+//! size limits (DNS TXT, SMTP bodies, IMAP/POP messages) use the fragmenter:
+//! every piece is an ASCII line `C2F1|<id>|<seq>|<total>|<base64>` that any of
+//! those carriers can hold.
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
@@ -24,8 +24,8 @@ pub enum TransportError {
 pub trait Transport: Send {
     fn name(&self) -> &'static str;
     async fn send(&mut self, frame: &str) -> Result<(), TransportError>;
-    
-    
+    /// Blocks until a frame is available; `Ok(None)` means the transport is
+    /// closed and no further frames will arrive.
     async fn recv(&mut self) -> Result<Option<String>, TransportError>;
 }
 
@@ -46,7 +46,7 @@ impl TransportKind {
             "dns" | "dns-txt" => Ok(Self::Dns),
             "smtp-imap" | "mail" => Ok(Self::SmtpImap),
             "smtp-pop" | "pop" => Ok(Self::SmtpPop),
-            other => Err(format!("unknown transport: {other}")),
+            other => Err(format!("bilinmeyen tasima: {other}")),
         }
     }
 
@@ -86,7 +86,7 @@ pub enum FrameError {
     TooManyChunks,
 }
 
-
+/// Splits one frame into carrier-safe lines.
 pub fn split_frame(id: &str, payload: &[u8], max_chunk: usize) -> Vec<String> {
     if payload.is_empty() {
         return vec![format!("{HEADER}|{id}|0|1|")];
@@ -104,9 +104,9 @@ pub fn split_frame(id: &str, payload: &[u8], max_chunk: usize) -> Vec<String> {
     out
 }
 
-
-
-
+/// Collects fragments belonging to one frame id. Out-of-order arrival and
+/// duplicates are fine; a different id is rejected and the caller starts a
+/// new reassembler.
 #[derive(Default)]
 pub struct Reassembler {
     id: Option<String>,
@@ -131,7 +131,7 @@ impl Reassembler {
         }
     }
 
-    
+    /// Reassembles raw bytes. DNS carries sealed frames, which are not UTF-8.
     pub fn accept_bytes(&mut self, line: &str) -> Result<Option<Vec<u8>>, FrameError> {
         let rest = line
             .strip_prefix(&format!("{HEADER}|"))
@@ -191,7 +191,7 @@ impl Reassembler {
         Ok(None)
     }
 
-    
+    /// Text frames (mail bodies, JSON) still come back as a String.
     pub fn accept(&mut self, line: &str) -> Result<Option<String>, FrameError> {
         match self.accept_bytes(line)? {
             Some(bytes) => String::from_utf8(bytes)
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn round_trips_across_multiple_chunks() {
-        let payload = "hello world, this is a frame".repeat(20);
+        let payload = "merhaba dünya, bu bir çerçeve".repeat(20);
         let id = "ab12cd34";
         let lines = split_frame(id, payload.as_bytes(), 32);
         assert!(lines.len() > 1);

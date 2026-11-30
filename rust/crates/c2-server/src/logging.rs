@@ -1,6 +1,6 @@
-
-
-
+//! Server logging: colourised lines in the terminal plus the same events in a
+//! plain text file. `--debug` (or `C2_DEBUG=1`) turns on per-command and
+//! per-frame tracing.
 
 use std::path::Path;
 
@@ -9,8 +9,8 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter};
 
-
-
+/// Installs the global subscriber. The returned guard must stay alive for the
+/// process lifetime so the file writer keeps flushing.
 pub fn init(debug: bool, file: &Path) -> Option<WorkerGuard> {
     let level = if debug {
         "info,c2_server=debug,c2_registry=debug,c2_download=debug"
@@ -46,7 +46,7 @@ pub fn init(debug: bool, file: &Path) -> Option<WorkerGuard> {
                 .with(filter)
                 .with(terminal)
                 .init();
-            eprintln!("could not open the log file ({error}); writing to the terminal only");
+            eprintln!("log dosyasi acilamadi ({error}); sadece terminale yazilacak");
             None
         }
     }

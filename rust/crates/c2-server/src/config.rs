@@ -1,7 +1,7 @@
-
-
-
-
+//! `c2.toml`: binds, the operator UI and the firewall.
+//!
+//! Every value here can also be given on the command line; the command line
+//! wins. A missing file is not an error — the built-in defaults apply.
 
 use std::path::Path;
 
@@ -17,66 +17,116 @@ pub struct FileConfig {
     pub mail: MailSection,
     pub firewall: FirewallSection,
     pub mesh: MeshSection,
+    pub poll: PollSection,
+}
+
+/// Poll transport pacing. The server owns the fleet's rhythm: every poll reply
+/// carries `nextMs`, and these values bound how that number is computed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PollSection {
+    /// How often a healthy agent polls.
+    pub interval_secs: u64,
+    /// Scheduling buckets inside one interval; agents are spread across them.
+    pub sections: u32,
+    /// Extra spread applied to drain replies so a bulk command is not a burst.
+    pub jitter_ms: u64,
+    /// Floor for two polls from the same agent.
+    pub min_next_ms: u64,
+    /// Fast turn while work is being drained.
+    pub drain_ms: u64,
+    /// Safety valve: above this many polls per second, replies stretch.
+    pub max_rps: u32,
+    /// How long a live WS attach may sit idle before dropping back to poll.
+    pub attach_ttl_secs: u64,
+    /// Absolute cap on one assemble session.
+    pub attach_max_secs: u64,
+}
+
+impl Default for PollSection {
+    fn default() -> Self {
+        Self {
+            interval_secs: 5,
+            sections: 5,
+            jitter_ms: 250,
+            min_next_ms: 200,
+            drain_ms: 750,
+            max_rps: 5_000,
+            attach_ttl_secs: 300,
+            attach_max_secs: 7_200,
+        }
+    }
+}
+
+impl PollSection {
+    pub fn interval_ms(&self) -> u64 {
+        self.interval_secs.max(1) * 1_000
+    }
+
+    /// Pull agents are silent only after several missed polls; the fixed 45 s
+    /// floor keeps the old behaviour for tiny intervals.
+    pub fn offline_after_ms(&self) -> u64 {
+        self.interval_ms().saturating_mul(6).max(45_000)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MeshSection {
-    
+    /// This node's name in the mesh (default: hostname).
     pub node: String,
-    
+    /// Shared key. Empty disables the mesh.
     pub secret: String,
-    
+    /// TCP port for inbound links; 0 = ephemeral.
     pub listen_port: u16,
-    
+    /// Other nodes, `host:port`.
     pub peers: Vec<String>,
 }
-
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Server {
-    
+    /// Where agents reach ws/poll and the admin channel.
     pub bind: String,
     pub port: u16,
-    
+    /// Where agents reach the provisioning gateway.
     pub gateway_bind: String,
-    
+    /// `None` = http port + 1.
     pub gateway_port: Option<u16>,
-    
+    /// Where the DNS tunnel listens (UDP).
     pub dns_bind: String,
     pub dns_port: u16,
     pub default_transport: String,
     pub db: String,
     pub downloads_dir: String,
     pub log_file: String,
-    
+    /// redb file holding enrollment + session tokens (default: next to `db`).
     pub session_db: Option<String>,
-    
+    /// redb file holding `agent_id -> static public key` (default: next to `db`).
     pub identity_db: Option<String>,
-    
+    /// Server static Noise private key file (default: next to `db`).
     pub noise_key: Option<String>,
-    
+    /// Campaign id mixed into the handshake prologue.
     pub campaign: String,
-    
+    /// Lifetime of a session token, refreshed on every check-in.
     pub session_ttl_secs: u64,
-    
+    /// Lifetime of a freshly created enrollment token.
     pub enroll_ttl_secs: u64,
-    
+    /// Address agents should use to reach this server (default: detected).
     pub public_host: String,
-    
-    
+    /// DNS tunnel suffix; change it per campaign so the names are not a
+    /// fixed signature.
     pub dns_suffix: String,
-    
+    /// UDP port of the offline health beacon (0 = ephemeral).
     pub beacon_port: u16,
-    
-    
+    /// Agent binary served from `/stage/<enrollment-token>` for fileless
+    /// launches (empty disables staging).
     pub agent_binary: String,
-    
+    /// Agent/admin shared secret (`C2_TOKEN` also works).
     pub token: Option<String>,
-    
+    /// OpenSSH `authorized_keys` of admins (default `authorized_keys`).
     pub admin_keys: String,
-    
+    /// Pre-registered enrollment token, handy for the very first boot.
     pub enroll_token: Option<String>,
 }
 
@@ -89,7 +139,7 @@ impl Default for Server {
             gateway_port: None,
             dns_bind: "0.0.0.0".to_string(),
             dns_port: 5353,
-            default_transport: "ws".to_string(),
+            default_transport: "poll".to_string(),
             db: "c2.db".to_string(),
             downloads_dir: "downloads".to_string(),
             log_file: "c2-server.log".to_string(),
@@ -110,7 +160,7 @@ impl Default for Server {
     }
 }
 
-
+/// Outbound mail transport. Every field also has a `--mail-*` flag.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MailSection {
@@ -126,14 +176,14 @@ pub struct MailSection {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Ui {
-    
-    
+    /// The operator surface. Loopback only unless this is opened on purpose;
+    /// remote operators are expected to come through `ssh -L`.
     pub bind: String,
-    
+    /// `0` = http port + 2.
     pub port: u16,
-    
+    /// Extra peers allowed to reach the UI; empty = whatever the bind allows.
     pub allow: Vec<String>,
-    
+    /// Bearer token for the REST API and the web UI (also `--ui-token`).
     pub token: Option<String>,
 }
 
@@ -151,15 +201,15 @@ impl Default for Ui {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FirewallSection {
-    
+    /// off | native | iptables
     pub mode: String,
-    
+    /// Peers allowed in: single addresses or CIDR blocks.
     pub allow: Vec<String>,
-    
+    /// Keep loopback reachable even when it is not in `allow`.
     pub allow_loopback: bool,
-    
+    /// Ports to protect in iptables mode; empty = every listener.
     pub ports: Vec<u16>,
-    
+    /// iptables chain name.
     pub chain: String,
 }
 
@@ -181,7 +231,7 @@ impl FileConfig {
     }
 }
 
-
+/// Reads the file if it exists; `Ok(None)` when it does not.
 pub fn load(path: &Path) -> Result<Option<FileConfig>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => FileConfig::parse(&text)
@@ -195,6 +245,25 @@ pub fn load(path: &Path) -> Result<Option<FileConfig>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_section_fills_missing_values() {
+        let config = FileConfig::parse("[poll]\ninterval_secs = 10\n").expect("parse");
+        assert_eq!(config.poll.interval_secs, 10);
+        assert_eq!(config.poll.sections, 5);
+        assert_eq!(config.poll.interval_ms(), 10_000);
+        assert_eq!(config.poll.offline_after_ms(), 60_000);
+    }
+
+    #[test]
+    fn offline_threshold_has_a_floor() {
+        assert_eq!(PollSection::default().offline_after_ms(), 45_000);
+    }
+
+    #[test]
+    fn default_transport_is_poll() {
+        assert_eq!(Server::default().default_transport, "poll");
+    }
 
     #[test]
     fn defaults_keep_the_ui_on_loopback() {
@@ -221,7 +290,7 @@ mod tests {
 
             [firewall]
             mode = "native"
-            allow = ["10.0.0.0/8", "172.16.0.0/24"]
+            allow = ["10.0.0.0/8", "192.168.10.0/24"]
             allow_loopback = false
             "#,
         )

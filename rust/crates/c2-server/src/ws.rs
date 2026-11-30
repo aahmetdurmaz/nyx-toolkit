@@ -1,4 +1,4 @@
-
+//! WebSocket push transport, mirroring `server/ws.js`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -164,8 +164,8 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                     "agent connected (websocket)"
                                 );
                                 if state.pty_attached(&id) {
-                                    
-                                    
+                                    // Someone is already watching this agent's
+                                    // terminal: warm the shell up right away.
                                     let _ = sink
                                         .send(Message::Text(
                                             json!({ "type": msg::PTY_OPEN }).to_string().into(),
@@ -175,6 +175,10 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                 agent_id = Some(id.clone());
                                 hellod = true;
                                 state.register_messages(&id);
+                                // A ws hello from an agent whose baseline is
+                                // poll is a leftover socket (crashed server,
+                                // finished attach): send it back.
+                                crate::attach::reconcile(&state, &id);
                                 drain(&state, &id, &mut sink).await;
                             }
                             Some(msg::DONE) => {

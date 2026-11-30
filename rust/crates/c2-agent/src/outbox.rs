@@ -1,4 +1,4 @@
-
+//! Ordered, idempotent result reporting with retries.
 
 use std::future::Future;
 use std::pin::Pin;

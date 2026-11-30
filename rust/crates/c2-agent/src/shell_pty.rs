@@ -1,4 +1,4 @@
-
+//! ConPTY-backed interactive shell (portable-pty), raw bytes in and out.
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,8 +14,8 @@ pub struct PtyShell {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     pid: u32,
-    
-    
+    /// Cleared until the shell has produced its first output; input written
+    /// before that is buffered and flushed by the reader thread.
     ready: Arc<AtomicBool>,
     pending: Arc<Mutex<Vec<u8>>>,
 }
@@ -48,9 +48,9 @@ impl PtyShell {
         let last_output = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
         let reader_last = last_output.clone();
 
-        
-        
-        
+        // Keystrokes typed while the console was still starting are held back
+        // until it has drawn its prompt and gone quiet; writing them earlier
+        // loses them (ConPTY drops input before the shell reads).
         {
             let ready = ready.clone();
             let pending = pending.clone();
@@ -87,9 +87,9 @@ impl PtyShell {
                         reader_ready.store(true, Ordering::SeqCst);
                         *reader_last.lock().expect("pty activity") = Instant::now();
                         if chunk.windows(4).any(|window| window == b"\x1b[6n") {
-                            
-                            
-                            
+                            // ConPTY asks the terminal for the cursor position;
+                            // portable-pty does not answer it for us, and
+                            // PSReadLine waits for the reply before drawing.
                             let mut writer = reply_writer.lock().expect("pty writer");
                             let _ = writer.write_all(b"\x1b[1;1R");
                             let _ = writer.flush();
@@ -117,8 +117,8 @@ impl PtyShell {
 
     pub fn write(&mut self, data: &[u8]) {
         if !self.ready.load(Ordering::SeqCst) {
-            
-            
+            // The console is still starting up; hold the keystrokes so nothing
+            // typed right after attach is lost.
             let mut pending = self.pending.lock().expect("pty pending");
             if pending.len() + data.len() <= 8192 {
                 pending.extend_from_slice(data);
@@ -164,7 +164,7 @@ mod tests {
         )
         .expect("pty");
 
-        
+        // Echoed command must not contain the marker; only real output does.
         shell.write(b"Write-Output (\"PTY\" + \"OK\")\r");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {

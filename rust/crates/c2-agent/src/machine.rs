@@ -1,4 +1,4 @@
-
+//! Stable machine identity for the agent id the server composes.
 
 use std::process::Command;
 
@@ -15,7 +15,7 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
     }
 }
 
-
+/// The hardware UUID where it is readable, the OS machine id otherwise.
 pub fn machine_id() -> String {
     #[cfg(target_os = "windows")]
     {
@@ -70,7 +70,7 @@ pub fn machine_id() -> String {
         }
     }
 
-    
+    // Last resort: hostname keeps the id stable enough to re-enroll.
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "unknown".to_string())

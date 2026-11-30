@@ -1,10 +1,10 @@
-
-
-
-
-
-
-
+//! Stealth channel rotation.
+//!
+//! In stealth mode the agent should not answer from the same address
+//! forever: at a random moment it re-provisions another mesh node, swaps the
+//! hello credentials to that node's session and bearer, and moves the active
+//! transport there. Beacons already pick nodes at random; this moves the
+//! actual command/response channel as well.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +29,7 @@ pub(crate) async fn run(rt: Arc<Runtime>, identity: Arc<NoiseIdentity>) {
             tokio::time::sleep(Duration::from_secs(15)).await;
             continue;
         }
-        
+        // Two to five intervals, uniform: the swap itself has no rhythm.
         let factor = 2 + rand::random::<u64>() % 4;
         tokio::time::sleep(Duration::from_secs(interval * factor)).await;
         if !rt.connected.load(std::sync::atomic::Ordering::SeqCst) {
@@ -85,9 +85,9 @@ pub(crate) async fn run(rt: Arc<Runtime>, identity: Arc<NoiseIdentity>) {
         if let Some(session) = reply.get("session") {
             updated["session"] = session.clone();
         }
-        
-        
-        
+        // The session token is derived from the agent id, so any node that
+        // knows the agent accepts it and mints nothing; the data-channel
+        // bearer is per node, so fall back to the one this plan holds.
         let token = reply
             .get("token")
             .and_then(Value::as_str)
@@ -117,7 +117,9 @@ pub(crate) async fn run(rt: Arc<Runtime>, identity: Arc<NoiseIdentity>) {
         if let Ok(mut node) = rt.current_node.lock() {
             *node = plan.node.clone();
         }
-        let _ = rt.events.send(Event::Reconfigure(json!({ "config": config })));
+        let _ = rt
+            .events
+            .send(Event::Reconfigure(json!({ "config": config })));
         tracing::debug!(node = %plan.node, "stealth channel rotated");
     }
 }

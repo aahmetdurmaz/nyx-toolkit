@@ -1,17 +1,17 @@
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+//! Enrollment and session tokens.
+//!
+//! An agent's first check-in carries a one-time **enrollment token** the
+//! operator created by hand. In exchange the server mints a composite agent
+//! id (`hostname-machineid-snowflake`) and a **session token**, the BLAKE3
+//! digest of that id, which the agent presents on every later check-in.
+//!
+//! Sessions live in two places at once:
+//!
+//! * `moka`, keyed by `blake3(session token)`, with a per-entry TTL — every
+//!   check-in is a single O(1) hash lookup in memory;
+//! * `redb`, written and deleted in lockstep with the cache, so sessions
+//!   survive a restart. On startup the unexpired records are loaded back into
+//!   the cache and the expired ones are pruned.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,18 +31,18 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-
+/// BLAKE3, hex encoded.
 pub fn hash(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
-
-
+/// The token an agent presents: `blake3(agent_id)`. Both sides can derive it;
+/// only the server's records make it valid.
 pub fn token_for(agent_id: &str) -> String {
     hash(agent_id)
 }
 
-
+/// `hostname-machineid-snowflake`, with the parts made id-safe.
 pub fn compose_agent_id(hostname: &str, machine: &str, snowflake: u64) -> String {
     let clean = |text: &str| -> String {
         text.chars()
@@ -63,11 +63,11 @@ pub fn compose_agent_id(hostname: &str, machine: &str, snowflake: u64) -> String
     )
 }
 
-
+/// A live session. `ttl` is what moka uses to expire the entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub agent: String,
-    
+    /// hostname + machine id, bound to the token.
     pub machine: String,
     pub expires_at: u64,
     pub ttl: Duration,
@@ -89,7 +89,7 @@ struct SessionRecord {
 #[derive(Serialize, Deserialize)]
 struct EnrollmentRecord {
     expires_at: u64,
-    
+    /// `None` = unlimited.
     uses_left: Option<u32>,
 }
 
@@ -159,7 +159,7 @@ impl Sessions {
         txn.commit().map_err(db_error)
     }
 
-    
+    /// Rebuilds the hot cache from disk, dropping records whose TTL is gone.
     pub fn restore(&self) -> Result<usize, String> {
         let now = now_ms();
         let mut expired: Vec<String> = Vec::new();
@@ -225,7 +225,10 @@ impl Sessions {
             for row in rows.flatten() {
                 let (key, value) = row;
                 let record = serde_json::from_slice::<EnrollmentRecord>(value.value());
-                if record.map(|record| record.expires_at <= now).unwrap_or(true) {
+                if record
+                    .map(|record| record.expires_at <= now)
+                    .unwrap_or(true)
+                {
                     expired.push(key.value().to_string());
                 }
             }
@@ -264,7 +267,7 @@ impl Sessions {
         txn.commit().map_err(db_error)
     }
 
-    
+    /// Stores an entry under an already-computed token hash.
     pub fn insert_hashed(
         &self,
         key: &str,
@@ -283,7 +286,7 @@ impl Sessions {
         Ok(())
     }
 
-    
+    /// Mints (or refreshes) the session for `agent` and returns the token.
     pub fn issue(&self, agent: &str, machine: &str, ttl: Duration) -> Result<String, String> {
         let token = token_for(agent);
         let key = hash(&token);
@@ -298,7 +301,7 @@ impl Sessions {
         Ok(token)
     }
 
-    
+    /// Hot-path check: one hash, one cache lookup.
     pub fn verify(&self, token: &str, machine: &str) -> Option<Session> {
         let key = hash(token);
         let session = self.cache.get(&key)?;
@@ -312,7 +315,7 @@ impl Sessions {
         Some(session)
     }
 
-    
+    /// Sliding expiry: re-arm once less than half of the TTL is left.
     pub fn touch(&self, session: &Session) -> Option<Session> {
         if session.remaining() * 2 > session.ttl {
             return None;
@@ -365,7 +368,7 @@ impl Sessions {
         removed
     }
 
-    
+    /// Creates an enrollment token and returns its plaintext.
     pub fn create_enrollment(&self, ttl: Duration, uses: Option<u32>) -> Result<String, String> {
         let mut bytes = [0u8; 32];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
@@ -374,7 +377,7 @@ impl Sessions {
         Ok(token)
     }
 
-    
+    /// Stores an already chosen enrollment token (automation, tests).
     pub fn register_enrollment(
         &self,
         token: &str,
@@ -402,8 +405,8 @@ impl Sessions {
         Ok(())
     }
 
-    
-    
+    /// True while the token could still authorize a first check-in. Used to
+    /// gate the staged agent download; it consumes nothing.
     pub fn enrollment_valid(&self, token: &str) -> bool {
         let key = hash(token);
         let Ok(txn) = self.db.begin_read() else {
@@ -418,13 +421,14 @@ impl Sessions {
         let record: Result<EnrollmentRecord, _> = serde_json::from_slice(value.value());
         match record {
             Ok(record) => {
-                record.expires_at > now_ms() && record.uses_left.map(|left| left > 0).unwrap_or(true)
+                record.expires_at > now_ms()
+                    && record.uses_left.map(|left| left > 0).unwrap_or(true)
             }
             Err(_) => false,
         }
     }
 
-    
+    /// Consumes one use of an enrollment token.
     pub fn redeem_enrollment(&self, token: &str) -> Result<(), String> {
         let key = hash(token);
         let txn = self.db.begin_write().map_err(db_error)?;
@@ -520,7 +524,7 @@ mod tests {
         assert!(store.verify(&token, "m").is_some());
         std::thread::sleep(Duration::from_millis(150));
         assert!(store.verify(&token, "m").is_none());
-        
+        // The identity is still there, so a fresh token can be issued.
         let fresh = store
             .issue("a1", "m", Duration::from_secs(60))
             .expect("reissue");

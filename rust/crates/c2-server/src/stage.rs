@@ -1,9 +1,9 @@
-
-
-
-
-
-
+//! Staged agent download for fileless launches.
+//!
+//! The one-time enrollment token doubles as the download credential: while
+//! it is still redeemable, `/stage/<token>` hands out the agent binary. The
+//! first check-in consumes the token, so the URL stops working at the same
+//! moment the agent enrolls.
 
 use std::sync::Arc;
 

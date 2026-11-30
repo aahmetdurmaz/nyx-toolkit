@@ -1,7 +1,7 @@
-
-
-
-
+//! Reflective-launch wrapper: the agent as a DLL.
+//!
+//! sRDI maps this image in memory and calls `AgentStart`, so nothing touches
+//! the disk. Configuration comes from the C2_* environment variables.
 
 use clap::Parser;
 
@@ -11,7 +11,7 @@ struct Cli {
     args: c2_agent::AgentArgs,
 }
 
-
+/// Entry point invoked by the reflective loader.
 #[no_mangle]
 pub extern "system" fn AgentStart() -> u32 {
     std::thread::spawn(|| {

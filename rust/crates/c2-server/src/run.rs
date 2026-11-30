@@ -9,128 +9,149 @@ use tokio::io::AsyncBufReadExt;
 
 #[derive(clap::Args)]
 pub struct ServeArgs {
-    
+    /// TOML config file; a missing file just means "built-in defaults".
     #[arg(long, default_value = config::DEFAULT_CONFIG)]
     config: PathBuf,
-    
+    /// Where agents reach ws/poll and the admin channel.
     #[arg(long)]
     bind: Option<String>,
     #[arg(long)]
     port: Option<u16>,
     #[arg(long)]
     token: Option<String>,
-    
+    /// OpenSSH public keys allowed to connect as admin (`authorized_keys`).
     #[arg(long)]
     admin_keys: Option<PathBuf>,
-    
+    /// DNS TXT tunnel UDP port; on by default (0 = ephemeral).
     #[arg(long)]
     dns_port: Option<u16>,
     #[arg(long)]
     dns_bind: Option<String>,
-    
+    /// Where downloaded files are reassembled.
     #[arg(long)]
     downloads_dir: Option<PathBuf>,
-    
+    /// Mail transport: SMTP endpoint for sending, e.g. 127.0.0.1:25
     #[arg(long)]
     mail_smtp: Option<String>,
-    
+    /// Mail transport: imap://host:port or pop://host:port for the inbox
     #[arg(long)]
     mail_read: Option<String>,
     #[arg(long)]
     mail_user: Option<String>,
     #[arg(long)]
     mail_pass: Option<String>,
-    
+    /// This server's own mailbox address
     #[arg(long)]
     mail_address: Option<String>,
-    
+    /// Inbox endpoint handed to mail-imap agents (default: --mail-read when it is imap)
     #[arg(long)]
     mail_agent_imap: Option<String>,
-    
+    /// Inbox endpoint handed to mail-pop agents (default: --mail-read when it is pop)
     #[arg(long)]
     mail_agent_pop: Option<String>,
-    
+    /// SQLite database with the provisioning records.
     #[arg(long)]
     db: Option<PathBuf>,
-    
+    /// redb file with enrollment + session tokens.
     #[arg(long)]
     session_db: Option<PathBuf>,
-    
+    /// redb file with `agent_id -> static public key`.
     #[arg(long)]
     identity_db: Option<PathBuf>,
-    
+    /// Server static Noise private key (generated when missing).
     #[arg(long)]
     noise_key: Option<PathBuf>,
-    
+    /// Campaign id mixed into the handshake prologue.
     #[arg(long)]
     campaign: Option<String>,
-    
+    /// Address agents should use to reach this server (default: detected).
     #[arg(long)]
     public_host: Option<String>,
-    
+    /// DNS tunnel suffix (default: c2t).
     #[arg(long)]
     dns_suffix: Option<String>,
-    
+    /// UDP port for the tiny offline beacon (0 = ephemeral).
     #[arg(long)]
     beacon_port: Option<u16>,
-    
+    /// Agent binary served for fileless launches (empty disables staging).
     #[arg(long)]
     agent_binary: Option<PathBuf>,
-    
+    /// This node's name in the mesh (default: hostname).
     #[arg(long)]
     mesh_node: Option<String>,
-    
+    /// Mesh shared key; empty disables the mesh.
     #[arg(long)]
     mesh_secret: Option<String>,
-    
+    /// Mesh link listener port (0 = ephemeral).
     #[arg(long)]
     mesh_port: Option<u16>,
-    
+    /// Another mesh node, host:port (repeatable).
     #[arg(long = "mesh-peer", value_name = "HOST:PORT")]
     mesh_peers: Vec<String>,
-    
+    /// Session token lifetime in seconds (refreshed on every check-in).
     #[arg(long)]
     session_ttl: Option<u64>,
-    
+    /// Lifetime of a new enrollment token, in seconds.
     #[arg(long)]
     enroll_ttl: Option<u64>,
-    
+    /// Register this enrollment token at startup (automation / first boot).
     #[arg(long = "enroll-token", value_name = "TOKEN")]
     enroll_token: Vec<String>,
-    
+    /// Provisioning gateway TCP port (default: --port + 1).
     #[arg(long)]
     gateway_port: Option<u16>,
-    
+    /// Provisioning gateway bind address.
     #[arg(long)]
     gateway_bind: Option<String>,
-    
+    /// Transport handed to agents that have no provisioning record yet.
     #[arg(long)]
     default_transport: Option<String>,
-    
+    /// Poll interval, in seconds (default: 5).
+    #[arg(long = "poll-interval")]
+    poll_interval: Option<u64>,
+    /// Scheduling buckets inside one poll interval (default: 5).
+    #[arg(long = "poll-sections")]
+    poll_sections: Option<u32>,
+    /// Minimum spacing between two polls from one agent, ms (default: 200).
+    #[arg(long = "poll-min-next-ms")]
+    poll_min_next_ms: Option<u64>,
+    /// Fast-turn spacing while draining work, ms (default: 750).
+    #[arg(long = "poll-drain-ms")]
+    poll_drain_ms: Option<u64>,
+    /// Polls per second allowed before replies stretch (default: 5000).
+    #[arg(long = "poll-max-rps")]
+    poll_max_rps: Option<u32>,
+    /// Idle lifetime of a live WS attach, seconds (default: 300).
+    #[arg(long = "poll-attach-ttl")]
+    poll_attach_ttl: Option<u64>,
+    /// Absolute lifetime of one live WS attach, seconds (default: 7200).
+    #[arg(long = "poll-attach-max")]
+    poll_attach_max: Option<u64>,
+    /// Log every command and frame, not just connections and sessions.
     #[arg(long)]
     debug: bool,
-    
+    /// Plain text log file (same events as the terminal output).
     #[arg(long)]
     log_file: Option<PathBuf>,
-    
+    /// Bearer token for the REST API and the web UI (unset = disabled).
     #[arg(long)]
     ui_token: Option<String>,
-    
+    /// Operator surface bind address; loopback by default (reach it over ssh).
     #[arg(long)]
     ui_bind: Option<String>,
-    
+    /// Operator surface port (default: --port + 2).
     #[arg(long)]
     ui_port: Option<u16>,
-    
+    /// Extra peer allowed to reach the UI (repeatable, ip or cidr).
     #[arg(long = "ui-allow", value_name = "IP")]
     ui_allow: Vec<String>,
-    
+    /// Network firewall: off, native or iptables.
     #[arg(long)]
     firewall: Option<String>,
-    
+    /// Peer allowed through the firewall (repeatable, ip or cidr).
     #[arg(long = "allow", value_name = "IP")]
     allow: Vec<String>,
-    
+    /// iptables chain name.
     #[arg(long)]
     firewall_chain: Option<String>,
 }
@@ -164,12 +185,13 @@ struct Settings {
     gateway_bind: String,
     gateway_port: Option<u16>,
     default_transport: String,
+    poll: config::PollSection,
     ui_token: Option<String>,
     ui_bind: String,
     ui_port: u16,
     ui_allow: Rules,
     firewall: Firewall,
-    
+    /// Ports listed in the config file (empty = every listener).
     firewall_ports: Vec<u16>,
     mail: MailArgs,
 }
@@ -188,8 +210,8 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-
-
+/// Relative paths in the config are taken relative to the config file, so a
+/// single `--config` invocation can find its keys, databases and downloads.
 fn from_base(base: &std::path::Path, value: &str) -> PathBuf {
     let path = PathBuf::from(value);
     if path.is_absolute() {
@@ -203,7 +225,7 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
     let loaded = config::load(&args.config)?;
     if loaded.is_none() {
         eprintln!(
-            "note: no config file ({}), using defaults",
+            "not: config dosyasi yok ({}), varsayilanlar kullaniliyor",
             args.config.display()
         );
     }
@@ -273,8 +295,8 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
                 .map(|value| from_base(&base, value))
         })
         .unwrap_or_else(|| {
-            
-            
+            // Next to the provisioning db, so two instances never share a
+            // redb file (and its lock).
             let stem = db
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().to_string())
@@ -303,7 +325,10 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
         .unwrap_or_else(|| db.with_file_name(format!("{file_stem}-server.key")));
 
     Ok(Settings {
-        http_bind: args.bind.clone().unwrap_or_else(|| file.server.bind.clone()),
+        http_bind: args
+            .bind
+            .clone()
+            .unwrap_or_else(|| file.server.bind.clone()),
         http_port: args.port.unwrap_or(file.server.port),
         token,
         admin_keys: args
@@ -379,11 +404,18 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             .default_transport
             .clone()
             .unwrap_or_else(|| file.server.default_transport.clone()),
+        poll: config::PollSection {
+            interval_secs: args.poll_interval.unwrap_or(file.poll.interval_secs),
+            sections: args.poll_sections.unwrap_or(file.poll.sections),
+            min_next_ms: args.poll_min_next_ms.unwrap_or(file.poll.min_next_ms),
+            drain_ms: args.poll_drain_ms.unwrap_or(file.poll.drain_ms),
+            max_rps: args.poll_max_rps.unwrap_or(file.poll.max_rps),
+            attach_ttl_secs: args.poll_attach_ttl.unwrap_or(file.poll.attach_ttl_secs),
+            attach_max_secs: args.poll_attach_max.unwrap_or(file.poll.attach_max_secs),
+            ..file.poll.clone()
+        },
         ui_token,
-        ui_bind: args
-            .ui_bind
-            .clone()
-            .unwrap_or_else(|| file.ui.bind.clone()),
+        ui_bind: args.ui_bind.clone().unwrap_or_else(|| file.ui.bind.clone()),
         ui_port: args.ui_port.unwrap_or(file.ui.port),
         ui_allow,
         firewall,
@@ -409,8 +441,8 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
     })
 }
 
-
-
+/// The address agents should dial when the operator did not name one: the
+/// primary outbound address of this host. A UDP connect sends no packets.
 fn detected_public_host() -> String {
     std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|socket| {
@@ -426,12 +458,10 @@ fn looks_loopback(bind: &str) -> bool {
     if bind.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    bind.parse()
-        .map(access::is_loopback)
-        .unwrap_or(false)
+    bind.parse().map(access::is_loopback).unwrap_or(false)
 }
 
-
+/// `0` means "pick one": start from `base` when it is a real port.
 fn derived(base: u16, offset: u16, requested: u16) -> u16 {
     if requested != 0 {
         requested
@@ -481,10 +511,24 @@ pub async fn run(args: ServeArgs) {
         &settings.campaign,
     ));
     println!("noise public key: {}", state.noise_keys.public_hex());
-    *state.agent_binary.lock().expect("agent binary") = settings
-        .agent_binary
-        .clone()
-        .filter(|path| path.exists());
+    *state.poll.lock().expect("poll settings") = settings.poll.clone();
+    state
+        .registry
+        .set_offline_after(settings.poll.offline_after_ms());
+    // Expire live attaches that went quiet; sweep is cheap and only touches
+    // the in-memory table.
+    tokio::spawn({
+        let state = state.clone();
+        async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            loop {
+                tick.tick().await;
+                crate::attach::sweep(&state, crate::attach::now_ms());
+            }
+        }
+    });
+    *state.agent_binary.lock().expect("agent binary") =
+        settings.agent_binary.clone().filter(|path| path.exists());
     if let Ok(mut suffix) = state.dns_suffix.lock() {
         *suffix = settings.dns_suffix.clone();
     }
@@ -521,20 +565,31 @@ pub async fn run(args: ServeArgs) {
         }
     }
     *state.ui_token.lock().expect("ui token") = settings.ui_token.clone();
-    
+    // Set the policy before the first listener accepts a connection.
     *state.access.lock().expect("access") = AccessPolicy {
         ui: settings.ui_allow.clone(),
         firewall: settings.firewall.clone(),
     };
 
-    let listener = match tokio::net::TcpListener::bind((settings.http_bind.as_str(), settings.http_port)).await {
+    let listener = match tokio::net::TcpListener::bind((
+        settings.http_bind.as_str(),
+        settings.http_port,
+    ))
+    .await
+    {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("bind {}:{}: {error}", settings.http_bind, settings.http_port);
+            eprintln!(
+                "bind {}:{}: {error}",
+                settings.http_bind, settings.http_port
+            );
             std::process::exit(1);
         }
     };
     let port = listener.local_addr().expect("local addr").port();
+    state
+        .http_port
+        .store(port, std::sync::atomic::Ordering::SeqCst);
     println!("listening on {port}");
     tracing::info!(bind = %settings.http_bind, port, "http/websocket listener up");
 
@@ -546,8 +601,8 @@ pub async fn run(args: ServeArgs) {
             tracing::info!(bind = %settings.dns_bind, port, "dns tunnel listener up");
         }
         Err(error) => {
-            
-            
+            // A port already in use must not take the whole daemon down:
+            // ws/http/mail keep working without the DNS path.
             eprintln!(
                 "dns bind on {}:{}: {error} (dns disabled)",
                 settings.dns_bind, settings.dns_port
@@ -578,7 +633,7 @@ pub async fn run(args: ServeArgs) {
             settings.mail.pass.clone(),
             settings.mail.address.clone(),
         ) else {
-            eprintln!("--mail-read, --mail-user, --mail-pass, --mail-address are required for mail");
+            eprintln!("mail icin --mail-read, --mail-user, --mail-pass, --mail-address gerekli");
             std::process::exit(1);
         };
         let config = match c2_mail::MailConfig::new(&smtp, &read, &user, &pass) {
@@ -655,12 +710,12 @@ pub async fn run(args: ServeArgs) {
         }
     }
 
-    
-    
+    // The operator surface is a separate listener. It defaults to loopback so
+    // the only way in from another machine is an ssh port forward.
     let mut ui_bound: Option<u16> = None;
     if settings.ui_token.is_some() {
-        
-        
+        // Ephemeral http port means ephemeral everything: deriving +2 could
+        // collide with another process on a busy host.
         let ui_port = if settings.ui_port != 0 {
             settings.ui_port
         } else if settings.http_port == 0 {
@@ -677,7 +732,8 @@ pub async fn run(args: ServeArgs) {
                 tokio::spawn(async move {
                     let _ = axum::serve(
                         ui_listener,
-                        api_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                        api_app(state)
+                            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
                     )
                     .await;
                 });
@@ -686,7 +742,7 @@ pub async fn run(args: ServeArgs) {
                     tracing::info!(port = bound, "web ui and rest api up (loopback only)");
                     println!("web ui: http://127.0.0.1:{bound}/api/ui");
                     println!(
-                        "remote access: ssh -L {bound}:127.0.0.1:{bound} <user>@<server>"
+                        "uzaktan erisim: ssh -L {bound}:127.0.0.1:{bound} <kullanici>@<sunucu>"
                     );
                 } else {
                     tracing::warn!(
@@ -695,7 +751,7 @@ pub async fn run(args: ServeArgs) {
                         "web ui exposed on the network"
                     );
                     println!(
-                        "warning: the web UI is open on {}:{} (set [ui] bind = \"127.0.0.1\" for ssh-only access)",
+                        "uyari: web ui {}:{} uzerinde acik (sadece ssh ile erisim icin [ui] bind = \"127.0.0.1\")",
                         settings.ui_bind, bound
                     );
                 }
@@ -711,7 +767,7 @@ pub async fn run(args: ServeArgs) {
         tracing::info!("web ui disabled (start with --ui-token to enable)");
     }
 
-    
+    // ---- mesh ------------------------------------------------------------
     if let Some(secret) = crate::mesh::Mesh::secret_from(&settings.mesh_secret) {
         let node = if settings.mesh_node.trim().is_empty() {
             std::env::var("COMPUTERNAME")
@@ -773,8 +829,8 @@ pub async fn run(args: ServeArgs) {
         crate::mesh::start_dialer(mesh, state.clone(), settings.mesh_peers.clone());
     }
 
-    
-    
+    // Firewall: in-process rules live in the state; iptables rules are
+    // inserted now that every port is known.
     let mut firewall = settings.firewall.clone();
     firewall.ports = if settings.firewall_ports.is_empty() {
         let mut ports = vec![PortRule::tcp(port)];
@@ -796,13 +852,15 @@ pub async fn run(args: ServeArgs) {
             .map(PortRule::tcp)
             .collect()
     };
-    if firewall.mode == FirewallMode::Native && firewall.allow.is_empty() && !firewall.allow_loopback
+    if firewall.mode == FirewallMode::Native
+        && firewall.allow.is_empty()
+        && !firewall.allow_loopback
     {
-        eprintln!("warning: firewall is native and the allow list is empty - everyone outside loopback is blocked");
+        eprintln!("uyari: firewall native ve allow listesi bos - loopback disinda herkes engelli");
     }
     if let Err(error) = access::apply_iptables(&firewall) {
-        
-        
+        // Fail closed: a configured firewall that cannot be installed must
+        // not leave the operator believing the ports are protected.
         eprintln!("firewall: {error}");
         std::process::exit(1);
     }
@@ -864,8 +922,8 @@ pub async fn run(args: ServeArgs) {
 
     tracing::info!("shutting down");
     let _ = shutdown_tx.send(());
-    
-    
+    // Live websocket agents and long-poll waiters would keep graceful
+    // shutdown open; give it a moment, then leave.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
     access::cleanup_iptables(&firewall);
     println!("stopped");

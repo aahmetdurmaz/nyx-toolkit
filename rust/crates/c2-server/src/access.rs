@@ -1,18 +1,18 @@
-
-
-
-
-
-
-
-
-
-
+//! Who may reach the server, and where the operator surface listens.
+//!
+//! Two independent layers:
+//!
+//! * the **operator surface** (`/api`, the web UI) has its own bind address
+//!   and its own allow list; it defaults to loopback so the only way in is an
+//!   SSH port forward from the machine itself;
+//! * the **network firewall** for every listener, configured as a list of
+//!   allowed peers and enforced either in-process (`native`) or by inserting
+//!   iptables rules when the server starts (`iptables`).
 
 use std::net::{IpAddr, SocketAddr};
 use std::process::Command;
 
-
+/// An IP address or a CIDR block (`10.0.0.0/8`, `127.0.0.1`, `::1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpNet {
     addr: IpAddr,
@@ -28,18 +28,18 @@ impl IpNet {
         };
         let addr: IpAddr = addr_text
             .parse()
-            .map_err(|_| format!("invalid ip: {text}"))?;
+            .map_err(|_| format!("gecersiz ip: {text}"))?;
         let max = if addr.is_ipv4() { 32 } else { 128 };
         let prefix = match prefix_text {
             Some(prefix) => prefix
                 .parse::<u8>()
-                .map_err(|_| format!("invalid prefix: {text}"))?,
+                .map_err(|_| format!("gecersiz prefix: {text}"))?,
             None => max,
         };
         if prefix > max {
-            return Err(format!("invalid prefix: {text}"));
+            return Err(format!("gecersiz prefix: {text}"));
         }
-        
+        // `::ffff:127.0.0.1` is just 127.0.0.1 written the long way.
         let (addr, prefix) = match addr {
             IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
                 Some(v4) if prefix >= 96 => (IpAddr::V4(v4), prefix - 96),
@@ -85,7 +85,7 @@ impl std::fmt::Display for IpNet {
     }
 }
 
-
+/// `::ffff:127.0.0.1` and `127.0.0.1` are the same peer.
 fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
@@ -97,7 +97,7 @@ pub fn is_loopback(ip: IpAddr) -> bool {
     canonical(ip).is_loopback()
 }
 
-
+/// A parsed allow list. An empty list means "no restriction".
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
     nets: Vec<IpNet>,
@@ -122,7 +122,7 @@ impl Rules {
         self.nets.is_empty() || self.nets.iter().any(|net| net.contains(ip))
     }
 
-    
+    /// Everything this list covers, in the form iptables understands.
     pub fn source_list(&self) -> Vec<String> {
         self.nets.iter().map(IpNet::to_string).collect()
     }
@@ -131,9 +131,9 @@ impl Rules {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirewallMode {
     Off,
-    
+    /// Enforced by the server itself on every listener.
     Native,
-    
+    /// Enforced by iptables rules inserted at startup.
     Iptables,
 }
 
@@ -144,7 +144,7 @@ impl FirewallMode {
             "native" | "app" | "userspace" => Ok(Self::Native),
             "iptables" | "kernel" => Ok(Self::Iptables),
             other => Err(format!(
-                "invalid firewall mode: {other} (off, native, iptables)"
+                "gecersiz firewall modu: {other} (off, native, iptables)"
             )),
         }
     }
@@ -201,7 +201,7 @@ pub struct Firewall {
     pub allow: Rules,
     pub allow_loopback: bool,
     pub ports: Vec<PortRule>,
-    
+    /// iptables chain name.
     pub chain: String,
 }
 
@@ -218,7 +218,7 @@ impl Default for Firewall {
 }
 
 impl Firewall {
-    
+    /// Applied to a peer address by the in-process listeners.
     pub fn allows(&self, ip: IpAddr) -> bool {
         if self.mode != FirewallMode::Native {
             return true;
@@ -232,7 +232,7 @@ impl Firewall {
 
 #[derive(Debug, Clone, Default)]
 pub struct AccessPolicy {
-    
+    /// Peers allowed to reach the REST API and the web UI.
     pub ui: Rules,
     pub firewall: Firewall,
 }
@@ -251,7 +251,7 @@ impl AccessPolicy {
     }
 }
 
-
+/// Programs the kernel firewall. No-op unless the mode is `iptables`.
 pub fn apply_iptables(firewall: &Firewall) -> Result<(), String> {
     if firewall.mode != FirewallMode::Iptables {
         return Ok(());
@@ -259,7 +259,7 @@ pub fn apply_iptables(firewall: &Firewall) -> Result<(), String> {
     if firewall.ports.is_empty() {
         return Err("iptables: korunacak port yok".to_string());
     }
-    
+    // Create (or reuse) the chain and rebuild it from the config.
     let _ = iptables(&["-N", &firewall.chain]);
     iptables(&["-F", &firewall.chain])?;
     if firewall.allow_loopback {
@@ -294,7 +294,7 @@ pub fn apply_iptables(firewall: &Firewall) -> Result<(), String> {
     Ok(())
 }
 
-
+/// Removes the jump rules and the chain again (best effort).
 pub fn cleanup_iptables(firewall: &Firewall) {
     if firewall.mode != FirewallMode::Iptables {
         return;
@@ -321,7 +321,7 @@ fn iptables_owned(args: &[String]) -> Result<(), String> {
         .arg("5")
         .args(args)
         .output()
-        .map_err(|error| format!("could not run iptables: {error}"))?;
+        .map_err(|error| format!("iptables calistirilamadi: {error}"))?;
     if output.status.success() {
         return Ok(());
     }
@@ -345,8 +345,8 @@ mod tests {
     fn cidr_matching() {
         assert!(net("10.0.0.0/8").contains(ip("10.1.2.3")));
         assert!(!net("10.0.0.0/8").contains(ip("11.0.0.0")));
-        assert!(net("10.0.0.0/24").contains(ip("10.0.0.5")));
-        assert!(!net("10.0.0.0/24").contains(ip("10.0.1.1")));
+        assert!(net("192.168.10.0/24").contains(ip("192.168.10.105")));
+        assert!(!net("192.168.10.0/24").contains(ip("192.168.11.1")));
         assert!(net("127.0.0.1").contains(ip("127.0.0.1")));
         assert!(net("::1").contains(ip("::1")));
         assert!(net("::ffff:127.0.0.1").contains(ip("127.0.0.1")));
@@ -367,13 +367,13 @@ mod tests {
     fn firewall_native_blocks_unknown_peers() {
         let firewall = Firewall {
             mode: FirewallMode::Native,
-            allow: Rules::parse(&["10.0.0.0/24"]).expect("rules"),
+            allow: Rules::parse(&["192.168.10.0/24"]).expect("rules"),
             allow_loopback: true,
             ..Firewall::default()
         };
         assert!(firewall.allows(ip("127.0.0.1")));
-        assert!(firewall.allows(ip("10.0.0.5")));
-        assert!(!firewall.allows(ip("10.0.1.5")));
+        assert!(firewall.allows(ip("192.168.10.105")));
+        assert!(!firewall.allows(ip("192.168.11.105")));
 
         let strict = Firewall {
             allow_loopback: false,
