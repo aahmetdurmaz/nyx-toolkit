@@ -17,6 +17,57 @@ pub struct FileConfig {
     pub mail: MailSection,
     pub firewall: FirewallSection,
     pub mesh: MeshSection,
+    pub poll: PollSection,
+}
+
+/// Poll transport pacing. The server owns the fleet's rhythm: every poll reply
+/// carries `nextMs`, and these values bound how that number is computed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PollSection {
+    /// How often a healthy agent polls.
+    pub interval_secs: u64,
+    /// Scheduling buckets inside one interval; agents are spread across them.
+    pub sections: u32,
+    /// Extra spread applied to drain replies so a bulk command is not a burst.
+    pub jitter_ms: u64,
+    /// Floor for two polls from the same agent.
+    pub min_next_ms: u64,
+    /// Fast turn while work is being drained.
+    pub drain_ms: u64,
+    /// Safety valve: above this many polls per second, replies stretch.
+    pub max_rps: u32,
+    /// How long a live WS attach may sit idle before dropping back to poll.
+    pub attach_ttl_secs: u64,
+    /// Absolute cap on one assemble session.
+    pub attach_max_secs: u64,
+}
+
+impl Default for PollSection {
+    fn default() -> Self {
+        Self {
+            interval_secs: 5,
+            sections: 5,
+            jitter_ms: 250,
+            min_next_ms: 200,
+            drain_ms: 750,
+            max_rps: 5_000,
+            attach_ttl_secs: 300,
+            attach_max_secs: 7_200,
+        }
+    }
+}
+
+impl PollSection {
+    pub fn interval_ms(&self) -> u64 {
+        self.interval_secs.max(1) * 1_000
+    }
+
+    /// Pull agents are silent only after several missed polls; the fixed 45 s
+    /// floor keeps the old behaviour for tiny intervals.
+    pub fn offline_after_ms(&self) -> u64 {
+        self.interval_ms().saturating_mul(6).max(45_000)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -89,7 +140,7 @@ impl Default for Server {
             gateway_port: None,
             dns_bind: "0.0.0.0".to_string(),
             dns_port: 5353,
-            default_transport: "ws".to_string(),
+            default_transport: "poll".to_string(),
             db: "c2.db".to_string(),
             downloads_dir: "downloads".to_string(),
             log_file: "c2-server.log".to_string(),
@@ -195,6 +246,25 @@ pub fn load(path: &Path) -> Result<Option<FileConfig>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_section_fills_missing_values() {
+        let config = FileConfig::parse("[poll]\ninterval_secs = 10\n").expect("parse");
+        assert_eq!(config.poll.interval_secs, 10);
+        assert_eq!(config.poll.sections, 5);
+        assert_eq!(config.poll.interval_ms(), 10_000);
+        assert_eq!(config.poll.offline_after_ms(), 60_000);
+    }
+
+    #[test]
+    fn offline_threshold_has_a_floor() {
+        assert_eq!(PollSection::default().offline_after_ms(), 45_000);
+    }
+
+    #[test]
+    fn default_transport_is_poll() {
+        assert_eq!(Server::default().default_transport, "poll");
+    }
 
     #[test]
     fn defaults_keep_the_ui_on_loopback() {

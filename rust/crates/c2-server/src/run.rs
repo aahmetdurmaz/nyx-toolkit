@@ -106,6 +106,27 @@ pub struct ServeArgs {
     /// Transport handed to agents that have no provisioning record yet.
     #[arg(long)]
     default_transport: Option<String>,
+    /// Poll interval, in seconds (default: 5).
+    #[arg(long = "poll-interval")]
+    poll_interval: Option<u64>,
+    /// Scheduling buckets inside one poll interval (default: 5).
+    #[arg(long = "poll-sections")]
+    poll_sections: Option<u32>,
+    /// Minimum spacing between two polls from one agent, ms (default: 200).
+    #[arg(long = "poll-min-next-ms")]
+    poll_min_next_ms: Option<u64>,
+    /// Fast-turn spacing while draining work, ms (default: 750).
+    #[arg(long = "poll-drain-ms")]
+    poll_drain_ms: Option<u64>,
+    /// Polls per second allowed before replies stretch (default: 5000).
+    #[arg(long = "poll-max-rps")]
+    poll_max_rps: Option<u32>,
+    /// Idle lifetime of a live WS attach, seconds (default: 300).
+    #[arg(long = "poll-attach-ttl")]
+    poll_attach_ttl: Option<u64>,
+    /// Absolute lifetime of one live WS attach, seconds (default: 7200).
+    #[arg(long = "poll-attach-max")]
+    poll_attach_max: Option<u64>,
     /// Log every command and frame, not just connections and sessions.
     #[arg(long)]
     debug: bool,
@@ -164,6 +185,7 @@ struct Settings {
     gateway_bind: String,
     gateway_port: Option<u16>,
     default_transport: String,
+    poll: config::PollSection,
     ui_token: Option<String>,
     ui_bind: String,
     ui_port: u16,
@@ -379,6 +401,16 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             .default_transport
             .clone()
             .unwrap_or_else(|| file.server.default_transport.clone()),
+        poll: config::PollSection {
+            interval_secs: args.poll_interval.unwrap_or(file.poll.interval_secs),
+            sections: args.poll_sections.unwrap_or(file.poll.sections),
+            min_next_ms: args.poll_min_next_ms.unwrap_or(file.poll.min_next_ms),
+            drain_ms: args.poll_drain_ms.unwrap_or(file.poll.drain_ms),
+            max_rps: args.poll_max_rps.unwrap_or(file.poll.max_rps),
+            attach_ttl_secs: args.poll_attach_ttl.unwrap_or(file.poll.attach_ttl_secs),
+            attach_max_secs: args.poll_attach_max.unwrap_or(file.poll.attach_max_secs),
+            ..file.poll.clone()
+        },
         ui_token,
         ui_bind: args
             .ui_bind
@@ -481,6 +513,9 @@ pub async fn run(args: ServeArgs) {
         &settings.campaign,
     ));
     println!("noise public key: {}", state.noise_keys.public_hex());
+    state
+        .registry
+        .set_offline_after(settings.poll.offline_after_ms());
     *state.agent_binary.lock().expect("agent binary") = settings
         .agent_binary
         .clone()

@@ -35,6 +35,25 @@ dns_suffix = "c2t"                    # DNS tunel son eki; kampanya basina degis
 beacon_port = 0
 # session_ttl_secs = 43200   # 12 saat; her check-in'de yenilenir
 # enroll_ttl_secs = 3600     # enrollment token ömrü
+# Provisioning kaydı olmayan agent'lara verilecek varsayılan taşıma.
+# Varsayılan: poll (WS yalnızca --transport ws veya operatör attach'i ile).
+default_transport = "poll"
+
+[poll]
+# Agent'ların poll periyodu (sn) ve periyot içindeki zaman dilimi sayısı.
+# Sunucu her cevapta nextMs döndürür; agent'lar bu dilimlere dağıtılır.
+interval_secs = 5
+sections = 5
+# Kuyruk boşalırken hızlı tur aralığı ve dağıtım jitter'ı (ms).
+drain_ms = 750
+jitter_ms = 250
+# Aynı agent'tan iki poll arası asgari boşluk (eski agent koruması).
+min_next_ms = 200
+# Saniyelik poll üst sınırı; aşılırsa cevaplar 4 kata kadar uzatılır.
+max_rps = 5000
+# Operatörün açtığı canlı WS oturumunun boşta ve mutlak ömrü (sn).
+attach_ttl_secs = 300
+attach_max_secs = 7200
 
 [ui]
 # Operatör arayüzü AYRI bir dinleyicidir ve varsayılan olarak sadece
