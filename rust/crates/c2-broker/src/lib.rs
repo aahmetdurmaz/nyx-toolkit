@@ -116,8 +116,17 @@ impl Broker {
     }
 
     fn conn(&self) -> Result<Connection, String> {
-        Connection::open(&self.path)
-            .map_err(|error| format!("broker db {}: {error}", self.path.display()))
+        let conn = Connection::open(&self.path)
+            .map_err(|error| format!("broker db {}: {error}", self.path.display()))?;
+        // WAL keeps a burst of first-contact writes from serialising on the
+        // rollback journal's fsyncs; NORMAL is safe with WAL, and the busy
+        // timeout turns lock contention into a short wait instead of an error.
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        );
+        Ok(conn)
     }
 
     fn forget(&self, agent: &str) {

@@ -87,7 +87,17 @@ impl ProvisionStore {
     }
 
     fn conn(&self) -> Result<Connection, String> {
-        Connection::open(&self.path).map_err(|error| format!("db {}: {error}", self.path.display()))
+        let conn = Connection::open(&self.path)
+            .map_err(|error| format!("db {}: {error}", self.path.display()))?;
+        // A fleet-wide first contact can register thousands of agents at once;
+        // WAL + NORMAL keeps those writes from serialising on fsyncs, and the
+        // busy timeout absorbs the remaining lock contention.
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        );
+        Ok(conn)
     }
 
     pub fn get(&self, id: &str) -> Option<Provisioned> {
