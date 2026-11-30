@@ -510,7 +510,7 @@ async fn poll(
     State(state): State<Arc<AppState>>,
     Query(query): Query<PollQuery>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    _body: Bytes,
+    body: Bytes,
 ) -> Response {
     let Some(agent) = query.agent else {
         return bad_request("agent-required");
@@ -521,6 +521,13 @@ async fn poll(
         .lock()
         .expect("agent ips")
         .insert(agent.clone(), peer.ip().to_string());
+    // The first poll carries the hello, so a poll-only agent is listed without
+    // needing the separate heartbeat loop.
+    if !body.is_empty() && state.registry.get_agent(&agent).is_none() {
+        if let Ok(hello) = serde_json::from_slice::<Value>(&body) {
+            register_poll_agent(&state, &agent, &hello);
+        }
+    }
     state.registry.touch_agent(&agent);
     // A client that ignores `nextMs` (an older agent) must not hammer us: the
     // claim holds the reply until its minimum spacing has passed.
@@ -659,6 +666,49 @@ async fn result(State(state): State<Arc<AppState>>, body: axum::body::Body) -> R
     ok()
 }
 
+/// First-contact registration for a pull agent. Poll agents have no socket, so
+/// their hello arrives either as a heartbeat body or as the body of their
+/// first poll; both paths land here.
+fn register_poll_agent(state: &Arc<AppState>, agent_id: &str, value: &Value) {
+    let tags = value
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let tags = state.effective_tags(agent_id, tags);
+    state.registry.upsert_agent(Agent {
+        id: agent_id.to_string(),
+        host: value
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        user: value
+            .get("user")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        os: value
+            .get("os")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        tags,
+        transport: Transport::Poll,
+        last_seen: 0,
+        last_beacon: 0,
+        connected: false,
+    });
+    state.registry.set_transport(agent_id, Transport::Poll);
+    state.register_messages(agent_id);
+}
+
 async fn heartbeat(State(state): State<Arc<AppState>>, body: axum::body::Body) -> Response {
     let body = match read_body(body, MAX_BODY).await {
         Ok(bytes) => bytes,
@@ -669,42 +719,7 @@ async fn heartbeat(State(state): State<Arc<AppState>>, body: axum::body::Body) -
     };
     if let Some(agent_id) = value.get("agent").and_then(Value::as_str) {
         if state.registry.get_agent(agent_id).is_none() {
-            let tags = value
-                .get("tags")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let tags = state.effective_tags(agent_id, tags);
-            state.registry.upsert_agent(Agent {
-                id: agent_id.to_string(),
-                host: value
-                    .get("host")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                user: value
-                    .get("user")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                os: value
-                    .get("os")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                tags,
-                transport: Transport::Poll,
-                last_seen: 0,
-                last_beacon: 0,
-                connected: false,
-            });
-            state.registry.set_transport(agent_id, Transport::Poll);
+            register_poll_agent(&state, agent_id, &value);
         }
         state.registry.touch_agent(agent_id);
         // A heartbeat only ever comes from the pull transport.
