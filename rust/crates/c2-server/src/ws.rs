@@ -175,6 +175,10 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                 agent_id = Some(id.clone());
                                 hellod = true;
                                 state.register_messages(&id);
+                                // A ws hello from an agent whose baseline is
+                                // poll is a leftover socket (crashed server,
+                                // finished attach): send it back.
+                                crate::attach::reconcile(&state, &id);
                                 drain(&state, &id, &mut sink).await;
                             }
                             Some(msg::DONE) => {

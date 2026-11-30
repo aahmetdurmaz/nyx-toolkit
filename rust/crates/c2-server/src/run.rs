@@ -517,6 +517,18 @@ pub async fn run(args: ServeArgs) {
     state
         .registry
         .set_offline_after(settings.poll.offline_after_ms());
+    // Expire live attaches that went quiet; sweep is cheap and only touches
+    // the in-memory table.
+    tokio::spawn({
+        let state = state.clone();
+        async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            loop {
+                tick.tick().await;
+                crate::attach::sweep(&state, crate::attach::now_ms());
+            }
+        }
+    });
     *state.agent_binary.lock().expect("agent binary") = settings
         .agent_binary
         .clone()

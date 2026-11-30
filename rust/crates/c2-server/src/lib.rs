@@ -4,6 +4,7 @@ pub mod access;
 pub mod admin;
 pub mod admin_auth;
 pub mod api;
+pub mod attach;
 pub mod beacon;
 pub mod config;
 pub mod dns;
@@ -112,6 +113,8 @@ pub struct AppState {
     pub poll_window: Mutex<(u64, u32)>,
     /// Port agents reach; the attach upgrade derives a ws URL from it.
     pub http_port: AtomicU16,
+    /// Live websocket attaches (poll agent -> ephemeral ws).
+    pub attaches: Mutex<HashMap<String, attach::Entry>>,
 }
 
 /// Durable file locations owned by the server.
@@ -189,6 +192,7 @@ impl AppState {
             poll: Mutex::new(crate::config::PollSection::default()),
             poll_window: Mutex::new((0, 0)),
             http_port: AtomicU16::new(0),
+            attaches: Mutex::new(HashMap::new()),
         }
     }
 
@@ -529,6 +533,9 @@ async fn poll(
         }
     }
     state.registry.touch_agent(&agent);
+    // A poll is proof the agent is on the pull transport, including right
+    // after a live swap away from ws/dns/mail.
+    state.registry.set_transport(&agent, Transport::Poll);
     // A client that ignores `nextMs` (an older agent) must not hammer us: the
     // claim holds the reply until its minimum spacing has passed.
     let wait = state.registry.claim_poll(&agent, settings.min_next_ms);
