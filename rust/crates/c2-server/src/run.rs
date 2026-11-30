@@ -513,6 +513,7 @@ pub async fn run(args: ServeArgs) {
         &settings.campaign,
     ));
     println!("noise public key: {}", state.noise_keys.public_hex());
+    *state.poll.lock().expect("poll settings") = settings.poll.clone();
     state
         .registry
         .set_offline_after(settings.poll.offline_after_ms());
@@ -570,6 +571,7 @@ pub async fn run(args: ServeArgs) {
         }
     };
     let port = listener.local_addr().expect("local addr").port();
+    state.http_port.store(port, std::sync::atomic::Ordering::SeqCst);
     println!("listening on {port}");
     tracing::info!(bind = %settings.http_bind, port, "http/websocket listener up");
 

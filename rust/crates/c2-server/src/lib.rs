@@ -12,6 +12,7 @@ pub mod gateway;
 pub mod logging;
 pub mod mail;
 pub mod mesh;
+pub mod pollplan;
 pub mod provision;
 pub mod run;
 pub mod stage;
@@ -21,9 +22,9 @@ pub use c2_identity as session;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Query, Request, State};
@@ -38,7 +39,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-pub const POLL_HOLD: Duration = Duration::from_millis(25_000);
 pub const MAX_BODY: usize = 64 * 1024;
 pub const MAX_RESULT_BODY: usize = 16 * 1024 * 1024;
 
@@ -106,6 +106,12 @@ pub struct AppState {
     pub mesh: Mutex<Option<Arc<mesh::Mesh>>>,
     /// Agent binary handed to `/stage/<token>` (None = staging disabled).
     pub agent_binary: Mutex<Option<std::path::PathBuf>>,
+    /// Poll pacing, filled from `[poll]` / CLI at startup.
+    pub poll: Mutex<crate::config::PollSection>,
+    /// Current one-second poll counter (the load valve).
+    pub poll_window: Mutex<(u64, u32)>,
+    /// Port agents reach; the attach upgrade derives a ws URL from it.
+    pub http_port: AtomicU16,
 }
 
 /// Durable file locations owned by the server.
@@ -180,6 +186,9 @@ impl AppState {
             dns_suffix: Mutex::new(c2_dns::DEFAULT_SUFFIX.to_string()),
             mesh: Mutex::new(None),
             agent_binary: Mutex::new(None),
+            poll: Mutex::new(crate::config::PollSection::default()),
+            poll_window: Mutex::new((0, 0)),
+            http_port: AtomicU16::new(0),
         }
     }
 
@@ -497,12 +506,29 @@ struct PollQuery {
     agent: Option<String>,
 }
 
-async fn poll(State(state): State<Arc<AppState>>, Query(query): Query<PollQuery>) -> Response {
+async fn poll(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PollQuery>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    _body: Bytes,
+) -> Response {
     let Some(agent) = query.agent else {
         return bad_request("agent-required");
     };
+    let settings = state.poll.lock().expect("poll settings").clone();
+    state
+        .agent_ips
+        .lock()
+        .expect("agent ips")
+        .insert(agent.clone(), peer.ip().to_string());
     state.registry.touch_agent(&agent);
-    let work = state.registry.wait_for_work(&agent, POLL_HOLD).await;
+    // A client that ignores `nextMs` (an older agent) must not hammer us: the
+    // claim holds the reply until its minimum spacing has passed.
+    let wait = state.registry.claim_poll(&agent, settings.min_next_ms);
+    if wait > 0 {
+        tokio::time::sleep(Duration::from_millis(wait.min(settings.interval_ms()))).await;
+    }
+    let work = state.registry.collect_work(&agent);
     if !work.is_empty() {
         tracing::debug!(
             agent = %agent,
@@ -529,13 +555,36 @@ async fn poll(State(state): State<Arc<AppState>>, Query(query): Query<PollQuery>
         .iter()
         .map(c2_broker::Message::to_frame)
         .collect();
+    let (schedule, section) = state.registry.schedule(
+        &agent,
+        settings.interval_ms(),
+        settings.sections,
+        settings.min_next_ms,
+    );
+    let rps = poll_tick(&state);
+    let next = pollplan::reply_next(schedule, !work.is_empty(), &agent, &settings, rps);
     Json(json!({
         "tasks": tasks,
         "ptyIn": work.pty_in,
         "control": control,
         "messages": messages,
+        "nextMs": next,
+        "section": section,
     }))
     .into_response()
+}
+
+fn poll_tick(state: &Arc<AppState>) -> u32 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut window = state.poll_window.lock().expect("poll window");
+    if window.0 != now {
+        *window = (now, 0);
+    }
+    window.1 += 1;
+    window.1
 }
 
 #[allow(clippy::result_large_err)]
@@ -729,7 +778,7 @@ async fn ui_guard(
 pub fn app(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/health", get(health))
-        .route("/poll", get(poll))
+        .route("/poll", get(poll).post(poll))
         .route("/result", post(result))
         .route("/heartbeat", post(heartbeat))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
