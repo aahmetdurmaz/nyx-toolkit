@@ -7,6 +7,7 @@
 //!
 //! Tables live in the same database file the server already uses.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -55,6 +56,10 @@ pub struct Broker {
     path: PathBuf,
     retention: i64,
     lock: Mutex<()>,
+    /// Agents whose inbox was empty at the last check. A poll on a quiet
+    /// fleet then costs no SQLite round-trip; publish/ack/subscribe clear the
+    /// entry so nothing is ever missed.
+    empty: Mutex<HashSet<String>>,
 }
 
 fn now_ms() -> u64 {
@@ -77,6 +82,7 @@ impl Broker {
             path: path.to_path_buf(),
             retention: retention.max(1),
             lock: Mutex::new(()),
+            empty: Mutex::new(HashSet::new()),
         };
         broker
             .conn()?
@@ -114,6 +120,12 @@ impl Broker {
             .map_err(|error| format!("broker db {}: {error}", self.path.display()))
     }
 
+    fn forget(&self, agent: &str) {
+        if let Ok(mut set) = self.empty.lock() {
+            set.remove(agent);
+        }
+    }
+
     /// Registers the agent and its default subscriptions: everything
     /// broadcast plus a private topic for direct messages.
     pub fn ensure_agent(&self, agent: &str) -> Result<(), String> {
@@ -125,6 +137,7 @@ impl Broker {
             )
             .map_err(|error| error.to_string())?;
         }
+        self.forget(agent);
         Ok(())
     }
 
@@ -135,6 +148,7 @@ impl Broker {
                 params![agent, topic],
             )
             .map_err(|error| error.to_string())?;
+        self.forget(agent);
         Ok(())
     }
 
@@ -201,6 +215,9 @@ impl Broker {
         )
         .map_err(|error| error.to_string())?;
         let subscribers = self.subscribers_with(&conn, topic);
+        for subscriber in &subscribers {
+            self.forget(subscriber);
+        }
         Ok((message, subscribers))
     }
 
@@ -252,6 +269,29 @@ impl Broker {
             .unwrap_or_default()
     }
 
+    /// Same as [`pending`], but an inbox known to be empty skips SQLite.
+    /// Idle poll traffic is the hot path; publishes and acks clear the cache.
+    pub fn pending_fast(&self, agent: &str, limit: usize) -> Vec<Message> {
+        if self.empty.lock().map(|set| set.contains(agent)).unwrap_or(false) {
+            return Vec::new();
+        }
+        let rows = self.pending(agent, limit);
+        if rows.is_empty() {
+            if let Ok(mut set) = self.empty.lock() {
+                set.insert(agent.to_string());
+            }
+        }
+        rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cached_empty(&self, agent: &str) -> bool {
+        self.empty
+            .lock()
+            .map(|set| set.contains(agent))
+            .unwrap_or(false)
+    }
+
     /// Records the agent's result and advances its cursor for the topic.
     pub fn ack(
         &self,
@@ -285,6 +325,7 @@ impl Broker {
             params![agent, topic, seq],
         )
         .map_err(|error| error.to_string())?;
+        self.forget(agent);
         Ok(())
     }
 
@@ -369,6 +410,19 @@ mod tests {
             std::process::id(),
             now_ms()
         ))
+    }
+
+    #[test]
+    fn empty_cache_skips_sql_and_publish_invalidates_it() {
+        let path = temp_db();
+        let broker = Broker::open(&path).expect("open");
+        broker.subscribe("a1", "ops").expect("subscribe");
+        assert!(broker.pending_fast("a1", 16).is_empty());
+        assert!(broker.is_cached_empty("a1"));
+        broker.publish("ops", "{}").expect("publish");
+        assert!(!broker.is_cached_empty("a1"));
+        assert_eq!(broker.pending_fast("a1", 16).len(), 1);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

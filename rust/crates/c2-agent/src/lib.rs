@@ -430,6 +430,14 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
                             route_incoming(&rt, item);
                         }
                     }
+                    if let Some(items) = value.get("messages").and_then(Value::as_array) {
+                        for item in items {
+                            // Broker deliveries ride the same reply; without
+                            // this the default poll transport would never
+                            // receive a published message.
+                            route_incoming(&rt, item);
+                        }
+                    }
                 }
             }
         }
@@ -1031,7 +1039,9 @@ pub async fn run(args: AgentArgs) {
         };
         let keys = if fileless {
             // Nothing may touch the disk: the identity lives for this run.
-            match memory_keys.lock().expect("keys").as_ref().cloned() {
+            // Drop the lock before generating, or the store below deadlocks.
+            let cached = { memory_keys.lock().expect("keys").as_ref().cloned() };
+            match cached {
                 Some(keys) => keys,
                 None => match c2_noise::StaticKeys::generate() {
                     Ok(keys) => {

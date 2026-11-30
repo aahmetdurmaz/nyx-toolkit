@@ -558,7 +558,7 @@ async fn poll(
         .collect();
     let messages: Vec<Value> = state
         .broker
-        .pending(&agent, 16)
+        .pending_fast(&agent, 16)
         .iter()
         .map(c2_broker::Message::to_frame)
         .collect();
