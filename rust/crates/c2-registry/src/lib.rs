@@ -155,6 +155,11 @@ struct Inner {
     batches: HashMap<u64, Batch>,
     next_task_id: u64,
     next_batch_id: u64,
+    /// Logical time of each agent's last poll, so a client that ignores
+    /// `nextMs` cannot hammer the server.
+    poll_last: HashMap<String, u64>,
+    /// When a pull agent counts as silent (derived from the poll interval).
+    offline_after: u64,
 }
 
 type Now = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -180,7 +185,10 @@ impl Registry {
     pub fn with_clock(now: Now) -> Self {
         let (work_tx, _) = broadcast::channel(1024);
         Self {
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner {
+                offline_after: OFFLINE_MS,
+                ..Inner::default()
+            }),
             now,
             work_tx,
         }
@@ -188,6 +196,39 @@ impl Registry {
 
     fn now(&self) -> u64 {
         (self.now)()
+    }
+
+    /// Offline threshold for pull agents (the server derives it from the
+    /// configured poll interval; never below [`OFFLINE_MS`]).
+    pub fn set_offline_after(&self, ms: u64) {
+        self.lock().offline_after = ms.max(OFFLINE_MS);
+    }
+
+    /// Registers a poll attempt and returns how long the reply must be held so
+    /// two polls from one agent cannot arrive closer than `min_gap_ms`.
+    pub fn claim_poll(&self, agent_id: &str, min_gap_ms: u64) -> u64 {
+        let now = self.now();
+        let mut inner = self.lock();
+        let last = inner.poll_last.get(agent_id).copied().unwrap_or(0);
+        let at = now.max(last.saturating_add(min_gap_ms));
+        inner.poll_last.insert(agent_id.to_string(), at);
+        at - now
+    }
+
+    /// The agent's fixed slot in the poll period and how long until its next
+    /// turn: `(next_ms, section)`.
+    pub fn schedule(
+        &self,
+        agent_id: &str,
+        interval_ms: u64,
+        sections: u32,
+        min_next_ms: u64,
+    ) -> (u64, u32) {
+        let plan = poll::plan_for(agent_id, interval_ms, sections);
+        (
+            poll::next_ms(plan, self.now(), interval_ms, min_next_ms),
+            plan.section,
+        )
     }
 
     pub fn subscribe_work(&self) -> broadcast::Receiver<String> {
@@ -276,7 +317,7 @@ impl Registry {
         inner
             .agents
             .get(agent_id)
-            .map(|agent| now.saturating_sub(agent.last_beacon) <= OFFLINE_MS)
+            .map(|agent| now.saturating_sub(agent.last_beacon) <= inner.offline_after)
             .unwrap_or(false)
     }
 
@@ -317,13 +358,14 @@ impl Registry {
         match inner.agents.get(agent_id) {
             None => true,
             Some(agent) => {
-                let stale = now.saturating_sub(agent.last_seen) > OFFLINE_MS;
+                let threshold = inner.offline_after.max(OFFLINE_MS);
+                let stale = now.saturating_sub(agent.last_seen) > threshold;
                 match agent.transport {
                     // A websocket agent is online while its socket is up, or
                     // while it keeps sending beacons without one.
                     Transport::Ws => {
                         let beaconed = agent.last_beacon > 0
-                            && now.saturating_sub(agent.last_beacon) <= OFFLINE_MS;
+                            && now.saturating_sub(agent.last_beacon) <= threshold;
                         (!agent.connected && !beaconed) || stale
                     }
                     _ => stale,
@@ -487,7 +529,7 @@ impl Registry {
         let _ = self.work_tx.send(agent_id.to_string());
     }
 
-    fn collect_work(&self, agent_id: &str) -> Work {
+    pub fn collect_work(&self, agent_id: &str) -> Work {
         let mut tasks = Vec::new();
         while let Some(task) = self.take(agent_id) {
             tasks.push(task.id);
@@ -608,6 +650,38 @@ mod tests {
         registry.upsert_agent(agent("a1"));
         assert!(!registry.is_agent_offline("a1"));
         clock.store(1000 + OFFLINE_MS + 1, Ordering::SeqCst);
+        assert!(registry.is_agent_offline("a1"));
+    }
+
+    #[test]
+    fn second_poll_is_held_for_the_minimum_gap() {
+        let registry = Registry::new();
+        assert_eq!(registry.claim_poll("a1", 200), 0);
+        let wait = registry.claim_poll("a1", 200);
+        assert!((150..=200).contains(&wait), "wait={wait}");
+    }
+
+    #[test]
+    fn schedule_spreads_agents_and_respects_minimum() {
+        let registry = Registry::new();
+        let mut sections = std::collections::HashSet::new();
+        for n in 0..1_000 {
+            let (next, section) = registry.schedule(&format!("a{n}"), 5_000, 5, 200);
+            assert!((200..=5_000).contains(&next));
+            sections.insert(section);
+        }
+        assert_eq!(sections.len(), 5);
+    }
+
+    #[test]
+    fn offline_threshold_follows_the_configured_interval() {
+        let (clock, now) = manual_clock();
+        let registry = Registry::with_clock(now);
+        registry.set_offline_after(90_000);
+        registry.upsert_agent(agent("a1"));
+        clock.store(1_000 + 60_000, Ordering::SeqCst);
+        assert!(!registry.is_agent_offline("a1"));
+        clock.store(1_000 + 120_000, Ordering::SeqCst);
         assert!(registry.is_agent_offline("a1"));
     }
 
