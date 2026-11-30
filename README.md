@@ -87,6 +87,7 @@ gerçek fileless komut üretir.
 - [HTTP/WS API](docs/api.md) — REST uçları, admin protokolü, örnekler
 - [Windows in-memory loader](docs/winmap.md) — `c2-winmap` derleme/kullanım/teknik notlar
 - [Taşıma protokolleri](docs/transports.md) — poll (varsayılan) / ws (attach) / dns / mail
+- AI ajanı kullanımı: `.claude/skills/c2/SKILL.md` + `c2-admin --json` (tek-atım, JSON zarf)
 - [Admin istemcisi](docs/admin-client.md) — `c2-admin` protokolü (eski istemci, hâlâ çalışır)
 
 ## Doğrulama

@@ -195,3 +195,26 @@ Hatalar düz metin gövde + uygun HTTP kodu döner:
 
 401: eksik/yanlış bearer. 404: bilinmeyen agent/görev/indirme. 400: doğrulama
 hatası (ör. `mode must be periodic or stealth`).
+---
+
+## AI ajanları için `c2-admin --json`
+
+REST API'nin yanında, bir AI ajanının shell'den kullanması için tek-atımlık
+bir yol var: `c2-admin --json <komut>`. Bağlanır, tek komut çalıştırır,
+stdout'a tek JSON zarfı yazar ve çıkar.
+
+```bash
+c2-admin --server ws://127.0.0.1:8080 --identity ~/.ssh/c2_admin --json list
+# {"ok":true,"data":{"agents":[...]}}
+
+c2-admin … --json --wait --timeout 60 run a1 "hostname"
+# {"ok":true,"data":{"task":7,"agent":"a1","result":{"state":"done","exitCode":0,"output":"..."}}}
+```
+
+- Zarf: `{"ok":true,"data":…}` / `{"ok":false,"error":…,"code":…}`.
+- Çıkış kodları: 0 başarı, 1 sunucu/iş hatası, 2 kullanım, 3 zaman aşımı,
+  4 bağlantı/kimlik.
+- Yıkıcı komutlar (`uninstall`, `revoke`, `provision`, `enroll`)
+  `--allow-destructive` ister.
+- Bayraklar komuttan **önce** gelir.
+- Agent tarafındaki rehber: [`.claude/skills/c2/SKILL.md`](../.claude/skills/c2/SKILL.md)
