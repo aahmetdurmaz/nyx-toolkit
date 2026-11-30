@@ -655,7 +655,7 @@ fn resolved_from_args(args: &AgentArgs) -> Result<Resolved, String> {
         if args.dns_server.is_some() {
             "dns".to_string()
         } else {
-            inferred_mail.unwrap_or("ws").to_string()
+            inferred_mail.unwrap_or("poll").to_string()
         }
     } else {
         args.transport.clone()
@@ -743,7 +743,7 @@ fn resolved_from_config(config: &Value, hello: &mut Value) -> Result<Resolved, S
     let transport = config
         .get("transport")
         .and_then(Value::as_str)
-        .unwrap_or("ws")
+        .unwrap_or("poll")
         .to_string();
     let ws_url = config
         .get("wsUrl")
@@ -774,8 +774,16 @@ fn resolved_from_config(config: &Value, hello: &mut Value) -> Result<Resolved, S
     if is_mail && mail.is_none() {
         return Err("provision: mail ayarlari eksik".to_string());
     }
-    if !is_dns && !is_mail && ws_url.is_empty() {
-        return Err("provision: ws endpoint eksik".to_string());
+    if !is_dns && !is_mail {
+        // Poll rides plain HTTP; only WS needs a websocket endpoint.
+        let endpoint = if transport.eq_ignore_ascii_case("poll") {
+            &http_url
+        } else {
+            &ws_url
+        };
+        if endpoint.is_empty() {
+            return Err(format!("provision: {transport} endpoint eksik"));
+        }
     }
     let dns_label = config
         .get("dnsLabel")
@@ -1560,5 +1568,22 @@ fn start_transport(
         handles.push(start_poll(rt.clone(), resolved.http_url.clone()));
     } else {
         handles.push(spawn_ws(rt.clone(), resolved.ws_url.clone(), epoch));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_needs_only_an_http_endpoint() {
+        let mut hello = json!({});
+        let config = json!({
+            "transport": "poll",
+            "httpUrl": "http://127.0.0.1:8080",
+        });
+        let resolved = resolved_from_config(&config, &mut hello).expect("poll config");
+        assert_eq!(resolved.transport, "poll");
+        assert!(resolved.force_poll);
     }
 }

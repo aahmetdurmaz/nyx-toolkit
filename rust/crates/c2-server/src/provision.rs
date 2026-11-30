@@ -319,7 +319,7 @@ fn random_hex(bytes: usize) -> String {
 }
 
 /// Builds the per-agent config. A transport that this server cannot serve is
-/// downgraded to `ws` so an agent is never handed a dead endpoint.
+/// downgraded to `poll` so an agent is never handed a dead endpoint.
 pub fn build_config(
     _agent_id: &str,
     transport: &str,
@@ -328,10 +328,10 @@ pub fn build_config(
 ) -> (String, Value) {
     let mut transport = transport.to_string();
     if transport == "dns" && endpoints.dns_port.is_none() {
-        transport = "ws".to_string();
+        transport = "poll".to_string();
     }
     if transport.starts_with("mail") && endpoints.mail.is_none() {
-        transport = "ws".to_string();
+        transport = "poll".to_string();
     }
     if transport == "mail-imap"
         && endpoints
@@ -339,7 +339,7 @@ pub fn build_config(
             .map(|mail| mail.imap.is_none())
             .unwrap_or(false)
     {
-        transport = "ws".to_string();
+        transport = "poll".to_string();
     }
     if transport == "mail-pop"
         && endpoints
@@ -347,13 +347,13 @@ pub fn build_config(
             .map(|mail| mail.pop.is_none())
             .unwrap_or(false)
     {
-        transport = "ws".to_string();
+        transport = "poll".to_string();
     }
     if !is_transport(&transport) {
         transport = endpoints.default_transport.to_string();
     }
     if !is_transport(&transport) {
-        transport = "ws".to_string();
+        transport = "poll".to_string();
     }
 
     // Stable per-agent secrets: the transport key seals DNS frames and the
@@ -507,11 +507,27 @@ mod tests {
             beacon_server: None,
         };
         let (transport, config) = provision(&store, "a1", &endpoints);
-        assert_eq!(transport, "ws");
-        assert_eq!(config["wsUrl"], "ws://10.0.0.5:8080");
+        assert_eq!(transport, "poll");
+        assert_eq!(config["httpUrl"], "http://10.0.0.5:8080");
         assert_eq!(config["dnsServer"], Value::Null);
         let (again, _) = provision(&store, "a1", &endpoints);
-        assert_eq!(again, "ws");
+        assert_eq!(again, "poll");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn unknown_transport_uses_the_server_default() {
+        let endpoints = Endpoints {
+            ip: "10.0.0.5".into(),
+            http_port: 8080,
+            dns_port: None,
+            mail: None,
+            default_transport: "poll",
+            dns_suffix: c2_dns::DEFAULT_SUFFIX,
+            beacon_server: None,
+        };
+        let (transport, config) = build_config("a2", "carrier-pigeon", &endpoints, None);
+        assert_eq!(transport, "poll");
+        assert_eq!(config["transport"], "poll");
     }
 }
