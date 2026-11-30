@@ -837,7 +837,52 @@ async fn run_once(args: &AdminArgs, command: &[String]) -> i32 {
     }
     match await_reply(&mut stream, request, expected).await {
         Ok(value) => {
-            emit(&json!({ "ok": true, "data": payload(value) }));
+            let mut envelope = payload(value);
+            if args.wait {
+                let deadline =
+                    tokio::time::Instant::now() + Duration::from_secs(args.timeout.max(1));
+                let wait_request = request + 1;
+                match &parsed {
+                    Parsed::Run { .. } => {
+                        let Some(task) = envelope.get("task").and_then(Value::as_u64) else {
+                            let error = CliError::new("server-error", "no task id in the reply", 1);
+                            envelope_error(&error);
+                            return error.exit;
+                        };
+                        match await_task(&mut sink, &mut stream, task, wait_request, deadline).await
+                        {
+                            Ok(result) => envelope["result"] = payload(result),
+                            Err(error) => {
+                                envelope_error(&error);
+                                return error.exit;
+                            }
+                        }
+                    }
+                    Parsed::All { .. } | Parsed::Tag { .. } => {
+                        let rows = match envelope.get("batch").and_then(Value::as_u64) {
+                            Some(batch) => {
+                                match await_batch(&mut sink, &mut stream, batch, wait_request, deadline)
+                                    .await
+                                {
+                                    Ok(value) => value
+                                        .get("rows")
+                                        .cloned()
+                                        .unwrap_or(Value::Array(Vec::new())),
+                                    Err(error) => {
+                                        envelope_error(&error);
+                                        return error.exit;
+                                    }
+                                }
+                            }
+                            // Nothing matched: an empty batch is already done.
+                            None => Value::Array(Vec::new()),
+                        };
+                        envelope["rows"] = rows;
+                    }
+                    _ => {}
+                }
+            }
+            emit(&json!({ "ok": true, "data": envelope }));
             0
         }
         Err(error) => {
@@ -1053,6 +1098,88 @@ fn frame_for(
             ))
         }
     })
+}
+
+fn is_terminal_state(state: &str) -> bool {
+    matches!(state, "done" | "error" | "timeout" | "unknown")
+}
+
+async fn send_frame_once(
+    sink: &mut futures_util::stream::SplitSink<AdminSocket, Message>,
+    frame: &Value,
+) -> Result<(), CliError> {
+    sink.send(Message::Text(frame.to_string().into()))
+        .await
+        .map_err(|_| CliError::new("connect-failed", "the admin connection closed", 4))
+}
+
+/// Polls `admin-task` until the task reaches a terminal state or the deadline
+/// passes. The task keeps running server-side on a client timeout.
+async fn await_task(
+    sink: &mut futures_util::stream::SplitSink<AdminSocket, Message>,
+    stream: &mut futures_util::stream::SplitStream<AdminSocket>,
+    task: u64,
+    request: u64,
+    deadline: tokio::time::Instant,
+) -> Result<Value, CliError> {
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CliError::new(
+                "timeout",
+                format!("task {task} did not finish in time; ask again with `task {task}`"),
+                3,
+            ));
+        }
+        send_frame_once(
+            sink,
+            &json!({ "type": "admin-task", "task": task, "request": request }),
+        )
+        .await?;
+        let value = await_reply(stream, request, "admin-task-result").await?;
+        let state = value.get("state").and_then(Value::as_str).unwrap_or("");
+        if is_terminal_state(state) {
+            return Ok(value);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Same for a batch: waits until every row is terminal.
+async fn await_batch(
+    sink: &mut futures_util::stream::SplitSink<AdminSocket, Message>,
+    stream: &mut futures_util::stream::SplitStream<AdminSocket>,
+    batch: u64,
+    request: u64,
+    deadline: tokio::time::Instant,
+) -> Result<Value, CliError> {
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CliError::new(
+                "timeout",
+                format!("batch {batch} did not finish in time; ask again with `batch {batch}`"),
+                3,
+            ));
+        }
+        send_frame_once(
+            sink,
+            &json!({ "type": "admin-batch-summary", "batch": batch, "request": request }),
+        )
+        .await?;
+        let value = await_reply(stream, request, "admin-batch-summary-result").await?;
+        let done = value
+            .get("rows")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter().all(|row| {
+                    is_terminal_state(row.get("state").and_then(Value::as_str).unwrap_or(""))
+                })
+            })
+            .unwrap_or(false);
+        if done {
+            return Ok(value);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }
 
 fn summarize(parsed: &Parsed) -> &'static str {

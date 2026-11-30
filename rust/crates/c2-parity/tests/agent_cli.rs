@@ -345,3 +345,64 @@ fn json_use_is_interactive_only() {
     rig.agent.kill();
     rig.server.kill();
 }
+
+#[test]
+fn json_run_wait_returns_the_task_result() {
+    let mut rig = rig();
+    let (code, value) = rig.json(
+        &["--json", "--wait", "--timeout", "30"],
+        &["run", "a1", "Write-Output ('JSON'+'WAIT')"],
+    );
+    assert_eq!(code, 0, "value: {value}");
+    let result = &value["data"]["result"];
+    assert_eq!(result["state"], "done", "value: {value}");
+    assert_eq!(result["exitCode"], 0);
+    assert!(
+        result["output"].as_str().unwrap_or("").contains("JSONWAIT"),
+        "output missing: {value}"
+    );
+    rig.agent.kill();
+    rig.server.kill();
+}
+
+#[test]
+fn json_all_wait_returns_every_row() {
+    let mut rig = rig();
+    let (code, value) = rig.json(
+        &["--json", "--wait", "--timeout", "30"],
+        &["all", "Write-Output ('JSON'+'ALL')"],
+    );
+    assert_eq!(code, 0, "value: {value}");
+    let rows = value["data"]["rows"].as_array().expect("rows");
+    assert!(!rows.is_empty(), "no rows: {value}");
+    assert!(
+        rows.iter().all(|row| matches!(
+            row["state"].as_str(),
+            Some("done" | "error" | "timeout" | "unknown")
+        )),
+        "not all terminal: {value}"
+    );
+    assert!(
+        rows.iter().any(|row| row["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("JSONALL")),
+        "marker missing: {value}"
+    );
+    rig.agent.kill();
+    rig.server.kill();
+}
+
+#[test]
+fn json_wait_timeout_exits_with_code_three() {
+    let mut rig = rig();
+    let (code, value) = rig.json(
+        &["--json", "--wait", "--timeout", "1"],
+        &["run", "a1", "Start-Sleep -Seconds 5"],
+    );
+    assert_eq!(code, 3, "value: {value}");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "timeout");
+    rig.agent.kill();
+    rig.server.kill();
+}
