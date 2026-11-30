@@ -454,6 +454,39 @@ async fn handle_request(
             };
             // Keep the per-agent secrets: read the old config before the
             // transport switch clears it.
+            if agent == "all" {
+                // Fleet-wide migration: rewrite every provisioning record and
+                // push the new transport to whatever is live right now.
+                let targets: Vec<String> = state
+                    .provision
+                    .list()
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect();
+                let mut pushed = 0usize;
+                for target in &targets {
+                    let previous = state.provision.get(target).and_then(|row| row.config);
+                    if crate::gateway::set_transport(&state.provision, target, transport).is_ok()
+                        && push_reconfigure(state, target, transport, previous.as_ref())
+                    {
+                        pushed += 1;
+                    }
+                }
+                tracing::info!(transport = %transport, agents = targets.len(), pushed, "bulk transport migration");
+                return send(
+                    out,
+                    json!({
+                        "type": "admin-provision-result",
+                        "request": request,
+                        "agent": "all",
+                        "requested": transport,
+                        "transport": transport,
+                        "pushed": pushed > 0,
+                        "agents": targets.len(),
+                    }),
+                )
+                .await;
+            }
             let previous = state.provision.get(agent).and_then(|row| row.config);
             match crate::gateway::set_transport(&state.provision, agent, transport) {
                 Ok(()) => {

@@ -555,7 +555,7 @@ fn show_help() {
         b"commands: list | use <n> | run <n> \"<cmd>\" | all \"<cmd>\" | tag <tag> \"<cmd>\" | batch <id>\n\
           download <n> <path> [chunk=4096 interval=100 window=0 level=19 block=262144 delay=200]\n\
           downloads | download-status <id>\n\
-          provision <n|id> <ws|poll|dns|mail-imap|mail-pop> | provisioning | config <n|id>
+          provision <n|id|all> <ws|poll|dns|mail-imap|mail-pop> | provisioning | config <n|id>
           enroll [ttl_secs] [uses] | sessions | revoke <n|id> | uninstall <n|id>\n\
           pub <topic> <cmd|json> | topics | history <topic> [n] | sub <n|id> <topic> | unsub <n|id> <topic> | subs <n|id>\n\
 directives: .help .exit .reset <n>\n",
@@ -969,19 +969,26 @@ pub async fn run(args: AdminArgs) {
                             .get("transport")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        let pushed = value
-                            .get("pushed")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let note = if pushed {
-                            "pushed to the live agent"
+                        if let Some(count) = value.get("agents").and_then(Value::as_u64) {
+                            write_out(
+                                format!("provisioned {count} agents -> {transport}\n").as_bytes(),
+                            );
+                            prompt(is_tty);
                         } else {
-                            "stored; applies on the next gateway connect"
-                        };
-                        write_out(
-                            format!("provisioned {agent} -> {transport} ({note})\n").as_bytes(),
-                        );
-                        prompt(is_tty);
+                            let pushed = value
+                                .get("pushed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let note = if pushed {
+                                "pushed to the live agent"
+                            } else {
+                                "stored; applies on the next gateway connect"
+                            };
+                            write_out(
+                                format!("provisioned {agent} -> {transport} ({note})\n").as_bytes(),
+                            );
+                            prompt(is_tty);
+                        }
                     }
                     Some("admin-publish-result") => {
                         let topic = value.get("topic").and_then(Value::as_str).unwrap_or("");

@@ -209,6 +209,9 @@ struct Rig {
     ui: u16,
     ws_url: String,
     key_path: PathBuf,
+    gateway: String,
+    pubkey: String,
+    dir: PathBuf,
 }
 
 impl Rig {
@@ -220,6 +223,35 @@ impl Rig {
                 &self.ws_url,
                 "--identity",
                 self.key_path.to_str().expect("utf8"),
+            ]);
+            command
+        })
+    }
+
+    fn spawn_agent(&self, id: &str) -> Proc {
+        Proc::spawn({
+            let mut command = Command::new(rust_bin("c2-agent"));
+            command.args([
+                "--gateway",
+                &self.gateway,
+                "--token",
+                "fleet-token",
+                "--enroll",
+                "enroll-token",
+                "--server-pubkey",
+                &self.pubkey,
+                "--key",
+                self.dir
+                    .join(format!("{id}.key"))
+                    .to_str()
+                    .expect("utf8"),
+                "--state",
+                self.dir
+                    .join(format!("{id}.state"))
+                    .to_str()
+                    .expect("utf8"),
+                "--id",
+                id,
             ]);
             command
         })
@@ -343,6 +375,9 @@ fn rig() -> Rig {
         ui,
         ws_url: format!("ws://127.0.0.1:{http_port}"),
         key_path,
+        gateway: format!("127.0.0.1:{gateway_port}"),
+        pubkey,
+        dir,
     }
 }
 
@@ -431,5 +466,67 @@ fn second_admin_survives_first_detach() {
     rig.agent.kill();
     rig.admin.kill();
     second.kill();
+    rig.server.kill();
+}
+
+fn wait_record(ui: u16, agent: &str, transport: &str, timeout: Duration) -> bool {
+    wait_until(timeout, || {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&provisioning_body(ui)) else {
+            return false;
+        };
+        value["agents"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .any(|row| row["agent"] == agent && row["transport"] == transport)
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[test]
+fn provision_all_migrates_every_record() {
+    let mut rig = rig();
+    let mut second = rig.spawn_agent("a2");
+    assert!(
+        wait_until(Duration::from_secs(30), || agents_body(rig.ui)
+            .matches("\"id\":")
+            .count()
+            >= 2),
+        "second agent never connected: {}",
+        agents_body(rig.ui)
+    );
+    assert!(wait_listed(&mut rig.admin, Duration::from_secs(10)));
+
+    // Move both agents to ws on purpose, then migrate the whole fleet back.
+    rig.admin.send("provision a1 ws");
+    rig.admin.send("provision a2 ws");
+    assert!(
+        wait_record(rig.ui, "a1", "ws", Duration::from_secs(15)),
+        "a1 record not ws. admin says: {} provisioning: {}",
+        rig.admin.text(),
+        provisioning_body(rig.ui)
+    );
+    assert!(
+        wait_record(rig.ui, "a2", "ws", Duration::from_secs(15)),
+        "a2 record not ws. provisioning: {}",
+        provisioning_body(rig.ui)
+    );
+
+    rig.admin.send("provision all poll");
+    assert!(
+        wait_until(Duration::from_secs(15), || rig
+            .admin
+            .text()
+            .contains("provisioned 2 agents")),
+        "bulk result missing: {}",
+        rig.admin.text()
+    );
+    assert!(wait_record(rig.ui, "a1", "poll", Duration::from_secs(10)));
+    assert!(wait_record(rig.ui, "a2", "poll", Duration::from_secs(10)));
+
+    rig.agent.kill();
+    second.kill();
+    rig.admin.kill();
     rig.server.kill();
 }
