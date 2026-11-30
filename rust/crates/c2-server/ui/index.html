@@ -74,7 +74,7 @@
   .subtle { color: var(--subtle); }
   .nu { font-variant-numeric: tabular-nums; }
 
-  
+  /* ---------- shell ---------- */
   .shell { display: grid; grid-template-columns: 212px 1fr; height: 100vh; overflow: hidden; }
   .rail {
     background: var(--rail); color: var(--rail-text); display: flex; flex-direction: column;
@@ -195,7 +195,7 @@
   .progress { height: 4px; background: var(--surface-3); border-radius: 99px; overflow: hidden; min-width: 90px; }
   .progress > i { display: block; height: 100%; background: var(--accent); }
 
-  
+  /* ---------- drawer ---------- */
   .drawer {
     position: fixed; top: 0; right: 0; height: 100vh; width: 440px; max-width: 92vw;
     background: var(--surface); border-left: 1px solid var(--border);
@@ -225,7 +225,7 @@
   .overlay { position: fixed; inset: 0; background: rgba(16,24,40,.28); opacity: 0; pointer-events: none; transition: opacity .18s; z-index: 35; }
   .overlay.on { opacity: 1; pointer-events: auto; }
 
-  
+  /* ---------- tags ---------- */
 function tagEditor(agent) {
   const wrap = el("div");
   const chips = el("div", { style: "display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px" });
@@ -276,7 +276,7 @@ async function saveTags(agentId, tags) {
   } catch (error) { toast("Tags failed: " + error.message, "err"); }
 }
 
-
+/* ---------- beacon ---------- */
 function beaconEditor(agent) {
   const wrap = el("div");
   let mode = agent.beaconMode === "stealth" ? "stealth" : "periodic";
@@ -315,13 +315,13 @@ function beaconEditor(agent) {
   return wrap;
 }
 
-
+/* ---------- terminal ---------- */
 let activeTerm = null;
 
 function closeTerminal() {
   if (!activeTerm) return;
-  try { if (activeTerm.socket) activeTerm.socket.close(); } catch (error) {  }
-  try { activeTerm.term.dispose(); } catch (error) {  }
+  try { if (activeTerm.socket) activeTerm.socket.close(); } catch (error) { /* noop */ }
+  try { activeTerm.term.dispose(); } catch (error) { /* already gone */ }
   activeTerm = null;
 }
 
@@ -357,8 +357,8 @@ function mountTerminal(mount, agent) {
 
   const { term, fit } = newTerminal(!isPty);
   term.open(wrap);
-  try { fit.fit(); } catch (error) {  }
-  window.addEventListener("resize", () => { try { fit.fit(); } catch (error) {  } });
+  try { fit.fit(); } catch (error) { /* hidden */ }
+  window.addEventListener("resize", () => { try { fit.fit(); } catch (error) { /* noop */ } });
   term.writeln("\x1b[2m" + agent.id + " · " + agent.transport + "\x1b[0m");
   if (!agent.online) {
     term.writeln("\x1b[33magent is offline\x1b[0m");
@@ -420,7 +420,7 @@ async function execLine(term, agentId, command) {
 }
 
 function startPty(term, fit, agent, button, badge) {
-  try { fit.fit(); } catch (error) {  }
+  try { fit.fit(); } catch (error) { /* noop */ }
   const scheme = location.protocol === "https:" ? "wss" : "ws";
   const url = scheme + "://" + location.host + "/api/agents/" + encodeURIComponent(agent.id) +
     "/pty?token=" + encodeURIComponent(state.token) + "&cols=" + term.cols + "&rows=" + term.rows;
@@ -443,7 +443,7 @@ function startPty(term, fit, agent, button, badge) {
           socket.close();
           setTimeout(() => refreshAgents(), 400);
         }
-      } catch (error) {  }
+      } catch (error) { /* ignore */ }
       return;
     }
     term.write(new Uint8Array(event.data));
@@ -462,7 +462,7 @@ function startPty(term, fit, agent, button, badge) {
   });
 }
 
-
+/* ---------- console dock ---------- */
   .dock {
     position: fixed; left: 212px; right: 0; bottom: 0; height: 260px; background: var(--surface);
     border-top: 1px solid var(--border); transform: translateY(102%); transition: transform .18s ease; z-index: 30;
@@ -478,7 +478,7 @@ function startPty(term, fit, agent, button, badge) {
   }
   .dock .log-meta { font-size: 11px; color: var(--subtle); }
 
-  
+  /* ---------- toast ---------- */
   .toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 60; }
   .toast {
     background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--accent);
@@ -487,7 +487,7 @@ function startPty(term, fit, agent, button, badge) {
   .toast.err { border-left-color: var(--err); }
   .toast.ok { border-left-color: var(--ok); }
 
-  
+  /* ---------- token gate ---------- */
   .gate { position: fixed; inset: 0; display: grid; place-items: center; background: var(--bg); z-index: 80; }
   .gate .card { width: 360px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 22px; }
   .gate h1 { font-size: 15px; margin: 0 0 4px; }
@@ -857,7 +857,7 @@ function timeText(ms) {
   return new Date(ms).toLocaleTimeString();
 }
 
-
+/* ---------- token gate ---------- */
 function showGate() {
   $("gate").style.display = "grid";
   $("gate-token").value = "";
@@ -896,7 +896,7 @@ $("logout").onclick = () => {
   showGate();
 };
 
-
+/* ---------- routing ---------- */
 const VIEW_TITLES = { agents: "Agents", mesh: "Mesh", topics: "Topics", downloads: "Transfers", provisioning: "Provisioning", settings: "Settings" };
 
 function route() {
@@ -924,7 +924,7 @@ $("search").addEventListener("input", (event) => {
   renderAgents();
 });
 
-
+/* ---------- data ---------- */
 async function refreshAll() {
   try {
     const [agents, topics, downloads, provisioning, sessions, health] = await Promise.all([
@@ -975,7 +975,7 @@ async function refreshAgents() {
     state.agents = agents.agents || [];
     $("nav-agents").textContent = state.agents.length;
     renderAgents();
-  } catch (error) {  }
+  } catch (error) { /* connection state comes from refreshAll */ }
 }
 async function refreshTopics() {
   try {
@@ -983,7 +983,7 @@ async function refreshTopics() {
     state.topics = topics.topics || [];
     $("nav-topics").textContent = state.topics.length;
     renderTopics();
-  } catch (error) {  }
+  } catch (error) { /* noop */ }
 }
 async function refreshDownloads() {
   try {
@@ -991,7 +991,7 @@ async function refreshDownloads() {
     state.downloads = downloads.downloads || [];
     $("nav-downloads").textContent = state.downloads.length;
     renderDownloads();
-  } catch (error) {  }
+  } catch (error) { /* noop */ }
 }
 async function refreshProvisioning() {
   try {
@@ -1006,10 +1006,10 @@ async function refreshProvisioning() {
     renderMesh();
     renderProvisioning();
     renderSessions();
-  } catch (error) {  }
+  } catch (error) { /* noop */ }
 }
 
-
+/* ---------- agents ---------- */
 function fleetTags() {
   const counts = new Map();
   for (const agent of state.agents) {
@@ -1082,7 +1082,7 @@ function renderAgents() {
   $("agents-empty").style.display = rows.length ? "none" : "block";
 }
 
-
+/* ---------- drawer ---------- */
 function openDrawer(title, subtitle, body, foot) {
   $("drawer-title").textContent = title;
   $("drawer-sub").textContent = subtitle || "";
@@ -1165,7 +1165,7 @@ async function openAgent(agent) {
     el("span", { style: "flex:1" }),
     el("button", { class: "btn", text: "Close", onclick: closeDrawer }),
   ]);
-  
+  // xterm needs the drawer laid out before it measures itself.
   setTimeout(() => mountTerminal(terminalMount, agent), 60);
 }
 
@@ -1184,7 +1184,7 @@ async function reconfigure(agentId, transport) {
   }
 }
 
-
+/* ---------- tags ---------- */
 function tagEditor(agent) {
   const wrap = el("div");
   const chips = el("div", { style: "display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px" });
@@ -1235,7 +1235,7 @@ async function saveTags(agentId, tags) {
   } catch (error) { toast("Tags failed: " + error.message, "err"); }
 }
 
-
+/* ---------- beacon ---------- */
 function beaconEditor(agent) {
   const wrap = el("div");
   let mode = agent.beaconMode === "stealth" ? "stealth" : "periodic";
@@ -1274,13 +1274,13 @@ function beaconEditor(agent) {
   return wrap;
 }
 
-
+/* ---------- terminal ---------- */
 let activeTerm = null;
 
 function closeTerminal() {
   if (!activeTerm) return;
-  try { if (activeTerm.socket) activeTerm.socket.close(); } catch (error) {  }
-  try { activeTerm.term.dispose(); } catch (error) {  }
+  try { if (activeTerm.socket) activeTerm.socket.close(); } catch (error) { /* noop */ }
+  try { activeTerm.term.dispose(); } catch (error) { /* already gone */ }
   activeTerm = null;
 }
 
@@ -1316,8 +1316,8 @@ function mountTerminal(mount, agent) {
 
   const { term, fit } = newTerminal(!isPty);
   term.open(wrap);
-  try { fit.fit(); } catch (error) {  }
-  window.addEventListener("resize", () => { try { fit.fit(); } catch (error) {  } });
+  try { fit.fit(); } catch (error) { /* hidden */ }
+  window.addEventListener("resize", () => { try { fit.fit(); } catch (error) { /* noop */ } });
   term.writeln("\x1b[2m" + agent.id + " · " + agent.transport + "\x1b[0m");
   if (!agent.online) {
     term.writeln("\x1b[33magent is offline\x1b[0m");
@@ -1379,7 +1379,7 @@ async function execLine(term, agentId, command) {
 }
 
 function startPty(term, fit, agent, button, badge) {
-  try { fit.fit(); } catch (error) {  }
+  try { fit.fit(); } catch (error) { /* noop */ }
   const scheme = location.protocol === "https:" ? "wss" : "ws";
   const url = scheme + "://" + location.host + "/api/agents/" + encodeURIComponent(agent.id) +
     "/pty?token=" + encodeURIComponent(state.token) + "&cols=" + term.cols + "&rows=" + term.rows;
@@ -1402,7 +1402,7 @@ function startPty(term, fit, agent, button, badge) {
           socket.close();
           setTimeout(() => refreshAgents(), 400);
         }
-      } catch (error) {  }
+      } catch (error) { /* ignore */ }
       return;
     }
     term.write(new Uint8Array(event.data));
@@ -1421,7 +1421,7 @@ function startPty(term, fit, agent, button, badge) {
   });
 }
 
-
+/* ---------- console dock ---------- */
 function dockOpen(title, meta) {
   $("dock-title").textContent = title;
   $("dock-meta").textContent = meta || "";
@@ -1513,7 +1513,7 @@ async function refreshMesh() {
   try {
     state.mesh = await api("/api/mesh");
     renderMesh();
-  } catch (error) {  }
+  } catch (error) { /* mesh disabled */ }
 }
 
 function renderMesh() {
@@ -1611,7 +1611,7 @@ $("agents-filter").onchange = (event) => { state.transport = event.target.value;
 $("agents-status").onchange = (event) => { state.status = event.target.value; renderAgents(); };
 $("agents-list").onclick = () => refreshAll();
 
-
+/* ---------- topics ---------- */
 function renderTopics() {
   const body = $("topics-table").querySelector("tbody");
   body.replaceChildren();
@@ -1723,7 +1723,7 @@ async function openTopic(topic) {
 
 $("topics-publish").onclick = () => openTopic("broadcast");
 
-
+/* ---------- downloads ---------- */
 function downloadStatePill(name) {
   const kind = name === "done" ? "ok" : (name === "error" ? "err" : (name === "receiving" ? "warn" : ""));
   return el("span", { class: "pill " + kind, text: name });
@@ -1809,7 +1809,7 @@ $("downloads-new").onclick = () => {
   ]);
 };
 
-
+/* ---------- provisioning ---------- */
 function renderProvisioning() {
   const body = $("prov-table").querySelector("tbody");
   body.replaceChildren();
@@ -1910,7 +1910,7 @@ function openProvision(row) {
   ]);
 }
 
-
+/* ---------- settings ---------- */
 $("settings-token").value = state.token;
 $("settings-save").onclick = async () => {
   const token = $("settings-token").value.trim();
@@ -1927,7 +1927,7 @@ $("settings-save").onclick = async () => {
 };
 $("settings-clear").onclick = () => $("logout").click();
 
-
+/* ---------- keyboard ---------- */
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") closeDrawer();
   const typing = document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].indexOf(document.activeElement.tagName) !== -1;
@@ -1935,7 +1935,7 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "r" && !typing && !event.metaKey && !event.ctrlKey && !event.altKey) refreshAll();
 });
 
-
+/* ---------- boot ---------- */
 const savedTheme = localStorage.getItem("c2.theme");
 if (savedTheme) document.documentElement.dataset.theme = savedTheme;
 

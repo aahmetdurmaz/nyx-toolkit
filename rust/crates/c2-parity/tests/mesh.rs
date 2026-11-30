@@ -1,5 +1,5 @@
-
-
+//! Two servers joined by the mesh: each sees the other's agents, an agent
+//! enrolled on one can be adopted by the other, and commands run remotely.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -46,8 +46,14 @@ impl Proc {
         let mut child = command.spawn().expect("spawn");
         let out = Arc::new(Mutex::new(Vec::new()));
         for stream in [
-            child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
-            child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
         ]
         .into_iter()
         .flatten()
@@ -100,7 +106,10 @@ fn http(port: u16, method: &str, path: &str, token: &str, body: Option<&str>) ->
         .nth(1)
         .and_then(|code| code.parse().ok())
         .unwrap_or(0);
-    (status, text.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+    (
+        status,
+        text.split("\r\n\r\n").nth(1).unwrap_or("").to_string(),
+    )
 }
 
 fn port_after(text: &str, marker: &str) -> Option<u16> {
@@ -111,7 +120,10 @@ fn port_after(text: &str, marker: &str) -> Option<u16> {
 
 fn noise_pubkey(text: &str) -> Option<String> {
     let rest = text.split("noise public key: ").nth(1)?;
-    let key: String = rest.chars().take_while(|ch| ch.is_ascii_hexdigit()).collect();
+    let key: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
+        .collect();
     (key.len() == 64).then_some(key)
 }
 
@@ -188,7 +200,11 @@ fn start_node(dir: &Path, keys: &Path, node: &str, secret: &str, peers: &[String
                 pubkey,
             };
         }
-        assert!(Instant::now() < deadline, "{} did not start: {text:?}", node);
+        assert!(
+            Instant::now() < deadline,
+            "{} did not start: {text:?}",
+            node
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -208,7 +224,7 @@ fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
     Some(payload)
 }
 
-
+/// Enrolls through the gateway; returns the whole reply.
 fn check_in(gateway: u16, pinned: &[u8; KEY_LEN], key: &StaticKeys, body: Value) -> Value {
     let mut stream = TcpStream::connect(("127.0.0.1", gateway)).expect("connect");
     stream
@@ -253,7 +269,7 @@ fn two_nodes_share_agents_and_commands() {
 
     let secret = "mesh-test-secret";
     let alpha = start_node(&dir, &keys_path, "alpha", secret, &[]);
-    
+    // beta dials alpha; snapshots flow both ways over that link.
     let beta = start_node(
         &dir,
         &keys_path,
@@ -269,8 +285,8 @@ fn two_nodes_share_agents_and_commands() {
     });
     checks.push(("nodes-linked", linked));
 
-    
-    
+    // A real agent enrolls at beta (raw check-ins alone never register an
+    // agent in a node's registry, and the snapshot is registry-based).
     let mut agent = Proc::spawn({
         let mut command = Command::new(rust_bin("c2-agent"));
         command.args([
@@ -300,8 +316,8 @@ fn two_nodes_share_agents_and_commands() {
             .unwrap_or_default()
     };
 
-    
-    
+    // The provisioning config handed to an agent lists every node, so it can
+    // be served by any of them, and carries the shared credential.
     let agent_key = StaticKeys::generate().expect("agent key");
     let pin = c2_noise::unhex(&beta.pubkey).expect("pin");
     let reply = check_in(
@@ -323,15 +339,15 @@ fn two_nodes_share_agents_and_commands() {
         config["meshCredential"]["mac"].as_str().is_some(),
     ));
 
-    
+    // Alpha sees beta's agent in the aggregated view.
     let visible = wait_for(Duration::from_secs(20), || {
         let (_, body) = http(alpha.ui, "GET", "/api/mesh", "uisecret", None);
         body.contains(&id)
     });
     checks.push(("peer-agent-visible", visible));
 
-    
-    
+    // The credential lets alpha adopt the same agent (agent talking to any
+    // node): a check-in with just the mesh credential must succeed.
     let credential = config["meshCredential"].clone();
     let alpha_pin = c2_noise::unhex(&alpha.pubkey).expect("pin");
     let adopted = check_in(
@@ -349,7 +365,7 @@ fn two_nodes_share_agents_and_commands() {
         adopted.get("type").and_then(Value::as_str) == Some("provision"),
     ));
 
-    
+    // A command sent from alpha to beta runs on beta and the output comes back.
     let (status, body) = http(
         alpha.ui,
         "POST",
@@ -386,13 +402,17 @@ fn two_nodes_share_agents_and_commands() {
         .filter(|(_, ok)| !ok)
         .map(|(name, _)| *name)
         .collect();
-    eprintln!("mesh: {} checks compared, {} differences", checks.len(), failed.len());
+    eprintln!(
+        "mesh: {} checks compared, {} differences",
+        checks.len(),
+        failed.len()
+    );
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
 
-
-
-
+/// A download is striped across both nodes at once: every other chunk goes
+/// to the helper, which forwards it over the mesh to the head, and the head
+/// puts the file back together.
 #[test]
 fn download_stripes_across_nodes() {
     let stamp = std::time::SystemTime::now()
@@ -426,7 +446,7 @@ fn download_stripes_across_nodes() {
     let mut checks: Vec<(&str, bool)> = Vec::new();
     checks.push(("nodes-linked", linked));
 
-    
+    // The agent's channel is alpha; it adopts beta through the mesh.
     let mut agent = Proc::spawn({
         let mut command = Command::new(rust_bin("c2-agent"));
         command.args([
@@ -456,7 +476,7 @@ fn download_stripes_across_nodes() {
             .unwrap_or_default()
     };
 
-    
+    // A file large enough to need many chunks.
     let payload: Vec<u8> = (0..48_000u32).map(|value| (value % 251) as u8).collect();
     let source = dir.join("payload.bin");
     fs::write(&source, &payload).expect("payload");
@@ -466,14 +486,16 @@ fn download_stripes_across_nodes() {
         "POST",
         "/api/downloads",
         "uisecret",
-        Some(&json!({
-            "agent": id,
-            "path": source.to_string_lossy(),
-            "chunkSize": 512,
-            "intervalMs": 0,
-            "windowMs": 0,
-        })
-        .to_string()),
+        Some(
+            &json!({
+                "agent": id,
+                "path": source.to_string_lossy(),
+                "chunkSize": 512,
+                "intervalMs": 0,
+                "windowMs": 0,
+            })
+            .to_string(),
+        ),
     );
     checks.push(("download-started", status == 200));
 
@@ -490,12 +512,12 @@ fn download_stripes_across_nodes() {
     });
     checks.push(("file-assembled-on-head", done));
 
-    
+    // The helper never created a download job of its own.
     let (_, body) = http(beta.ui, "GET", "/api/downloads", "uisecret", None);
     checks.push(("helper-has-no-job", body.contains("\"downloads\":[]")));
 
-    
-    
+    // Every part was checked against its BLAKE3 on arrival, and the head
+    // verified the main hash of the reassembled file.
     let (_, body) = http(alpha.ui, "GET", "/api/downloads", "uisecret", None);
     let job = serde_json::from_str::<Value>(&body)
         .ok()
@@ -508,7 +530,10 @@ fn download_stripes_across_nodes() {
     ));
     checks.push((
         "main-hash-exposed",
-        job["blake3"].as_str().map(|value| value.len() == 64).unwrap_or(false),
+        job["blake3"]
+            .as_str()
+            .map(|value| value.len() == 64)
+            .unwrap_or(false),
     ));
 
     agent.kill();
@@ -523,6 +548,10 @@ fn download_stripes_across_nodes() {
         .filter(|(_, ok)| !ok)
         .map(|(name, _)| *name)
         .collect();
-    eprintln!("mesh-transfer: {} checks compared, {} differences", checks.len(), failed.len());
+    eprintln!(
+        "mesh-transfer: {} checks compared, {} differences",
+        checks.len(),
+        failed.len()
+    );
     assert!(failed.is_empty(), "failed: {failed:?}");
 }

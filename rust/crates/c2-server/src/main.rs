@@ -1,4 +1,4 @@
-
+//! `c2-server`: daemon (ws/poll + dns + mail + provisioning gateway).
 
 use clap::Parser;
 

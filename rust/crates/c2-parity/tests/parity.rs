@@ -1,6 +1,6 @@
-
-
-
+//! End-to-end harness for the split model: server daemon + agent + admin
+//! client. Admin access is gated by an SSH key, so every scenario generates a
+//! throwaway keypair and passes its public half to the server.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -26,7 +26,7 @@ fn rust_bin(name: &str) -> PathBuf {
     let path = target_dir().join(format!("{name}{suffix}"));
     assert!(
         path.exists(),
-        "{} missing - run `cargo build --workspace --bins` first",
+        "{} missing — run `cargo build --workspace --bins` first",
         path.display()
     );
     path
@@ -41,7 +41,7 @@ fn bin_command(role: &str) -> Command {
     Command::new(rust_bin(name))
 }
 
-
+/// Writes an unencrypted ed25519 private key and returns (private, public).
 fn write_identity(dir: &Path, name: &str) -> (PathBuf, String) {
     let mut rng = rand_core::OsRng;
     let private = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("keygen");
@@ -286,31 +286,38 @@ fn scenario(name: &str, force_poll: bool) -> (String, Vec<(String, bool)>) {
     checks.push(("all-done-exit0".into(), state_ok));
 
     env.admin.send("use 1");
-    
-    
+    // Every transport now attaches as an interactive PTY: a pull agent is
+    // asked to open a websocket on demand, which takes up to ~2 poll
+    // intervals, so the banner arrives later than the old line-mode reply.
     checks.push((
         "use-attached".into(),
         env.admin
-            .wait_any(&["attached to a1", "satir modu"], Duration::from_secs(5)),
+            .wait_any(&["attached to a1"], Duration::from_secs(20)),
     ));
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "user".to_string());
+    // Let the freshly opened shell settle before typing into it.
+    std::thread::sleep(Duration::from_millis(1_500));
     env.admin
         .send("Write-Output (\"WHO\" + \"AMI-\" + $env:USERNAME)");
-    checks.push((
-        "use-whoami".into(),
-        env.admin
-            .wait(&format!("WHOAMI-{user}"), Duration::from_secs(15)),
-    ));
+    checks.push(("use-whoami".into(), {
+        let ok = env
+            .admin
+            .wait(&format!("WHOAMI-{user}"), Duration::from_secs(15));
+        if !ok {
+            eprintln!("DEBUG admin text after whoami:\n{}", env.admin.text());
+        }
+        ok
+    }));
     env.admin.send(".exit");
     checks.push((
         "use-detach".into(),
         env.admin.wait("detached from a1", Duration::from_secs(5)),
     ));
 
-    
-    
+    // Download: compressed, chunked, spread over a (zero) window and saved
+    // on the server side.
     let payload = "DOWNLOAD-MARKER-0123456789\n".repeat(40);
     let payload_path = env.dir.join("payload.txt");
     fs::write(&payload_path, payload.as_bytes()).expect("write payload");
@@ -437,7 +444,7 @@ fn unauthorized_key_is_rejected() {
         command
     });
 
-    let rejected = rogue.wait("authorized", Duration::from_secs(10));
+    let rejected = rogue.wait("yetkili", Duration::from_secs(10));
     compared += 1;
     if !rejected {
         differences += 1;

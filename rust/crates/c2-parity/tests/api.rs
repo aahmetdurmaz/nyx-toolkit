@@ -1,5 +1,5 @@
-
-
+//! REST API and web UI: list agents, run a command, read the answer, batch,
+//! download and reconfigure — all over plain HTTP with a bearer token.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -82,7 +82,7 @@ impl Proc {
     }
 }
 
-
+/// Minimal HTTP/1.1 client: returns (status, body).
 fn http(
     port: u16,
     method: &str,
@@ -117,7 +117,7 @@ fn http(
     (status, body)
 }
 
-
+/// Reads only the status line and headers; returns the declared body size.
 fn content_length(port: u16, path: &str) -> Option<usize> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
@@ -143,7 +143,6 @@ fn content_length(port: u16, path: &str) -> Option<usize> {
         .collect();
     digits.parse().ok()
 }
-
 
 fn noise_pubkey(text: &str) -> Option<String> {
     let rest = text.split("noise public key: ").nth(1)?;
@@ -258,8 +257,8 @@ fn rest_api_drives_an_agent_end_to_end() {
     let (status, _) = http(ui_port, "GET", "/api/agents", None, None);
     checks.push(("api-requires-token", status == 401));
 
-    
-    
+    // The operator surface has its own listener; the agent port must not
+    // serve the API at all (even with the right token).
     let (status, _) = http(port, "GET", "/api/agents", Some("uisecret"), None);
     checks.push(("api-not-on-agent-port", status == 404));
     checks.push((
@@ -276,7 +275,7 @@ fn rest_api_drives_an_agent_end_to_end() {
     });
     checks.push(("agents-listed", listed));
 
-    
+    // run a command and read its output back through the API
     let (status, body) = http(
         ui_port,
         "POST",
@@ -306,7 +305,7 @@ fn rest_api_drives_an_agent_end_to_end() {
     });
     checks.push(("task-output", finished));
 
-    
+    // batch across all agents
     let (_, body) = http(
         ui_port,
         "POST",
@@ -334,7 +333,7 @@ fn rest_api_drives_an_agent_end_to_end() {
     });
     checks.push(("batch-output", batch > 0 && batch_ok));
 
-    
+    // reconfigure and download
     let (status, body) = http(
         ui_port,
         "POST",

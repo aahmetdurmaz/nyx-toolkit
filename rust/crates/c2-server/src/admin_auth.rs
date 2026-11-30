@@ -1,4 +1,4 @@
-
+//! SSH-key authentication for admin clients: challenge-response over ed25519.
 
 use std::path::Path;
 
@@ -13,7 +13,7 @@ pub struct AuthorizedKeys {
 }
 
 impl AuthorizedKeys {
-    
+    /// No keys: every admin connection is refused (used by tests).
     pub fn empty() -> Self {
         Self { keys: Vec::new() }
     }
@@ -37,20 +37,20 @@ impl AuthorizedKeys {
                 KeyData::Ed25519(public) => keys.push(*public.as_ref()),
                 _ => {
                     return Err(format!(
-                        "line {}: only ed25519 keys are supported",
+                        "line {}: yalnizca ed25519 anahtarlari destekleniyor",
                         index + 1
                     ))
                 }
             }
         }
         if keys.is_empty() {
-            return Err("authorized key list is empty".to_string());
+            return Err("yetkili anahtar listesi bos".to_string());
         }
         Ok(Self { keys })
     }
 
-    
-    
+    /// Verifies that `public_key` is authorized and that `signature_b64` is a
+    /// valid ed25519 signature of `nonce`.
     pub fn verify(&self, public_key: &str, signature_b64: &str, nonce: &[u8]) -> bool {
         let Ok(key) = PublicKey::from_openssh(public_key) else {
             return false;

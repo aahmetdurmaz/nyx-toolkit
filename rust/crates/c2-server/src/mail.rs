@@ -1,5 +1,5 @@
-
-
+//! Mail transport: the server reads its mailbox (IMAP or POP3) for agent
+//! frames and sends queued work to each agent's mailbox over SMTP.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -1,6 +1,6 @@
-
-
-
+//! Agent provisioning: per-agent transport and endpoint configuration,
+//! persisted in SQLite. An agent only ever learns the gateway address; the
+//! gateway hands it this record on its first TCP connection.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,9 +10,9 @@ use serde_json::{json, Value};
 
 pub const TRANSPORTS: [&str; 5] = ["ws", "poll", "dns", "mail-imap", "mail-pop"];
 
-
-
-
+/// Only the websocket channel carries a raw interactive PTY. Everything else
+/// (poll, dns, mail) runs commands one line at a time: send a message, print
+/// the answer that comes back.
 pub fn transport_supports_pty(name: &str) -> bool {
     name.eq_ignore_ascii_case("ws")
 }
@@ -21,7 +21,7 @@ pub fn is_transport(name: &str) -> bool {
     TRANSPORTS.contains(&name)
 }
 
-
+/// Accepts the short names operators actually type.
 pub fn normalize_transport(name: &str) -> Option<&'static str> {
     match name.trim().to_ascii_lowercase().as_str() {
         "ws" | "websocket" | "socket" => Some("ws"),
@@ -87,7 +87,17 @@ impl ProvisionStore {
     }
 
     fn conn(&self) -> Result<Connection, String> {
-        Connection::open(&self.path).map_err(|error| format!("db {}: {error}", self.path.display()))
+        let conn = Connection::open(&self.path)
+            .map_err(|error| format!("db {}: {error}", self.path.display()))?;
+        // A fleet-wide first contact can register thousands of agents at once;
+        // WAL + NORMAL keeps those writes from serialising on fsyncs, and the
+        // busy timeout absorbs the remaining lock contention.
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        );
+        Ok(conn)
     }
 
     pub fn get(&self, id: &str) -> Option<Provisioned> {
@@ -134,8 +144,8 @@ impl ProvisionStore {
         }
     }
 
-    
-    
+    /// Stores (or updates) the desired transport. Clears any stored config so
+    /// the gateway regenerates endpoints from the current server settings.
     pub fn set_transport(&self, id: &str, transport: &str) -> Result<(), String> {
         let now = now_ms();
         self.conn()?
@@ -149,8 +159,8 @@ impl ProvisionStore {
         Ok(())
     }
 
-    
-    
+    /// Operator-assigned tags survive reconnects (the agent's hello only
+    /// carries its `--tags` defaults).
     pub fn set_tags(&self, id: &str, tags: &[String]) -> Result<(), String> {
         let now = now_ms();
         let encoded = serde_json::to_string(tags).map_err(|error| error.to_string())?;
@@ -182,8 +192,7 @@ impl ProvisionStore {
         let Ok(conn) = self.conn() else {
             return Vec::new();
         };
-        let Ok(mut statement) = conn.prepare("SELECT id, tags FROM agent_tags ORDER BY id")
-        else {
+        let Ok(mut statement) = conn.prepare("SELECT id, tags FROM agent_tags ORDER BY id") else {
             return Vec::new();
         };
         statement
@@ -195,14 +204,16 @@ impl ProvisionStore {
             .map(|rows| {
                 rows.filter_map(Result::ok)
                     .filter_map(|(id, tags)| {
-                        serde_json::from_str::<Vec<String>>(&tags).ok().map(|tags| (id, tags))
+                        serde_json::from_str::<Vec<String>>(&tags)
+                            .ok()
+                            .map(|tags| (id, tags))
                     })
                     .collect()
             })
             .unwrap_or_default()
     }
 
-    
+    /// Offline beacon settings; `periodic` by default.
     pub fn beacon(&self, agent: &str) -> (String, u64) {
         let Ok(conn) = self.conn() else {
             return ("periodic".to_string(), 60);
@@ -231,7 +242,7 @@ impl ProvisionStore {
         Ok(())
     }
 
-    
+    /// Forgets the agent entirely (uninstall).
     pub fn remove(&self, id: &str) -> Result<(), String> {
         let conn = self.conn()?;
         conn.execute("DELETE FROM agents WHERE id = ?1", params![id])
@@ -260,30 +271,30 @@ impl ProvisionStore {
 #[derive(Debug, Clone)]
 pub struct MailSpec {
     pub smtp: String,
-    
+    /// Inbox endpoint handed to mail-imap agents.
     pub imap: Option<String>,
-    
+    /// Inbox endpoint handed to mail-pop agents.
     pub pop: Option<String>,
     pub pass: String,
     pub server_address: String,
 }
 
-
-
+/// Endpoints advertised to agents. `ip` is the address the agent reached the
+/// gateway on, so the config always points back at the same host.
 pub struct Endpoints<'a> {
     pub ip: String,
     pub http_port: u16,
     pub dns_port: Option<u16>,
     pub mail: Option<&'a MailSpec>,
     pub default_transport: &'a str,
-    
+    /// DNS tunnel suffix; names are only accepted with this value.
     pub dns_suffix: &'a str,
-    
+    /// `ip:port` of the tiny UDP beacon listener, when it is running.
     pub beacon_server: Option<String>,
 }
 
-
-
+/// Routing/keys for the DNS tunnel. The wire carries `label`, never the
+/// agent id, and every frame is sealed with `key`.
 #[derive(Debug, Clone)]
 pub struct DnsRoute {
     pub agent: String,
@@ -318,8 +329,8 @@ fn random_hex(bytes: usize) -> String {
     out
 }
 
-
-
+/// Builds the per-agent config. A transport that this server cannot serve is
+/// downgraded to `poll` so an agent is never handed a dead endpoint.
 pub fn build_config(
     _agent_id: &str,
     transport: &str,
@@ -328,10 +339,10 @@ pub fn build_config(
 ) -> (String, Value) {
     let mut transport = transport.to_string();
     if transport == "dns" && endpoints.dns_port.is_none() {
-        transport = "ws".to_string();
+        transport = "poll".to_string();
     }
     if transport.starts_with("mail") && endpoints.mail.is_none() {
-        transport = "ws".to_string();
+        transport = "poll".to_string();
     }
     if transport == "mail-imap"
         && endpoints
@@ -339,7 +350,7 @@ pub fn build_config(
             .map(|mail| mail.imap.is_none())
             .unwrap_or(false)
     {
-        transport = "ws".to_string();
+        transport = "poll".to_string();
     }
     if transport == "mail-pop"
         && endpoints
@@ -347,17 +358,17 @@ pub fn build_config(
             .map(|mail| mail.pop.is_none())
             .unwrap_or(false)
     {
-        transport = "ws".to_string();
+        transport = "poll".to_string();
     }
     if !is_transport(&transport) {
         transport = endpoints.default_transport.to_string();
     }
     if !is_transport(&transport) {
-        transport = "ws".to_string();
+        transport = "poll".to_string();
     }
 
-    
-    
+    // Stable per-agent secrets: the transport key seals DNS frames and the
+    // label is the only identifier on that wire (and in the mailbox address).
     let transport_key = previous
         .and_then(|value| value.get("dnsKey"))
         .and_then(Value::as_str)
@@ -387,7 +398,7 @@ pub fn build_config(
             .rsplit_once('@')
             .map(|(_, domain)| domain)
             .unwrap_or("local");
-        
+        // The mailbox is addressed by the opaque label, not the agent id.
         let address = format!("{label}@{domain}");
         Some(json!({
             "smtp": mail.smtp,
@@ -425,7 +436,7 @@ pub fn build_config(
     (transport, config)
 }
 
-
+/// Writes the agent's stored beacon mode into a fresh config.
 pub fn apply_beacon(
     config: &mut Value,
     store: &ProvisionStore,
@@ -440,8 +451,8 @@ pub fn apply_beacon(
     });
 }
 
-
-
+/// The record returned to an agent: use the stored config when it exists,
+/// otherwise generate and persist it so it is stable across reconnects.
 pub fn provision(
     store: &ProvisionStore,
     agent_id: &str,
@@ -452,9 +463,9 @@ pub fn provision(
         .as_ref()
         .map(|row| row.transport.clone())
         .unwrap_or_else(|| endpoints.default_transport.to_string());
-    
-    
-    
+    // The endpoints are rebuilt on every gateway connection: the server may
+    // have restarted on different ports, or the agent may reach it through a
+    // different address. Only the requested transport is remembered.
     let previous = stored.as_ref().and_then(|row| row.config.clone());
     let (transport, mut config) = build_config(agent_id, &desired, endpoints, previous.as_ref());
     apply_beacon(&mut config, store, agent_id, endpoints);
@@ -507,11 +518,27 @@ mod tests {
             beacon_server: None,
         };
         let (transport, config) = provision(&store, "a1", &endpoints);
-        assert_eq!(transport, "ws");
-        assert_eq!(config["wsUrl"], "ws://10.0.0.5:8080");
+        assert_eq!(transport, "poll");
+        assert_eq!(config["httpUrl"], "http://10.0.0.5:8080");
         assert_eq!(config["dnsServer"], Value::Null);
         let (again, _) = provision(&store, "a1", &endpoints);
-        assert_eq!(again, "ws");
+        assert_eq!(again, "poll");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn unknown_transport_uses_the_server_default() {
+        let endpoints = Endpoints {
+            ip: "10.0.0.5".into(),
+            http_port: 8080,
+            dns_port: None,
+            mail: None,
+            default_transport: "poll",
+            dns_suffix: c2_dns::DEFAULT_SUFFIX,
+            beacon_server: None,
+        };
+        let (transport, config) = build_config("a2", "carrier-pigeon", &endpoints, None);
+        assert_eq!(transport, "poll");
+        assert_eq!(config["transport"], "poll");
     }
 }

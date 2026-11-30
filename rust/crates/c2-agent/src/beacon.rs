@@ -1,9 +1,9 @@
-
-
-
-
-
-
+//! Offline health ping.
+//!
+//! When the agent has no working channel it still has to prove it is alive,
+//! and nothing more. Every `interval` (periodic mode) or at a random moment
+//! (stealth mode) it sends one tiny UDP datagram: magic, opaque label, one
+//! sealed timestamp. No task, no result, no identity in the clear.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,8 +26,8 @@ impl Settings {
         self.mode.eq_ignore_ascii_case("stealth")
     }
 
-    
-    
+    /// Periodic mode is exact; stealth mode picks uniformly between
+    /// `interval` and four times that, so no rhythm is measurable.
     pub fn next_delay(&self) -> Duration {
         let base = self.interval.as_millis().max(1) as u64;
         if self.stealth() {
@@ -41,8 +41,8 @@ impl Settings {
 
 pub(crate) async fn run(rt: Arc<Runtime>) {
     loop {
-        
-        
+        // Every beacon picks one of the mesh nodes, so no single server sees
+        // a rhythm and the traffic is split across the fleet.
         let settings = {
             let guard = rt.beacons.lock().expect("beacon settings");
             if guard.is_empty() {
@@ -57,7 +57,7 @@ pub(crate) async fn run(rt: Arc<Runtime>) {
             continue;
         };
         tokio::time::sleep(settings.next_delay()).await;
-        
+        // A live transport is already proof of life; stay quiet then.
         if rt.connected.load(std::sync::atomic::Ordering::SeqCst) {
             continue;
         }
@@ -66,7 +66,7 @@ pub(crate) async fn run(rt: Arc<Runtime>) {
             .map(|value| value.as_millis() as u64)
             .unwrap_or(0);
         let packet = crate::beacon::packet(&settings.label, &settings.key, now);
-        
+        // A fresh source port every time: no stable 5-tuple to correlate.
         match UdpSocket::bind("0.0.0.0:0").await {
             Ok(socket) => match socket.send_to(&packet, settings.server.as_str()).await {
                 Ok(_) => tracing::debug!(
@@ -125,6 +125,5 @@ mod tests {
             c2_protocol::beacon::open(&key, &packet),
             Some(("0123456789abcdef".to_string(), 42))
         );
-
     }
 }

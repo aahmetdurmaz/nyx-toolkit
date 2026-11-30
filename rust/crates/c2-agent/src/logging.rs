@@ -1,5 +1,5 @@
-
-
+//! Agent logging: silent by default. `--debug` (or `C2_DEBUG=1`) prints
+//! events to the agent's own terminal; the agent never writes a log file.
 
 pub fn init(debug: bool) {
     if !debug {

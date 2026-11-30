@@ -1,6 +1,6 @@
-
-
-
+//! The server can swap a live agent's transport: the agent starts with only
+//! the gateway address, learns its channel during provisioning, and follows a
+//! `provision` command from the operator without restarting.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -88,7 +88,6 @@ impl Proc {
     }
 }
 
-
 fn noise_pubkey(text: &str) -> Option<String> {
     let rest = text.split("noise public key: ").nth(1)?;
     let key: String = rest
@@ -104,8 +103,8 @@ fn port_after(text: &str, marker: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
-
-
+/// Waits for a live `list` row that shows the agent on `transport`
+/// (the same line must carry the agent, the transport and "online").
 fn wait_transport(admin: &mut Proc, transport: &str, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -238,7 +237,7 @@ fn server_swaps_a_live_agents_transport() {
     admin.send("provision a1 transport=ws");
     std::thread::sleep(Duration::from_millis(600));
 
-    
+    // Only the gateway address is configured on the agent.
     let agent_state = dir.join("agent.state");
     let mut agent = Proc::spawn({
         let mut command = Command::new(rust_bin("c2-agent"));
@@ -293,8 +292,8 @@ fn server_swaps_a_live_agents_transport() {
         wait_text(admin, expect, timeout)
     }
 
-    
-    
+    // A second operator does the provisioning while the first stays attached,
+    // which is the real "swap under a live session" case.
     let mut operator = Proc::spawn({
         let mut command = Command::new(rust_bin("c2-admin"));
         command.args([
@@ -317,7 +316,7 @@ fn server_swaps_a_live_agents_transport() {
         wait_listed(&mut admin, Duration::from_secs(20)),
     ));
 
-    
+    // 1) interactive PTY over websocket
     wait_listed(&mut admin, Duration::from_secs(5));
     admin.send("use 1");
     checks.push((
@@ -330,8 +329,8 @@ fn server_swaps_a_live_agents_transport() {
         ),
     ));
 
-    
-    
+    // 2) swap to dns while the terminal is attached: the session does not die,
+    //    it switches to line mode and keeps running commands
     operator.send("provision a1 transport=dns");
     checks.push((
         "switched-to-dns",
@@ -352,7 +351,7 @@ fn server_swaps_a_live_agents_transport() {
         ),
     ));
 
-    
+    // 3) same over the pull transport, same session
     operator.send("provision a1 transport=poll");
     checks.push((
         "switched-to-poll",
@@ -368,7 +367,7 @@ fn server_swaps_a_live_agents_transport() {
         ),
     ));
 
-    
+    // 4) a dns agent that is attached from the start goes straight to line mode
     admin.send(".exit");
     std::thread::sleep(Duration::from_millis(400));
     wait_transport(&mut admin, "poll", Duration::from_secs(10));
@@ -378,13 +377,13 @@ fn server_swaps_a_live_agents_transport() {
         "line-mode-on-attach",
         wait_text(&mut admin, "satir modu", Duration::from_secs(10)),
     ));
-    
+    // operator commands keep working while attached in line mode
     checks.push((
         "admin-command-while-attached",
         send_line(&mut admin, "list", "online", Duration::from_secs(10)),
     ));
 
-    
+    // 5) back to websocket: the same session becomes interactive again
     operator.send("provision a1 transport=ws");
     checks.push((
         "switched-back-to-ws",
@@ -436,8 +435,8 @@ fn server_swaps_a_live_agents_transport() {
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
 
-
-
+/// An agent that starts on the pull transport must still follow a
+/// reconfigure: the frame arrives inside the poll response, not over a socket.
 #[test]
 fn pull_agent_follows_reconfigure() {
     let stamp = std::time::SystemTime::now()
@@ -517,7 +516,7 @@ fn pull_agent_follows_reconfigure() {
         command
     });
 
-    
+    // The agent is provisioned as pull before it ever connects.
     operator.send("provision a1 transport=poll");
     std::thread::sleep(Duration::from_millis(600));
     let agent_state = dir.join("agent.state");

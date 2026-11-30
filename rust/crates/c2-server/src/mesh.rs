@@ -1,12 +1,12 @@
-
-
-
-
-
-
-
-
-
+//! Server mesh.
+//!
+//! Nodes share one pre-shared key. A link is a TCP connection with a
+//! PSK-authenticated hello, after which every frame is sealed with a key
+//! derived from the two nonces — so the mesh is encrypted and authenticated
+//! without certs.
+//!
+//! Over a link the nodes exchange agent snapshots (so any node's UI can show
+//! the whole fleet), and forward operator commands and their results.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,11 +37,12 @@ fn random_nonce() -> String {
     c2_noise::hex(&bytes)
 }
 
-
+/// `blake3` keyed hash, used for the PSK proofs and the link key.
 fn mac(secret: &[u8; 32], text: &str) -> String {
-    blake3::keyed_hash(secret, text.as_bytes()).to_hex().to_string()
+    blake3::keyed_hash(secret, text.as_bytes())
+        .to_hex()
+        .to_string()
 }
-
 
 fn derive_key(secret: &[u8; 32], client: &str, server: &str) -> [u8; 32] {
     let hash = blake3::keyed_hash(secret, format!("link|{client}|{server}").as_bytes());
@@ -93,7 +94,7 @@ impl Mesh {
                 return Some(key);
             }
         }
-        
+        // Any other passphrase is hashed into a key.
         Some(*blake3::hash(text.as_bytes()).as_bytes())
     }
 
@@ -128,7 +129,10 @@ impl Mesh {
     }
 
     pub fn local_ui(&self) -> String {
-        self.local_ui.lock().map(|value| value.clone()).unwrap_or_default()
+        self.local_ui
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_default()
     }
 
     pub fn local_pubkey(&self) -> String {
@@ -208,7 +212,7 @@ impl Mesh {
         }
     }
 
-    
+    /// Agents of every peer plus this node, for the aggregated view.
     pub fn all_agents(&self, local: Vec<Value>) -> Value {
         let peers: Vec<Value> = self
             .peers()
@@ -230,10 +234,13 @@ impl Mesh {
         })
     }
 
-    
+    /// Sends a command to the node that owns `agent` and returns its task id.
     pub async fn command(&self, node: &str, agent: &str, cmd: &str) -> Result<u64, String> {
         let reply = self
-            .request(node, json!({ "type": "command", "agent": agent, "cmd": cmd }))
+            .request(
+                node,
+                json!({ "type": "command", "agent": agent, "cmd": cmd }),
+            )
             .await?;
         reply
             .get("task")
@@ -248,7 +255,7 @@ impl Mesh {
         Ok(reply)
     }
 
-    
+    /// Fire-and-forget message to a peer (download parts and similar).
     pub fn send(&self, node: &str, body: Value) -> bool {
         let link = match self.links.lock() {
             Ok(links) => links.get(node).cloned(),
@@ -334,8 +341,13 @@ async fn read_message<R: AsyncRead + Unpin>(
         .map_err(|_| "mesh frame is not json".to_string())
 }
 
-
-pub async fn start_listener(mesh: Arc<Mesh>, state: Arc<AppState>, bind: &str, port: u16) -> std::io::Result<u16> {
+/// Listens for inbound links; also the place a peer's requests are served.
+pub async fn start_listener(
+    mesh: Arc<Mesh>,
+    state: Arc<AppState>,
+    bind: &str,
+    port: u16,
+) -> std::io::Result<u16> {
     let listener = TcpListener::bind((bind, port)).await?;
     let local = listener.local_addr()?.port();
     tokio::spawn(async move {
@@ -363,7 +375,11 @@ pub async fn start_listener(mesh: Arc<Mesh>, state: Arc<AppState>, bind: &str, p
     Ok(local)
 }
 
-async fn serve_inbound(stream: TcpStream, mesh: Arc<Mesh>, state: Arc<AppState>) -> Result<(), String> {
+async fn serve_inbound(
+    stream: TcpStream,
+    mesh: Arc<Mesh>,
+    state: Arc<AppState>,
+) -> Result<(), String> {
     let (read_half, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let hello = tokio::time::timeout(LINK_TIMEOUT, c2_noise::read_frame(&mut reader))
@@ -409,8 +425,8 @@ async fn serve_inbound(stream: TcpStream, mesh: Arc<Mesh>, state: Arc<AppState>)
     if ready.get("type").and_then(Value::as_str) != Some("ready") {
         return Err("mesh ready".to_string());
     }
-    
-    
+    // The inbound hello is authenticated by the client proving it holds the
+    // PSK in its first sealed frame.
     mesh.upsert_peer(&node, "", "", "");
     let ack = json!({ "type": "ready-ok" });
     write_message(&mut writer, &key, &ack).await?;
@@ -426,8 +442,8 @@ async fn serve_inbound(stream: TcpStream, mesh: Arc<Mesh>, state: Arc<AppState>)
             }
         })
     };
-    
-    
+    // This link can carry our requests too, so a one-way dial is enough for
+    // both directions.
     let link = Arc::new(Pending {
         waiters: Mutex::new(HashMap::new()),
         tx: tx.clone(),
@@ -435,8 +451,8 @@ async fn serve_inbound(stream: TcpStream, mesh: Arc<Mesh>, state: Arc<AppState>)
     if let Ok(mut links) = mesh.links.lock() {
         links.entry(node.clone()).or_insert_with(|| link.clone());
     }
-    
-    
+    // The inbound link carries our snapshot too, so a one-way dial is enough
+    // to see each other.
     let snapshot_task = {
         let mesh = mesh.clone();
         let state = state.clone();
@@ -485,7 +501,7 @@ async fn handle_message(
 ) -> Result<(), String> {
     let kind = message.get("type").and_then(Value::as_str).unwrap_or("");
     let id = message.get("id").and_then(Value::as_u64).unwrap_or(0);
-    
+    // Answers to our own requests.
     if matches!(kind, "command-ack" | "status-result" | "error" | "pong") {
         if let Ok(mut waiters) = waiters.lock() {
             if let Some(waiter) = waiters.remove(&id) {
@@ -535,7 +551,7 @@ async fn handle_message(
             let _ = out.send(reply);
         }
         "download-part" => {
-            
+            // A helper node forwarding a chunk stream to the head.
             if let Some(frame) = message.get("frame") {
                 let id = frame.get("id").and_then(Value::as_u64).unwrap_or(0);
                 if state.downloads.get(id).is_some() {
@@ -556,7 +572,7 @@ async fn handle_message(
     Ok(())
 }
 
-
+/// Keeps an outbound link to every configured peer alive.
 pub fn start_dialer(mesh: Arc<Mesh>, state: Arc<AppState>, peers: Vec<String>) {
     for peer in peers {
         let mesh = mesh.clone();
@@ -603,9 +619,9 @@ async fn dial(mesh: &Arc<Mesh>, state: &Arc<AppState>, addr: &str) -> Result<(),
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    
-    
-    
+    // The responder proves possession of the PSK by opening our sealed
+    // `ready` and answering with a valid sealed `ready-ok`; a relay without
+    // the key cannot derive it from the two nonces.
     let key = derive_key(&mesh.secret, &client_nonce, &server_nonce);
     let ready = json!({ "type": "ready" });
     write_message(&mut writer, &key, &ready).await?;
@@ -637,7 +653,7 @@ async fn dial(mesh: &Arc<Mesh>, state: &Arc<AppState>, addr: &str) -> Result<(),
         })
     };
 
-    
+    // Snapshot pump; also refills the peer's agent list.
     let snapshot_task = {
         let mesh = mesh.clone();
         let state = state.clone();
@@ -677,7 +693,7 @@ async fn dial(mesh: &Arc<Mesh>, state: &Arc<AppState>, addr: &str) -> Result<(),
     Err("mesh link closed".to_string())
 }
 
-
+/// Builds the mesh view for an agent: every node with its agents.
 pub fn snapshot_value(mesh: &Mesh, registry: &Registry, state: &Arc<AppState>) -> Value {
     let agents: Vec<Value> = registry
         .list_agents()
@@ -698,7 +714,7 @@ pub fn snapshot_value(mesh: &Mesh, registry: &Registry, state: &Arc<AppState>) -
     mesh.all_agents(agents)
 }
 
-
+/// Mesh nodes an agent should be able to reach, for its provisioning config.
 pub fn nodes_for_agents(mesh: &Mesh) -> Vec<Value> {
     let mut nodes = vec![json!({
         "node": mesh.node,
@@ -718,7 +734,7 @@ pub fn nodes_for_agents(mesh: &Mesh) -> Vec<Value> {
     nodes
 }
 
-
+/// The credential another node accepts instead of an enrollment token.
 pub fn credential(secret: &[u8; 32], agent: &str, pubkey_hex: &str) -> Value {
     let issued = now_ms();
     let proof = format!("credential|{agent}|{pubkey_hex}|{issued}");
@@ -730,7 +746,7 @@ pub fn credential(secret: &[u8; 32], agent: &str, pubkey_hex: &str) -> Value {
     })
 }
 
-
+/// Verifies a credential presented by an agent that enrolled elsewhere.
 pub fn verify_credential(secret: &[u8; 32], value: &Value) -> Option<(String, String)> {
     let agent = value.get("agent")?.as_str()?.to_string();
     let pubkey = value.get("pubkey")?.as_str()?.to_string();

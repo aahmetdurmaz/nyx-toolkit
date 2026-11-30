@@ -1,5 +1,5 @@
-
-
+//! Operator access: the REST/UI listener is its own port (loopback by
+//! default) and the configured allow lists decide who gets through.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -189,7 +189,7 @@ fn ui_listener_and_firewall_follow_the_config() {
 
     let mut checks: Vec<(&str, bool)> = Vec::new();
 
-    
+    // ---- the UI has its own listener and honours [ui] allow ----
     let mut running = start(
         &dir,
         &keys_path,
@@ -210,21 +210,21 @@ allow = ["10.0.0.0/8"]
         "ui-listener-separate-port",
         running.ui != running.port && running.ui != running.gateway,
     ));
-    
+    // loopback is not in the allow list, so the operator surface says no
     let (status, _) = http(running.ui, "/api/health", "uisecret");
     checks.push(("ui-allow-list-enforced", status == 403));
 
-    
+    // ... while the agent-facing port is unaffected by the ui policy
     let (status, _) = http(running.port, "/health", "access-token");
     checks.push(("agent-port-unaffected-by-ui-allow", status == 200));
 
-    
+    // the agent port never serves the operator API, even with the ui token
     let (status, _) = http(running.port, "/api/agents", "uisecret");
     checks.push(("api-not-on-agent-port", status == 404));
 
     running.proc.kill();
 
-    
+    // ---- native firewall: everyone outside the allow list is refused ----
     let mut running = start(
         &dir,
         &keys_path,
@@ -256,7 +256,7 @@ allow_loopback = false
     });
     checks.push(("native-firewall-blocks-ui", blocked_ui));
 
-    
+    // the provisioning gateway drops the connection without answering
     let gateway_dropped = {
         let mut stream = TcpStream::connect(("127.0.0.1", running.gateway)).expect("connect");
         stream

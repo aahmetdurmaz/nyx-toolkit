@@ -1,7 +1,7 @@
-
-
-
-
+//! Enrollment, re-activation and revocation over the Noise gateway.
+//!
+//! The check-ins here are made by a real Noise XK initiator, so the test
+//! covers the same bytes an agent would send.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -130,8 +130,8 @@ fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
     Some(payload)
 }
 
-
-
+/// One provisioning check-in, exactly as an agent would send it: Noise XK,
+/// then one encrypted JSON request and one encrypted reply.
 struct Agent {
     keys: StaticKeys,
 }
@@ -283,7 +283,7 @@ fn noise_enrollment_reactivation_and_revocation() {
     let agent = Agent::new();
     let stranger = Agent::new();
 
-    
+    // unknown key, no session, no enrollment: refused
     let refused = agent.check_in(
         server.gateway,
         &server.pubkey,
@@ -294,7 +294,7 @@ fn noise_enrollment_reactivation_and_revocation() {
         refused.get("type").and_then(Value::as_str) == Some("provision-error"),
     ));
 
-    
+    // the operator mints a one-time enrollment token over the API
     let (status, body) = http(
         server.ui,
         "POST",
@@ -311,7 +311,7 @@ fn noise_enrollment_reactivation_and_revocation() {
         status == 200 && !enrollment.is_empty(),
     ));
 
-    
+    // first check-in: the server composes the id from host + machine + snowflake
     let reply = agent.check_in(
         server.gateway,
         &server.pubkey,
@@ -342,7 +342,7 @@ fn noise_enrollment_reactivation_and_revocation() {
         reply.get("type").and_then(Value::as_str) == Some("provision") && session.len() == 64,
     ));
 
-    
+    // the enrollment token was one-time
     let reused = stranger.check_in(
         server.gateway,
         &server.pubkey,
@@ -353,7 +353,7 @@ fn noise_enrollment_reactivation_and_revocation() {
         reused.get("type").and_then(Value::as_str) == Some("provision-error"),
     ));
 
-    
+    // flow B: the session token on the moka hot path
     let repeat = agent.check_in(
         server.gateway,
         &server.pubkey,
@@ -370,7 +370,7 @@ fn noise_enrollment_reactivation_and_revocation() {
         repeat.get("id").and_then(Value::as_str) == Some(id.as_str()),
     ));
 
-    
+    // a different static key cannot borrow the token
     let stolen = stranger.check_in(
         server.gateway,
         &server.pubkey,
@@ -390,7 +390,7 @@ fn noise_enrollment_reactivation_and_revocation() {
     let (_, body) = http(server.ui, "GET", "/api/sessions", "uisecret", None);
     checks.push(("session-listed", body.contains(&id)));
 
-    
+    // ---- flow C: no session at all, the static key re-activates ----
     let reactivated = agent.check_in(
         server.gateway,
         &server.pubkey,
@@ -407,7 +407,7 @@ fn noise_enrollment_reactivation_and_revocation() {
             && fresh_session.len() == 64,
     ));
 
-    
+    // ---- restart: the session comes back from redb ----
     server.proc.kill();
     let mut server = start_server(&dir, &keys_path);
     let after_restart = agent.check_in(
@@ -426,7 +426,7 @@ fn noise_enrollment_reactivation_and_revocation() {
         after_restart.get("type").and_then(Value::as_str) == Some("provision"),
     ));
 
-    
+    // ---- flow D: revocation kills the session and the identity ----
     let (_, body) = http(
         server.ui,
         "POST",
@@ -457,8 +457,14 @@ fn noise_enrollment_reactivation_and_revocation() {
         still_revoked.get("type").and_then(Value::as_str) == Some("provision-error"),
     ));
 
-    
-    let (_, body) = http(server.ui, "POST", "/api/enrollments", "uisecret", Some("{}"));
+    // ---- a real agent binary enrolls and shows up in the fleet ----
+    let (_, body) = http(
+        server.ui,
+        "POST",
+        "/api/enrollments",
+        "uisecret",
+        Some("{}"),
+    );
     let agent_enrollment = serde_json::from_str::<Value>(&body)
         .ok()
         .and_then(|value| value["token"].as_str().map(str::to_string))
@@ -504,12 +510,9 @@ fn noise_enrollment_reactivation_and_revocation() {
             .unwrap_or_default()
             .contains(&agent_enrollment),
     ));
-    checks.push((
-        "agent-key-on-disk",
-        dir.join("agent.key").exists(),
-    ));
+    checks.push(("agent-key-on-disk", dir.join("agent.key").exists()));
 
-    
+    // ---- uninstall: the fleet forgets it and the agent deletes its files ----
     let agent_id = saved
         .as_ref()
         .and_then(|value| value["id"].as_str())

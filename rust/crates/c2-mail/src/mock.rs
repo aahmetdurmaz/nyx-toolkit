@@ -1,8 +1,8 @@
-
-
-
-
-
+//! In-process mock mail servers (SMTP, IMAP, POP3) used by tests.
+//!
+//! They understand just enough of each protocol for `c2-mail` clients:
+//! SMTP delivery into per-recipient mailboxes, IMAP SEARCH/FETCH/STORE/
+//! EXPUNGE, and POP3 STAT/RETR/DELE.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

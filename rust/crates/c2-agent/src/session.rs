@@ -1,6 +1,6 @@
-
-
-
+//! The agent's check-in state: the id the server assigned and the session
+//! token it must present next time. The enrollment token is never written
+//! here — it only ever lives in the process that was started with it.
 
 use std::path::Path;
 
@@ -12,7 +12,7 @@ pub struct AgentState {
     pub id: Option<String>,
     #[serde(default)]
     pub session: Option<String>,
-    
+    /// Per-agent data-channel bearer issued at check-in.
     #[serde(default)]
     pub token: Option<String>,
 }

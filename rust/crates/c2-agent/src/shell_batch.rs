@@ -1,4 +1,4 @@
-
+//! Persistent PowerShell shell in pipe mode with a per-command sentinel.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -232,8 +232,8 @@ impl Job {
     }
 }
 
-
-
+/// Finds the sentinel line and returns its exit code. Only a complete line
+/// (`\r\n` or `\n` terminator) counts, so a chunk split cannot end a task.
 pub fn find_sentinel(text: &str, marker: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     let mut search = 0usize;

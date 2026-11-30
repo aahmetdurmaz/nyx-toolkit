@@ -1,16 +1,16 @@
-
-
-
-
-
-
+//! Minimal DNS wire codec for the TXT tunnel.
+//!
+//! Only what the channel needs: an A-less query for TXT, and a response
+//! carrying TXT strings. Names look like
+//! `s.<fid>.<seq>.<total>.<chunk>.<agent>.c2t` (agent → server) and
+//! `p.<agent>.c2t` (agent polling).
 
 use data_encoding::BASE32_NOPAD;
 
 pub const RECORD_TXT: u16 = 16;
 pub const CLASS_IN: u16 = 1;
 pub const DEFAULT_SUFFIX: &str = "c2t";
-
+/// 35 raw bytes → 56 base32 chars, safely under the 63-char label limit.
 pub const MAX_CHUNK: usize = 35;
 
 pub fn encode_name(name: &str) -> Vec<u8> {
@@ -34,7 +34,7 @@ fn read_name(message: &[u8], offset: &mut usize) -> Option<String> {
             break;
         }
         if length & 0xC0 == 0xC0 {
-            
+            // Compression pointer: follow once, only for responses we send.
             let low = *message.get(*offset)? as usize;
             *offset += 1;
             let pointer = ((length & 0x3F) << 8) | low;
@@ -63,8 +63,8 @@ fn push_u32(out: &mut Vec<u8>, value: u32) {
 pub fn build_query(id: u16, name: &str) -> Vec<u8> {
     let mut out = Vec::new();
     push_u16(&mut out, id);
-    push_u16(&mut out, 0x0100); 
-    push_u16(&mut out, 1); 
+    push_u16(&mut out, 0x0100); // recursion desired
+    push_u16(&mut out, 1); // qdcount
     push_u16(&mut out, 0);
     push_u16(&mut out, 0);
     push_u16(&mut out, 0);
@@ -98,7 +98,7 @@ pub fn parse_query(message: &[u8]) -> Option<Query> {
 pub fn build_response(id: u16, name: &str, txt: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
     push_u16(&mut out, id);
-    push_u16(&mut out, 0x8180); 
+    push_u16(&mut out, 0x8180); // response, recursion available
     push_u16(&mut out, 1);
     push_u16(&mut out, txt.len() as u16);
     push_u16(&mut out, 0);
@@ -108,7 +108,7 @@ pub fn build_response(id: u16, name: &str, txt: &[&str]) -> Vec<u8> {
     push_u16(&mut out, CLASS_IN);
 
     for value in txt {
-        out.extend_from_slice(&[0xC0, 0x0C]); 
+        out.extend_from_slice(&[0xC0, 0x0C]); // pointer to the question name
         push_u16(&mut out, RECORD_TXT);
         push_u16(&mut out, CLASS_IN);
         push_u32(&mut out, 0);
@@ -137,7 +137,7 @@ pub fn parse_response(message: &[u8]) -> Option<(u16, Vec<String>)> {
     for _ in 0..ancount {
         read_name(message, &mut offset)?;
         let atype = u16::from_be_bytes([*message.get(offset)?, *message.get(offset + 1)?]);
-        offset += 8; 
+        offset += 8; // type, class, ttl
         let rdlength =
             u16::from_be_bytes([*message.get(offset)?, *message.get(offset + 1)?]) as usize;
         offset += 2;
@@ -181,7 +181,7 @@ pub fn sanitize_agent(agent: &str) -> String {
         .collect()
 }
 
-
+/// `label` is an opaque per-agent routing label, never the agent id.
 pub fn send_name(
     frame_id: &str,
     seq: usize,

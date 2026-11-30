@@ -1,5 +1,5 @@
-
-
+//! Download worker: reads and compresses a file in throttled blocks, then
+//! ships the compressed bytes in chunks spread over the configured window.
 
 use std::sync::Arc;
 
@@ -49,8 +49,8 @@ pub(crate) async fn handle(rt: Arc<Runtime>, request: Value) {
     };
 
     let chunks = prepared.compressed.len().div_ceil(params.chunk_size);
-    
-    
+    // One BLAKE3 per part plus the main hash of the whole file; the server
+    // checks each part on arrival and the file once it is reassembled.
     let hashes: Vec<String> = prepared
         .compressed
         .chunks(params.chunk_size)
@@ -69,9 +69,9 @@ pub(crate) async fn handle(rt: Arc<Runtime>, request: Value) {
     });
     rt.outbox.enqueue(begin.to_string());
 
-    
-    
-    
+    // With a mesh, the stream is split across nodes at the same time: each
+    // node takes every N-th chunk and forwards it to the head, which puts
+    // the file back together.
     let plans: Vec<crate::NodePlan> = rt
         .node_plans
         .lock()
@@ -89,8 +89,8 @@ pub(crate) async fn handle(rt: Arc<Runtime>, request: Value) {
 
     let delay = params.chunk_delay(chunks);
     for (seq, chunk) in prepared.compressed.chunks(params.chunk_size).enumerate() {
-        
-        
+        // The first chunk goes out immediately; the window only shapes the
+        // gaps between chunks.
         if seq > 0 && !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
@@ -106,8 +106,8 @@ pub(crate) async fn handle(rt: Arc<Runtime>, request: Value) {
         .enqueue(json!({ "type": "dl-end", "id": id }).to_string());
 }
 
-
-
+/// One task per node; each ships its share of the chunks over that node's
+/// HTTP result endpoint, so the parts really travel in parallel.
 async fn spread(
     rt: Arc<Runtime>,
     id: u64,
@@ -160,10 +160,15 @@ async fn spread(
     }
 }
 
-async fn post(client: &reqwest::Client, plan: &crate::NodePlan, agent: &str, frame: &Value) -> bool {
+async fn post(
+    client: &reqwest::Client,
+    plan: &crate::NodePlan,
+    agent: &str,
+    frame: &Value,
+) -> bool {
     let kind = frame.get("type").and_then(Value::as_str).unwrap_or("");
-    
-    
+    // A busy node may drop a connection; retry a couple of times so a part
+    // is not silently lost.
     for attempt in 0..3 {
         match client
             .post(format!("{}/result", plan.http_url))

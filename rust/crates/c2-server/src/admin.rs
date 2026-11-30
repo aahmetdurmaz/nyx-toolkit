@@ -1,7 +1,7 @@
-
-
-
-
+//! Admin channel: SSH-key authenticated control socket on `/admin`.
+//!
+//! The operator CLI lives in the separate `c2-admin` binary; the server has
+//! no local terminal.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,8 +33,8 @@ async fn send(out: &mpsc::UnboundedSender<Message>, value: Value) -> bool {
 
 pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<AuthorizedKeys>) {
     let (sink, mut stream) = socket.split();
-    
-    
+    // A dedicated writer task keeps reads (input, auth) responsive even when
+    // the terminal socket is absorbing a lot of PTY output.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let writer = tokio::spawn(async move {
         let mut sink = sink;
@@ -121,8 +121,8 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
                         if !send(&out_tx, value).await {
                             break;
                         }
-                        
-                        
+                        // A mode notice keeps the session; only an explicit
+                        // close ends the attachment.
                         if kind == "admin-pty-closed" {
                             attached = None;
                             state.set_pty_agent(conn_id, None);
@@ -149,13 +149,17 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
     }
 
     state.unregister_pty_admin(conn_id);
+    if let Some(agent) = attached.take() {
+        // A dropped connection is a detach too.
+        crate::attach::leave(&state, &agent);
+    }
     tracing::info!(authenticated = authed, "admin connection closed");
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
 }
 
-
-
+/// What the provisioning record now says (the fallback may differ from the
+/// requested transport).
 fn pushed_transport(state: &AppState, agent: &str) -> String {
     state
         .provision
@@ -164,10 +168,10 @@ fn pushed_transport(state: &AppState, agent: &str) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-
-
-
-
+/// Sends the new transport to a live agent: the config is rebuilt from the
+/// current server endpoints and delivered over whatever channel the agent is
+/// already using. Returns false when the agent is not currently reachable
+/// (the change then applies on its next gateway connection).
 pub fn push_reconfigure(
     state: &AppState,
     agent: &str,
@@ -198,9 +202,16 @@ pub fn push_reconfigure(
                 })
         })
         .unwrap_or_else(|| "127.0.0.1".to_string());
-    let beacon_server = gateway
-        .beacon_port
-        .map(|port| format!("{}:{port}", if ip.is_empty() { "127.0.0.1" } else { ip.as_str() }));
+    let beacon_server = gateway.beacon_port.map(|port| {
+        format!(
+            "{}:{port}",
+            if ip.is_empty() {
+                "127.0.0.1"
+            } else {
+                ip.as_str()
+            }
+        )
+    });
     let endpoints = crate::provision::Endpoints {
         ip,
         http_port: gateway.http_port,
@@ -448,8 +459,41 @@ async fn handle_request(
                 )
                 .await;
             };
-            
-            
+            // Keep the per-agent secrets: read the old config before the
+            // transport switch clears it.
+            if agent == "all" {
+                // Fleet-wide migration: rewrite every provisioning record and
+                // push the new transport to whatever is live right now.
+                let targets: Vec<String> = state
+                    .provision
+                    .list()
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect();
+                let mut pushed = 0usize;
+                for target in &targets {
+                    let previous = state.provision.get(target).and_then(|row| row.config);
+                    if crate::gateway::set_transport(&state.provision, target, transport).is_ok()
+                        && push_reconfigure(state, target, transport, previous.as_ref())
+                    {
+                        pushed += 1;
+                    }
+                }
+                tracing::info!(transport = %transport, agents = targets.len(), pushed, "bulk transport migration");
+                return send(
+                    out,
+                    json!({
+                        "type": "admin-provision-result",
+                        "request": request,
+                        "agent": "all",
+                        "requested": transport,
+                        "transport": transport,
+                        "pushed": pushed > 0,
+                        "agents": targets.len(),
+                    }),
+                )
+                .await;
+            }
             let previous = state.provision.get(agent).and_then(|row| row.config);
             match crate::gateway::set_transport(&state.provision, agent, transport) {
                 Ok(()) => {
@@ -703,8 +747,8 @@ async fn handle_request(
         }
         "admin-revoke" => {
             let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
-            
-            
+            // Revocation removes the identity (so the static key can never
+            // re-activate) and every live session.
             let identity = state.identities.revoke(agent);
             let session = state.sessions.revoke_agent(agent);
             tracing::info!(agent = %agent, identity, session, "identity revoked");
@@ -741,6 +785,41 @@ async fn handle_request(
         "admin-attach" => {
             if let Some(agent) = value.get("agent").and_then(Value::as_str) {
                 tracing::info!(agent = %agent, "operator attached (use)");
+            }
+            // Poll (and dns/mail) agents get a live socket on demand so the
+            // operator has a real terminal; the upgrade travels over the
+            // agent's poll reply.
+            let mut upgrade_error: Option<String> = None;
+            if let Some(agent) = value.get("agent").and_then(Value::as_str) {
+                // Always counted, even when the socket is already up: the
+                // last detach is the one that downgrades.
+                match crate::attach::begin(state, agent) {
+                    Ok(false) => {
+                        let settings = state.poll.lock().expect("poll settings").clone();
+                        let timeout = Duration::from_millis(settings.interval_ms() * 2 + 1_000);
+                        if !crate::attach::wait_connected(state, agent, timeout).await {
+                            upgrade_error = Some("attach-timeout".to_string());
+                        }
+                    }
+                    Ok(true) => {}
+                    Err(error) => upgrade_error = Some(error),
+                }
+            }
+            if let Some(error) = upgrade_error {
+                send(
+                    out,
+                    json!({
+                        "type": "admin-attach-result",
+                        "request": request,
+                        "agent": value.get("agent").cloned().unwrap_or(Value::Null),
+                        "ok": false,
+                        "error": error,
+                    }),
+                )
+                .await;
+                return true;
+            }
+            if let Some(agent) = value.get("agent").and_then(Value::as_str) {
                 *attached = Some(agent.to_string());
             }
             let viewed = value
@@ -755,9 +834,10 @@ async fn handle_request(
                 .map(|agent| agent.transport.as_str().to_string())
                 .unwrap_or_else(|| "unknown".to_string());
             let mode = if crate::provision::transport_supports_pty(&transport) {
-                
-                
+                // Warm the shell up so the operator's first keystrokes land in
+                // a running console.
                 if let Some(agent) = value.get("agent").and_then(Value::as_str) {
+                    state.set_session_mode(agent, &transport, true);
                     if state.is_connected(agent) {
                         state.send_to_agent(agent, &json!({ "type": c2_protocol::msg::PTY_OPEN }));
                     }
@@ -783,6 +863,7 @@ async fn handle_request(
         "admin-detach" => {
             if let Some(agent) = attached.as_deref() {
                 tracing::info!(agent = %agent, "operator detached");
+                crate::attach::leave(state, agent);
             }
             *attached = None;
             send(
@@ -795,6 +876,7 @@ async fn handle_request(
             let Some(agent) = value.get("agent").and_then(Value::as_str) else {
                 return true;
             };
+            crate::attach::touch(state, agent);
             let Some(data) = value.get("data").and_then(Value::as_str) else {
                 return true;
             };
@@ -807,8 +889,8 @@ async fn handle_request(
                 .map(|row| crate::provision::transport_supports_pty(&row.transport))
                 .unwrap_or(false);
             if !state.transport_supports_pty(agent) && !provisioned_pty {
-                
-                
+                // dns/mail/poll carry no PTY frames; the operator runs
+                // commands line by line instead, so drop raw keystrokes.
                 return true;
             }
             if state.is_connected(agent) {

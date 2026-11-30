@@ -1,4 +1,4 @@
-
+//! DNS TXT tunnel client: pushes frames in query names, polls TXT answers.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::{hello_value, route_incoming, Runtime};
 
-
+/// Wire identity for this agent: an opaque label plus the per-agent key.
 pub struct Options {
     pub label: Option<String>,
     pub key: Option<[u8; 32]>,
@@ -65,7 +65,8 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String, options: Arc<Options>)
         });
     }
 
-    rt.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+    rt.connected
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut reassembler = Reassembler::new();
     let mut misses: u32 = 0;
     let label = options.label(&rt.agent_id);
@@ -93,11 +94,12 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String, options: Arc<Options>)
                 continue;
             };
             if reply_id != query_id {
-                
+                // Acknowledgement of an earlier send; drain and keep looking.
                 continue;
             }
             misses = 0;
-            rt.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+            rt.connected
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             for text in texts {
                 match reassembler.accept_bytes(&text) {
                     Ok(Some(frame)) => {
@@ -116,15 +118,16 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String, options: Arc<Options>)
             break;
         }
 
-        
-        
+        // No answer at all for a while means the channel is gone; the
+        // beacon takes over until it comes back.
         if misses == 0 {
             misses = 1;
         } else {
             misses += 1;
         }
         if misses > 8 {
-            rt.connected.store(false, std::sync::atomic::Ordering::SeqCst);
+            rt.connected
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -153,11 +156,11 @@ async fn send_frame(
     for (seq, chunk) in bytes.chunks(MAX_CHUNK).enumerate() {
         let name = send_name(&frame_id, seq, total, chunk, label, &options.suffix);
         let packet = build_query(rand::random::<u16>(), &name);
-        
+        // UDP: duplicate once; the server ignores repeats.
         let _ = socket.send_to(&packet, server).await;
         let _ = socket.send_to(&packet, server).await;
-        
-        
+        // Windows timer granularity makes a 2 ms sleep last ~15 ms, so pause
+        // once per burst instead of once per packet.
         if (seq + 1) % 16 == 0 {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }

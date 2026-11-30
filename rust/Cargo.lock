@@ -370,6 +370,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "c2-loadtool"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "c2-mail"
 version = "0.1.0"
 dependencies = [

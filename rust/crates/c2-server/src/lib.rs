@@ -1,9 +1,10 @@
-
+//! Server: HTTP long-poll + WebSocket push on one port, plus the operator CLI.
 
 pub mod access;
 pub mod admin;
 pub mod admin_auth;
 pub mod api;
+pub mod attach;
 pub mod beacon;
 pub mod config;
 pub mod dns;
@@ -12,6 +13,7 @@ pub mod gateway;
 pub mod logging;
 pub mod mail;
 pub mod mesh;
+pub mod pollplan;
 pub mod provision;
 pub mod run;
 pub mod stage;
@@ -19,11 +21,11 @@ pub mod ws;
 
 pub use c2_identity as session;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Query, Request, State};
@@ -38,7 +40,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-pub const POLL_HOLD: Duration = Duration::from_millis(25_000);
 pub const MAX_BODY: usize = 64 * 1024;
 pub const MAX_RESULT_BODY: usize = 16 * 1024 * 1024;
 
@@ -53,16 +54,16 @@ pub struct SocketEntry {
     pub tx: mpsc::UnboundedSender<Outbound>,
 }
 
-
-
-
+/// One admin connection that may be attached to an agent's PTY. Output is
+/// queued per connection instead of going through a lossy broadcast, so a
+/// slow terminal never drops or reorders bytes.
 pub struct PtyAdmin {
     pub agent: Option<String>,
-    
-    
+    /// True while the attachment is an interactive PTY (websocket agents).
+    /// Line-mode attachments (poll/dns/mail) survive a transport swap.
     pub pty_mode: bool,
     pub tx: mpsc::UnboundedSender<Vec<u8>>,
-    
+    /// Control frames for this admin connection (e.g. "PTY closed").
     pub events: mpsc::UnboundedSender<Value>,
 }
 
@@ -75,40 +76,51 @@ pub struct AppState {
     pub pty_admins: Mutex<HashMap<u64, PtyAdmin>>,
     pub downloads: Arc<c2_download::DownloadStore>,
     pub provision: Arc<provision::ProvisionStore>,
-    
+    /// Address each agent last reached the provisioning gateway on.
     pub agent_ips: Mutex<HashMap<String, String>>,
-    
+    /// Endpoints handed out during provisioning (set once at startup).
     pub gateway_config: Mutex<Option<gateway::GatewayConfig>>,
-    
+    /// Bearer token for the REST API / web UI (None disables both).
     pub ui_token: Mutex<Option<String>>,
-    
+    /// Durable message broker (topics, per-agent cursors, acks).
     pub broker: Arc<c2_broker::Broker>,
-    
+    /// Operator-surface allow list and the network firewall.
     pub access: Mutex<access::AccessPolicy>,
-    
+    /// Enrollment + session tokens (moka hot cache, redb persistence).
     pub sessions: Arc<c2_identity::Sessions>,
-    
+    /// `agent_id -> static Noise public key`, TTL-less.
     pub identities: Arc<c2_identity::Identities>,
     pub snowflake: Mutex<c2_identity::Snowflake>,
-    
+    /// Server static Noise keypair and the campaign bound into the prologue.
     pub noise_keys: c2_noise::StaticKeys,
     pub prologue: Vec<u8>,
-    
+    /// Default lifetimes, in seconds (set once at startup).
     pub session_ttl: AtomicU64,
     pub enroll_ttl: AtomicU64,
-    
+    /// Address and port an agent should use; shown in the generated command.
     pub public_host: Mutex<String>,
     pub gateway_port: std::sync::atomic::AtomicU16,
-    
+    /// DNS tunnel routing: opaque label -> agent + per-agent key.
     pub dns_routes: Mutex<HashMap<String, provision::DnsRoute>>,
     pub dns_suffix: Mutex<String>,
-    
+    /// This node's mesh (None when no shared key is configured).
     pub mesh: Mutex<Option<Arc<mesh::Mesh>>>,
-    
+    /// Agent binary handed to `/stage/<token>` (None = staging disabled).
     pub agent_binary: Mutex<Option<std::path::PathBuf>>,
+    /// Poll pacing, filled from `[poll]` / CLI at startup.
+    pub poll: Mutex<crate::config::PollSection>,
+    /// Current one-second poll counter (the load valve).
+    pub poll_window: Mutex<(u64, u32)>,
+    /// Port agents reach; the attach upgrade derives a ws URL from it.
+    pub http_port: AtomicU16,
+    /// Live websocket attaches (poll agent -> ephemeral ws).
+    pub attaches: Mutex<HashMap<String, attach::Entry>>,
+    /// Agents whose uninstall frame is queued: purge as soon as a poll
+    /// collects it, since the identity must stay valid until then.
+    pub uninstalling: Mutex<HashSet<String>>,
 }
 
-
+/// Durable file locations owned by the server.
 #[derive(Clone)]
 pub struct StorePaths {
     pub sessions: std::path::PathBuf,
@@ -180,6 +192,11 @@ impl AppState {
             dns_suffix: Mutex::new(c2_dns::DEFAULT_SUFFIX.to_string()),
             mesh: Mutex::new(None),
             agent_binary: Mutex::new(None),
+            poll: Mutex::new(crate::config::PollSection::default()),
+            poll_window: Mutex::new((0, 0)),
+            http_port: AtomicU16::new(0),
+            attaches: Mutex::new(HashMap::new()),
+            uninstalling: Mutex::new(HashSet::new()),
         }
     }
 
@@ -198,23 +215,30 @@ impl AppState {
             .contains_key(agent_id)
     }
 
-    
-    
+    /// Removes an agent from the fleet. A connected (or queued) agent also
+    /// receives the self-delete frame; the server forgets it once the frame
+    /// has gone out (a pull agent keeps its identity until then, otherwise it
+    /// could not authenticate the poll that carries the frame).
     pub fn uninstall_agent(self: &Arc<Self>, agent: &str) -> bool {
         let known = self.registry.get_agent(agent).is_some() || self.provision.get(agent).is_some();
         let connected = self.is_connected(agent);
         let frame = json!({ "type": c2_protocol::msg::UNINSTALL });
-        
-        
+        // Queue it for pull transports, and push it down a live socket even
+        // if the socket map is stale. Either path deletes the agent's key.
         self.registry.enqueue_control(agent, frame.to_string());
         if connected {
             self.send_to_agent(agent, &frame);
         }
-        self.sessions.revoke_agent(agent);
-        let identity_removed = self.identities.remove(agent);
-        tracing::info!(agent = %agent, identity = identity_removed, "agent uninstalled");
+        self.uninstalling
+            .lock()
+            .expect("uninstalling")
+            .insert(agent.to_string());
+        tracing::info!(agent = %agent, "agent uninstalled");
         let state = self.clone();
         let agent = agent.to_string();
+        // A live socket is delivered at once; a pull agent is purged as soon
+        // as its next poll picks the frame up (see `poll`). This fallback
+        // covers agents that never poll again.
         let delay = if connected { 5 } else { 45 };
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(delay)).await;
@@ -223,8 +247,14 @@ impl AppState {
         known
     }
 
-    
+    /// Drops every server-side record of an agent.
     pub fn purge_agent(&self, agent: &str) {
+        self.uninstalling
+            .lock()
+            .expect("uninstalling")
+            .remove(agent);
+        self.sessions.revoke_agent(agent);
+        self.identities.remove(agent);
         if let Err(error) = self.provision.remove(agent) {
             tracing::warn!(agent = %agent, error = %error, "provision record removal failed");
         }
@@ -234,7 +264,7 @@ impl AppState {
         self.registry.remove_agent(agent);
     }
 
-    
+    /// Refreshes the DNS route for one agent from its provisioning config.
     pub fn register_dns_route(&self, agent: &str, config: &Value) {
         let route = match provision::route_from_config(agent, config) {
             Some(route) => route,
@@ -259,13 +289,13 @@ impl AppState {
             .and_then(|routes| routes.values().find(|route| route.agent == agent).cloned())
     }
 
-    
-    
+    /// A hello is authentic with the fleet token (legacy/direct agents) or
+    /// with that agent's own bearer issued at provisioning.
     pub fn hello_token_ok(&self, agent: &str, token: &str) -> bool {
         token == self.token || self.identities.verify_channel_token(agent, token)
     }
 
-    
+    /// Operator-assigned tags win over the ones the agent was started with.
     pub fn effective_tags(&self, agent: &str, hello_tags: Vec<String>) -> Vec<String> {
         match self.provision.tags(agent) {
             Some(tags) if !tags.is_empty() => tags,
@@ -273,9 +303,9 @@ impl AppState {
         }
     }
 
-    
-    
-    
+    /// Called whenever an agent registers on any transport: creates its
+    /// default subscriptions and wakes the delivery loops so anything queued
+    /// while it was offline goes out now.
     pub fn register_messages(&self, agent: &str) {
         if let Err(error) = self.broker.ensure_agent(agent) {
             tracing::warn!(agent = %agent, error = %error, "broker subscribe failed");
@@ -283,7 +313,7 @@ impl AppState {
         self.registry.wake(agent);
     }
 
-    
+    /// Pending broker frames for `agent` (bounded batch).
     pub fn message_frames(&self, agent: &str, limit: usize) -> Vec<String> {
         let pending = self.broker.pending(agent, limit);
         if !pending.is_empty() {
@@ -303,7 +333,7 @@ impl AppState {
             return;
         };
         if value.get("state").and_then(Value::as_str) == Some("duplicate") {
-            
+            // At-least-once delivery: never overwrite a real result.
             return;
         }
         let result = json!({
@@ -318,7 +348,7 @@ impl AppState {
         tracing::debug!(agent = %agent, topic = %topic, seq, "message acknowledged");
     }
 
-    
+    /// Publishes a payload and wakes every subscriber.
     pub fn publish_message(
         &self,
         topic: &str,
@@ -353,8 +383,8 @@ impl AppState {
         );
     }
 
-    
-    
+    /// Tells every admin attached to `agent` which session mode the channel
+    /// now supports: a live swap keeps the session, it just changes mode.
     pub fn set_session_mode(&self, agent: &str, transport: &str, pty: bool) {
         let mut admins = self.pty_admins.lock().expect("pty admins");
         for entry in admins.values_mut() {
@@ -368,14 +398,14 @@ impl AppState {
                     "mode": mode,
                 }));
                 if pty && self.is_connected(agent) {
-                    
+                    // Warm the shell so the operator can type immediately.
                     self.send_to_agent(agent, &json!({ "type": "pty-open" }));
                 }
             }
         }
     }
 
-    
+    /// True when an admin is attached to `agent` in interactive mode.
     pub fn pty_attached(&self, agent: &str) -> bool {
         self.pty_admins
             .lock()
@@ -384,8 +414,8 @@ impl AppState {
             .any(|entry| entry.pty_mode && entry.agent.as_deref() == Some(agent))
     }
 
-    
-    
+    /// True when the agent's current transport can carry an interactive PTY
+    /// (websocket only; poll/dns/mail run commands line by line).
     pub fn transport_supports_pty(&self, agent: &str) -> bool {
         let transport = self
             .registry
@@ -419,8 +449,9 @@ impl AppState {
         self.pty_admins.lock().expect("pty admins").remove(&conn_id);
     }
 
-    
+    /// Delivers PTY bytes to every admin currently attached to `agent`.
     pub fn send_pty(&self, agent: &str, bytes: &[u8]) {
+        crate::attach::touch(self, agent);
         let admins = self.pty_admins.lock().expect("pty admins");
         let mut delivered = 0usize;
         for entry in admins.values() {
@@ -464,9 +495,9 @@ pub fn check_bearer(header: Option<&str>, token: &str) -> bool {
     }
 }
 
-
-
-
+/// The fleet-wide token still works, but a provisioned agent presents its
+/// own bearer together with its id: tokens are per agent, the server public
+/// key is the only shared secret.
 async fn auth(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
     let header = request
         .headers()
@@ -497,12 +528,55 @@ struct PollQuery {
     agent: Option<String>,
 }
 
-async fn poll(State(state): State<Arc<AppState>>, Query(query): Query<PollQuery>) -> Response {
+async fn poll(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PollQuery>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> Response {
     let Some(agent) = query.agent else {
         return bad_request("agent-required");
     };
+    let settings = state.poll.lock().expect("poll settings").clone();
+    state
+        .agent_ips
+        .lock()
+        .expect("agent ips")
+        .insert(agent.clone(), peer.ip().to_string());
+    // The first poll carries the hello, so a poll-only agent is listed without
+    // needing the separate heartbeat loop.
+    if !body.is_empty() && state.registry.get_agent(&agent).is_none() {
+        if let Ok(hello) = serde_json::from_slice::<Value>(&body) {
+            register_poll_agent(&state, &agent, &hello);
+        }
+    }
     state.registry.touch_agent(&agent);
-    let work = state.registry.wait_for_work(&agent, POLL_HOLD).await;
+    // A poll is proof the agent is on the pull transport, including right
+    // after a live swap away from ws/dns/mail.
+    state.registry.set_transport(&agent, Transport::Poll);
+    // A client that ignores `nextMs` (an older agent) must not hammer us: the
+    // claim holds the reply until its minimum spacing has passed.
+    let wait = state.registry.claim_poll(&agent, settings.min_next_ms);
+    if wait > 0 {
+        tokio::time::sleep(Duration::from_millis(wait.min(settings.interval_ms()))).await;
+    }
+    let work = state.registry.collect_work(&agent);
+    // An uninstall frame just left: the identity can be revoked now that the
+    // agent has it in hand.
+    if !work.is_empty()
+        && state
+            .uninstalling
+            .lock()
+            .expect("uninstalling")
+            .contains(&agent)
+    {
+        let state = state.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            state.purge_agent(&agent);
+        });
+    }
     if !work.is_empty() {
         tracing::debug!(
             agent = %agent,
@@ -525,17 +599,40 @@ async fn poll(State(state): State<Arc<AppState>>, Query(query): Query<PollQuery>
         .collect();
     let messages: Vec<Value> = state
         .broker
-        .pending(&agent, 16)
+        .pending_fast(&agent, 16)
         .iter()
         .map(c2_broker::Message::to_frame)
         .collect();
+    let (schedule, section) = state.registry.schedule(
+        &agent,
+        settings.interval_ms(),
+        settings.sections,
+        settings.min_next_ms,
+    );
+    let rps = poll_tick(&state);
+    let next = pollplan::reply_next(schedule, !work.is_empty(), &agent, &settings, rps);
     Json(json!({
         "tasks": tasks,
         "ptyIn": work.pty_in,
         "control": control,
         "messages": messages,
+        "nextMs": next,
+        "section": section,
     }))
     .into_response()
+}
+
+fn poll_tick(state: &Arc<AppState>) -> u32 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut window = state.poll_window.lock().expect("poll window");
+    if window.0 != now {
+        *window = (now, 0);
+    }
+    window.1 += 1;
+    window.1
 }
 
 #[allow(clippy::result_large_err)]
@@ -610,6 +707,49 @@ async fn result(State(state): State<Arc<AppState>>, body: axum::body::Body) -> R
     ok()
 }
 
+/// First-contact registration for a pull agent. Poll agents have no socket, so
+/// their hello arrives either as a heartbeat body or as the body of their
+/// first poll; both paths land here.
+fn register_poll_agent(state: &Arc<AppState>, agent_id: &str, value: &Value) {
+    let tags = value
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let tags = state.effective_tags(agent_id, tags);
+    state.registry.upsert_agent(Agent {
+        id: agent_id.to_string(),
+        host: value
+            .get("host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        user: value
+            .get("user")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        os: value
+            .get("os")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        tags,
+        transport: Transport::Poll,
+        last_seen: 0,
+        last_beacon: 0,
+        connected: false,
+    });
+    state.registry.set_transport(agent_id, Transport::Poll);
+    state.register_messages(agent_id);
+}
+
 async fn heartbeat(State(state): State<Arc<AppState>>, body: axum::body::Body) -> Response {
     let body = match read_body(body, MAX_BODY).await {
         Ok(bytes) => bytes,
@@ -620,45 +760,10 @@ async fn heartbeat(State(state): State<Arc<AppState>>, body: axum::body::Body) -
     };
     if let Some(agent_id) = value.get("agent").and_then(Value::as_str) {
         if state.registry.get_agent(agent_id).is_none() {
-            let tags = value
-                .get("tags")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let tags = state.effective_tags(agent_id, tags);
-            state.registry.upsert_agent(Agent {
-                id: agent_id.to_string(),
-                host: value
-                    .get("host")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                user: value
-                    .get("user")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                os: value
-                    .get("os")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                tags,
-                transport: Transport::Poll,
-                last_seen: 0,
-                last_beacon: 0,
-                connected: false,
-            });
-            state.registry.set_transport(agent_id, Transport::Poll);
+            register_poll_agent(&state, agent_id, &value);
         }
         state.registry.touch_agent(agent_id);
-        
+        // A heartbeat only ever comes from the pull transport.
         state.registry.set_transport(agent_id, Transport::Poll);
         state.register_messages(agent_id);
     }
@@ -684,7 +789,7 @@ fn forbidden(reason: &str) -> Response {
         .into_response()
 }
 
-
+/// In-process firewall for the agent-facing listener.
 async fn network_guard(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -708,8 +813,8 @@ async fn network_guard(
     }
 }
 
-
-
+/// The UI is its own listener, so remote peers can only get in when the
+/// operator opens it on purpose (or forwards it over ssh).
 async fn ui_guard(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -725,11 +830,11 @@ async fn ui_guard(
     }
 }
 
-
+/// Agent-facing listener: websocket, long-poll, results, admin channel.
 pub fn app(state: Arc<AppState>) -> Router {
     let protected = Router::new()
         .route("/health", get(health))
-        .route("/poll", get(poll))
+        .route("/poll", get(poll).post(poll))
         .route("/result", post(result))
         .route("/heartbeat", post(heartbeat))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
@@ -740,15 +845,12 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/stage/{token}", get(crate::stage::download))
         .merge(protected)
         .fallback(not_found)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            network_guard,
-        ))
+        .layer(middleware::from_fn_with_state(state.clone(), network_guard))
         .with_state(state)
 }
 
-
-
+/// Operator listener: REST API and the web UI. Nothing else is mounted here,
+/// so exposing this port never exposes the agent channel.
 pub fn api_app(state: Arc<AppState>) -> Router {
     Router::new()
         .route(

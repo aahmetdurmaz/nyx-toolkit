@@ -1,8 +1,8 @@
-
-
-
-
-
+//! Mail transport primitives: SMTP sending, IMAP/POP3 reading, and the
+//! frame encoding used by both sides.
+//!
+//! Plain TCP only (no TLS): run it against a lab mail server or the mock
+//! servers in [`mock`].
 
 pub mod mock;
 
@@ -45,24 +45,24 @@ impl MailConfig {
     }
 }
 
-
-
+/// `imap://host:port`, `pop://host:port` (the scheme may be dropped when
+/// `kind` is given explicitly by the caller through the transport name).
 pub fn parse_read(value: &str) -> Result<(ReadKind, String), String> {
     let (scheme, host) = value
         .split_once("://")
-        .ok_or_else(|| "mail read: expected imap://host:port or pop://host:port".to_string())?;
+        .ok_or_else(|| "mail read: imap://host:port veya pop://host:port bekleniyor".to_string())?;
     let host = host.trim_end_matches('/').to_string();
     if host.is_empty() || !host.contains(':') {
-        return Err("mail read: host:port required".to_string());
+        return Err("mail read: host:port gerekli".to_string());
     }
     match scheme.to_ascii_lowercase().as_str() {
         "imap" => Ok((ReadKind::Imap, host)),
         "pop" | "pop3" => Ok((ReadKind::Pop, host)),
-        _ => Err(format!("mail read: unknown protocol {scheme}")),
+        _ => Err(format!("mail read: bilinmeyen protokol {scheme}")),
     }
 }
 
-
+/// Wraps a frame into the mail body: header line then wrapped base64.
 pub fn encode_body(value: &Value) -> String {
     let encoded = STANDARD.encode(value.to_string().as_bytes());
     let mut body = String::with_capacity(encoded.len() + encoded.len() / LINE_WRAP + 16);
@@ -75,7 +75,7 @@ pub fn encode_body(value: &Value) -> String {
     body
 }
 
-
+/// Decodes a body (headers already stripped) into the frame.
 pub fn decode_body(body: &str) -> Option<Value> {
     let mut lines = body.lines();
     if lines.next()?.trim() != HEADER {
@@ -85,7 +85,7 @@ pub fn decode_body(body: &str) -> Option<Value> {
     serde_json::from_slice(&STANDARD.decode(encoded).ok()?).ok()
 }
 
-
+/// Splits raw message bytes into the body (after the blank line) and decodes.
 pub fn decode_message(raw: &[u8]) -> Option<Value> {
     let text = String::from_utf8_lossy(raw);
     let (_, body) = text
@@ -176,7 +176,7 @@ fn dot_unstuff(lines: &[String]) -> String {
         .join("\n")
 }
 
-
+/// Sends one frame as an email.
 pub async fn send(config: &MailConfig, from: &str, to: &str, value: &Value) -> Result<(), String> {
     let subject = value
         .get("type")
@@ -215,7 +215,7 @@ pub async fn send(config: &MailConfig, from: &str, to: &str, value: &Value) -> R
     Ok(())
 }
 
-
+/// Reads a (possibly multiline) SMTP reply and checks its final code.
 async fn read_reply(conn: &mut Conn) -> Result<(), String> {
     loop {
         let line = conn.read_line().await?;
@@ -365,7 +365,7 @@ async fn pop_fetch(config: &MailConfig) -> Result<Vec<Value>, String> {
     Ok(frames)
 }
 
-
+/// Reads every queued message in the configured mailbox.
 pub async fn fetch_all(config: &MailConfig) -> Result<Vec<Value>, String> {
     match config.read_kind {
         ReadKind::Imap => imap_fetch(config).await,
