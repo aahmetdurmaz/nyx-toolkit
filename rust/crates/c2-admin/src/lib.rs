@@ -28,6 +28,21 @@ pub struct AdminArgs {
     /// OpenSSH özel anahtarı (varsayılan: ~/.ssh/id_ed25519)
     #[arg(long)]
     identity: Option<PathBuf>,
+    /// Tek komut çalıştır, stdout'a tek bir JSON zarfı yaz ve çık.
+    #[arg(long)]
+    json: bool,
+    /// Yıkıcı komutlara (uninstall, revoke, provision, enroll) izin ver.
+    #[arg(long = "allow-destructive")]
+    allow_destructive: bool,
+    /// Tek-atım modunda görev/batch bitene kadar bekle.
+    #[arg(long)]
+    wait: bool,
+    /// Bekleme bütçesi, saniye (varsayılan 300).
+    #[arg(long, default_value_t = 300)]
+    timeout: u64,
+    /// Çalıştırılacak komut, ör. `run a1 hostname`. Bayraklar komuttan önce gelir.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -640,7 +655,200 @@ async fn authenticate(
     }
 }
 
+type AdminSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// One-shot failure with a machine code and the process exit status it maps to.
+struct CliError {
+    code: &'static str,
+    message: String,
+    exit: i32,
+}
+
+impl CliError {
+    fn new(code: &'static str, message: impl Into<String>, exit: i32) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            exit,
+        }
+    }
+}
+
+/// Prints exactly one JSON envelope on stdout.
+fn emit(value: &Value) {
+    match serde_json::to_string(value) {
+        Ok(text) => println!("{text}"),
+        Err(_) => println!(r#"{{"ok":false,"error":"serialize","code":"server-error"}}"#),
+    }
+}
+
+fn envelope_error(error: &CliError) {
+    emit(&json!({ "ok": false, "error": error.message, "code": error.code }));
+}
+
+/// The server reply without the transport fields the agent does not need.
+fn payload(mut value: Value) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        object.remove("type");
+        object.remove("request");
+    }
+    value
+}
+
+async fn await_reply(
+    stream: &mut futures_util::stream::SplitStream<AdminSocket>,
+    request: u64,
+    expected: &str,
+) -> Result<Value, CliError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let next = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .map_err(|_| CliError::new("timeout", "the server did not answer", 3))?;
+        let Some(Ok(Message::Text(text))) = next else {
+            return Err(CliError::new(
+                "connect-failed",
+                "the admin connection closed",
+                4,
+            ));
+        };
+        let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
+            continue;
+        };
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "admin-error" {
+            let message = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("server error")
+                .to_string();
+            return Err(CliError::new("server-error", message, 1));
+        }
+        let matches_request = value.get("request").and_then(Value::as_u64) == Some(request);
+        if matches_request && kind == expected {
+            return Ok(value);
+        }
+    }
+}
+
+/// Runs one command against the admin channel and prints a single JSON
+/// envelope. Used by `--json`; the interactive console never sees this path.
+async fn run_once(args: &AdminArgs, command: &[String]) -> i32 {
+    if command.is_empty() {
+        let error = CliError::new(
+            "usage",
+            "no command given; pass one, e.g. `list` or `run a1 hostname`",
+            2,
+        );
+        envelope_error(&error);
+        return error.exit;
+    }
+    let parsed = parse_command(&command.join(" "));
+
+    let identity = args
+        .identity
+        .clone()
+        .or_else(default_identity)
+        .unwrap_or_else(|| PathBuf::from("id_ed25519"));
+    let (signing, public_key) = match signing_key(&identity) {
+        Ok(pair) => pair,
+        Err(message) => {
+            let error = CliError::new("auth-failed", message, 4);
+            envelope_error(&error);
+            return error.exit;
+        }
+    };
+    let url = format!(
+        "{}/admin",
+        args.server.trim_end_matches('/').replace("http", "ws")
+    );
+    let socket = match tokio_tungstenite::connect_async(url.as_str()).await {
+        Ok((socket, _)) => socket,
+        Err(error) => {
+            let error = CliError::new("connect-failed", error.to_string(), 4);
+            envelope_error(&error);
+            return error.exit;
+        }
+    };
+    let (mut sink, mut stream) = socket.split();
+    if let Err(message) = authenticate(&mut stream, &mut sink, &signing, &public_key).await {
+        let error = CliError::new("auth-failed", message, 4);
+        envelope_error(&error);
+        return error.exit;
+    }
+
+    let request = 1u64;
+    let (frame, expected) = match &parsed {
+        Parsed::List => (json!({ "type": "admin-list", "request": request }), "admin-list-result"),
+        other => {
+            let error = CliError::new(
+                "unknown-command",
+                format!("one-shot mode does not support `{}` yet", summarize(other)),
+                2,
+            );
+            envelope_error(&error);
+            return error.exit;
+        }
+    };
+    if sink
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .is_err()
+    {
+        let error = CliError::new("connect-failed", "the admin connection closed", 4);
+        envelope_error(&error);
+        return error.exit;
+    }
+    match await_reply(&mut stream, request, expected).await {
+        Ok(value) => {
+            emit(&json!({ "ok": true, "data": payload(value) }));
+            0
+        }
+        Err(error) => {
+            envelope_error(&error);
+            error.exit
+        }
+    }
+}
+
+fn summarize(parsed: &Parsed) -> &'static str {
+    match parsed {
+        Parsed::Empty => "empty",
+        Parsed::List => "list",
+        Parsed::Use(_) => "use",
+        Parsed::Run { .. } => "run",
+        Parsed::All { .. } => "all",
+        Parsed::Tag { .. } => "tag",
+        Parsed::Batch(_) => "batch",
+        Parsed::Download { .. } => "download",
+        Parsed::Downloads => "downloads",
+        Parsed::DownloadStatus(_) => "download-status",
+        Parsed::Clear => "clear",
+        Parsed::Provision { .. } => "provision",
+        Parsed::Provisioning => "provisioning",
+        Parsed::Enroll { .. } => "enroll",
+        Parsed::Sessions => "sessions",
+        Parsed::Revoke(_) => "revoke",
+        Parsed::Uninstall(_) => "uninstall",
+        Parsed::Publish { .. } => "pub",
+        Parsed::Topics => "topics",
+        Parsed::History { .. } => "history",
+        Parsed::Subscribe { remove: false, .. } => "sub",
+        Parsed::Subscribe { remove: true, .. } => "unsub",
+        Parsed::Subscriptions(_) => "subs",
+        Parsed::Config(_) => "config",
+        Parsed::Directive { .. } => "directive",
+        Parsed::Unknown(_) => "unknown",
+    }
+}
+
 pub async fn run(args: AdminArgs) {
+    if args.json {
+        let command = args.command.clone();
+        let code = run_once(&args, &command).await;
+        std::process::exit(code);
+    }
     let identity = args
         .identity
         .or_else(default_identity)
