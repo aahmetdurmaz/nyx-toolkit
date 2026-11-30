@@ -434,6 +434,7 @@ impl AppState {
 
     /// Delivers PTY bytes to every admin currently attached to `agent`.
     pub fn send_pty(&self, agent: &str, bytes: &[u8]) {
+        crate::attach::touch(self, agent);
         let admins = self.pty_admins.lock().expect("pty admins");
         let mut delivered = 0usize;
         for entry in admins.values() {

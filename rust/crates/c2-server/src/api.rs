@@ -63,6 +63,16 @@ fn guard(state: &AppState, headers: &HeaderMap) -> Option<Response> {
 
 fn agent_value(state: &AppState, agent: &c2_registry::Agent) -> Value {
     let (beacon_mode, beacon_secs) = state.provision.beacon(&agent.id);
+    let settings = state.poll.lock().expect("poll settings").clone();
+    let section = state
+        .registry
+        .schedule(
+            &agent.id,
+            settings.interval_ms(),
+            settings.sections,
+            settings.min_next_ms,
+        )
+        .1;
     json!({
         "id": agent.id,
         "host": agent.host,
@@ -74,6 +84,7 @@ fn agent_value(state: &AppState, agent: &c2_registry::Agent) -> Value {
         "beacon": state.registry.beacon_recent(&agent.id),
         "beaconMode": beacon_mode,
         "beaconSecs": beacon_secs,
+        "section": section,
     })
 }
 
@@ -81,10 +92,14 @@ async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     if let Some(response) = guard(&state, &headers) {
         return response;
     }
+    let poll_rps = state.poll_window.lock().expect("poll window").1;
+    let attaches = state.attaches.lock().expect("attaches").len();
     Json(json!({
         "ok": true,
         "agents": state.registry.list_agents().len(),
         "downloads": state.downloads.list().len(),
+        "pollRps": poll_rps,
+        "attaches": attaches,
     }))
     .into_response()
 }
@@ -800,6 +815,20 @@ async fn pty_ws(
     if state.registry.get_agent(&agent_id).is_none() {
         return not_found("no such agent");
     }
+    // Poll agents get a live socket on demand: the upgrade rides the next
+    // poll reply, so the operator waits at most ~2 intervals. Callers already
+    // on ws are still counted so a shared upgrade outlives the first detach.
+    match crate::attach::begin(&state, &agent_id) {
+        Ok(false) => {
+            let settings = state.poll.lock().expect("poll settings").clone();
+            let timeout = std::time::Duration::from_millis(settings.interval_ms() * 2 + 1_000);
+            if !crate::attach::wait_connected(&state, &agent_id, timeout).await {
+                return bad_request("attach-timeout");
+            }
+        }
+        Ok(true) => {}
+        Err(error) => return bad_request(&error),
+    }
     if !state.transport_supports_pty(&agent_id) {
         return bad_request("this transport has no pty; use the line console");
     }
@@ -877,6 +906,7 @@ async fn bridge_pty(socket: WebSocket, state: Arc<AppState>, agent_id: String) {
     }
     state.unregister_pty_admin(conn_id);
     state.set_pty_agent(conn_id, None);
+    crate::attach::leave(&state, &agent_id);
     let _ = sink.send(Message::Close(None)).await;
     tracing::info!(agent = %agent_id, "operator closed the web terminal");
 }

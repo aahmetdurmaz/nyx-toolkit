@@ -847,7 +847,19 @@ pub async fn run(args: AdminArgs) {
                             .and_then(Value::as_str)
                             .unwrap_or("unknown");
                         let mode = value.get("mode").and_then(Value::as_str).unwrap_or("pty");
-                        if session.is_some() {
+                        if value.get("ok").and_then(Value::as_bool) == Some(false) {
+                            let error = value
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("attach failed");
+                            session.take();
+                            session_pending = false;
+                            in_session.store(false, Ordering::SeqCst);
+                            write_out(
+                                format!("-- attach to {agent} failed: {error} --\n").as_bytes(),
+                            );
+                            prompt(is_tty);
+                        } else if session.is_some() {
                             session_host = host.to_string();
                             session_pending = false;
                             let line_mode = mode.eq_ignore_ascii_case("line");

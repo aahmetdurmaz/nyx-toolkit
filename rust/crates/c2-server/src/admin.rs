@@ -149,6 +149,10 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
     }
 
     state.unregister_pty_admin(conn_id);
+    if let Some(agent) = attached.take() {
+        // A dropped connection is a detach too.
+        crate::attach::leave(&state, &agent);
+    }
     tracing::info!(authenticated = authed, "admin connection closed");
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
@@ -741,6 +745,41 @@ async fn handle_request(
         "admin-attach" => {
             if let Some(agent) = value.get("agent").and_then(Value::as_str) {
                 tracing::info!(agent = %agent, "operator attached (use)");
+            }
+            // Poll (and dns/mail) agents get a live socket on demand so the
+            // operator has a real terminal; the upgrade travels over the
+            // agent's poll reply.
+            let mut upgrade_error: Option<String> = None;
+            if let Some(agent) = value.get("agent").and_then(Value::as_str) {
+                // Always counted, even when the socket is already up: the
+                // last detach is the one that downgrades.
+                match crate::attach::begin(state, agent) {
+                    Ok(false) => {
+                        let settings = state.poll.lock().expect("poll settings").clone();
+                        let timeout = Duration::from_millis(settings.interval_ms() * 2 + 1_000);
+                        if !crate::attach::wait_connected(state, agent, timeout).await {
+                            upgrade_error = Some("attach-timeout".to_string());
+                        }
+                    }
+                    Ok(true) => {}
+                    Err(error) => upgrade_error = Some(error),
+                }
+            }
+            if let Some(error) = upgrade_error {
+                send(
+                    out,
+                    json!({
+                        "type": "admin-attach-result",
+                        "request": request,
+                        "agent": value.get("agent").cloned().unwrap_or(Value::Null),
+                        "ok": false,
+                        "error": error,
+                    }),
+                )
+                .await;
+                return true;
+            }
+            if let Some(agent) = value.get("agent").and_then(Value::as_str) {
                 *attached = Some(agent.to_string());
             }
             let viewed = value
@@ -758,6 +797,7 @@ async fn handle_request(
                 // Warm the shell up so the operator's first keystrokes land in
                 // a running console.
                 if let Some(agent) = value.get("agent").and_then(Value::as_str) {
+                    state.set_session_mode(agent, &transport, true);
                     if state.is_connected(agent) {
                         state.send_to_agent(agent, &json!({ "type": c2_protocol::msg::PTY_OPEN }));
                     }
@@ -783,6 +823,7 @@ async fn handle_request(
         "admin-detach" => {
             if let Some(agent) = attached.as_deref() {
                 tracing::info!(agent = %agent, "operator detached");
+                crate::attach::leave(state, agent);
             }
             *attached = None;
             send(
@@ -795,6 +836,7 @@ async fn handle_request(
             let Some(agent) = value.get("agent").and_then(Value::as_str) else {
                 return true;
             };
+            crate::attach::touch(state, agent);
             let Some(data) = value.get("data").and_then(Value::as_str) else {
                 return true;
             };

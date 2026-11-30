@@ -21,6 +21,8 @@ pub struct Entry {
     pub refs: usize,
     pub started_ms: u64,
     pub last_ms: u64,
+    /// Transport to return to when the last admin leaves.
+    pub baseline: String,
 }
 
 pub fn now_ms() -> u64 {
@@ -30,13 +32,9 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// The transport the agent was provisioned with; what a detach returns to.
-fn baseline(state: &AppState, agent: &str) -> String {
-    state
-        .provision
-        .get(agent)
-        .map(|row| row.transport)
-        .unwrap_or_else(|| "poll".to_string())
+/// The transport the provisioning record asks for, if there is one.
+fn provisioned_transport(state: &AppState, agent: &str) -> Option<String> {
+    state.provision.get(agent).map(|row| row.transport)
 }
 
 /// Builds a reconfigure frame for `transport` without touching the provision
@@ -81,43 +79,63 @@ fn push_transport(state: &AppState, agent: &str, transport: &str) {
     }
 }
 
-/// Asks the agent to open a websocket. `Ok(true)` means it already has one.
+/// Asks the agent to open a websocket. `Ok(true)` means it already has one, or
+/// that its baseline (`ws`, `dns`, `mail`) leaves nothing to upgrade. Every
+/// admin that asks is counted, so the last detach is the one that downgrades.
 pub fn begin(state: &Arc<AppState>, agent: &str) -> Result<bool, String> {
     let Some(viewed) = state.registry.get_agent(agent) else {
         return Err("unknown-agent".to_string());
     };
-    if state.is_connected(agent) || viewed.transport == Transport::Ws {
+    // Direct-mode agents have no record; the transport they run is the
+    // baseline. A deliberate ws provision needs no upgrade; dns/mail keep
+    // their line console instead of silently changing transport.
+    let target = provisioned_transport(state, agent)
+        .unwrap_or_else(|| viewed.transport.as_str().to_string());
+    if target != "poll" {
         return Ok(true);
     }
+    let already = state.is_connected(agent) || viewed.transport == Transport::Ws;
     let now = now_ms();
     {
         let mut attaches = state.attaches.lock().expect("attaches");
         if let Some(entry) = attaches.get_mut(agent) {
             entry.refs += 1;
             entry.last_ms = now;
-            return Ok(false);
+            return Ok(already);
         }
     }
-    let frame = transport_frame(state, agent, "ws").ok_or_else(|| "agent-not-provisioned".to_string())?;
-    state
-        .attaches
-        .lock()
-        .expect("attaches")
-        .insert(
+    if already {
+        // The upgrade finished before this admin arrived: count the ref so a
+        // detach by the first admin does not drop the second one.
+        state.attaches.lock().expect("attaches").insert(
             agent.to_string(),
             Entry {
                 refs: 1,
                 started_ms: now,
                 last_ms: now,
+                baseline: target,
             },
         );
+        return Ok(true);
+    }
+    let frame =
+        transport_frame(state, agent, "ws").ok_or_else(|| "agent-not-provisioned".to_string())?;
+    state.attaches.lock().expect("attaches").insert(
+        agent.to_string(),
+        Entry {
+            refs: 1,
+            started_ms: now,
+            last_ms: now,
+            baseline: target,
+        },
+    );
     tracing::info!(agent = %agent, "attach requested (poll -> ws)");
     state.registry.enqueue_control(agent, frame.to_string());
     Ok(false)
 }
 
 /// Refreshes the idle clock while the operator or the shell is active.
-pub fn touch(state: &Arc<AppState>, agent: &str) {
+pub fn touch(state: &AppState, agent: &str) {
     let now = now_ms();
     if let Some(entry) = state.attaches.lock().expect("attaches").get_mut(agent) {
         entry.last_ms = now;
@@ -131,17 +149,13 @@ pub fn leave(state: &Arc<AppState>, agent: &str) {
         match attaches.get_mut(agent) {
             Some(entry) if entry.refs > 1 => {
                 entry.refs -= 1;
-                false
+                None
             }
-            Some(_) => {
-                attaches.remove(agent);
-                true
-            }
-            None => false,
+            Some(_) => attaches.remove(agent).map(|entry| entry.baseline),
+            None => None,
         }
     };
-    if downgrade {
-        let target = baseline(state, agent);
+    if let Some(target) = downgrade {
         tracing::info!(agent = %agent, transport = %target, "attach closed");
         push_transport(state, agent, &target);
     }
@@ -150,7 +164,7 @@ pub fn leave(state: &Arc<AppState>, agent: &str) {
 /// Drops attaches whose idle or absolute lifetime has run out.
 pub fn sweep(state: &Arc<AppState>, now: u64) {
     let settings = state.poll.lock().expect("poll settings").clone();
-    let expired: Vec<String> = {
+    let expired: Vec<(String, String)> = {
         let attaches = state.attaches.lock().expect("attaches");
         attaches
             .iter()
@@ -158,12 +172,11 @@ pub fn sweep(state: &Arc<AppState>, now: u64) {
                 now.saturating_sub(entry.last_ms) > settings.attach_ttl_secs * 1_000
                     || now.saturating_sub(entry.started_ms) > settings.attach_max_secs * 1_000
             })
-            .map(|(agent, _)| agent.clone())
+            .map(|(agent, entry)| (agent.clone(), entry.baseline.clone()))
             .collect()
     };
-    for agent in expired {
+    for (agent, target) in expired {
         state.attaches.lock().expect("attaches").remove(&agent);
-        let target = baseline(state, &agent);
         tracing::info!(agent = %agent, transport = %target, "attach expired");
         push_transport(state, &agent, &target);
     }
@@ -185,11 +198,15 @@ pub async fn wait_connected(state: &Arc<AppState>, agent: &str, timeout: Duratio
 
 /// A websocket hello from an agent whose baseline is not `ws` means the socket
 /// is a leftover from a crashed server (or a finished attach): send it back.
+/// Direct-mode agents (no record) keep whatever transport they were started
+/// with.
 pub fn reconcile(state: &Arc<AppState>, agent: &str) {
     if state.attaches.lock().expect("attaches").contains_key(agent) {
         return;
     }
-    let target = baseline(state, agent);
+    let Some(target) = provisioned_transport(state, agent) else {
+        return;
+    };
     if target == "ws" {
         return;
     }
