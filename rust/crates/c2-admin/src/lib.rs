@@ -861,8 +861,14 @@ async fn run_once(args: &AdminArgs, command: &[String]) -> i32 {
                     Parsed::All { .. } | Parsed::Tag { .. } => {
                         let rows = match envelope.get("batch").and_then(Value::as_u64) {
                             Some(batch) => {
-                                match await_batch(&mut sink, &mut stream, batch, wait_request, deadline)
-                                    .await
+                                match await_batch(
+                                    &mut sink,
+                                    &mut stream,
+                                    batch,
+                                    wait_request,
+                                    deadline,
+                                )
+                                .await
                                 {
                                     Ok(value) => value
                                         .get("rows")

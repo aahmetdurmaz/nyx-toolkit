@@ -2,7 +2,7 @@
 //! actionable exit code, no interactive console.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -105,9 +105,6 @@ struct Rig {
     agent: Proc,
     ws: String,
     key: PathBuf,
-    dir: PathBuf,
-    gateway: String,
-    pubkey: String,
 }
 
 impl Rig {
@@ -137,7 +134,10 @@ impl Rig {
             String::from_utf8_lossy(&out.stderr)
         );
         let value = serde_json::from_str(text.trim()).unwrap_or_else(|error| {
-            panic!("not json ({error}): {text:?} stderr: {}", String::from_utf8_lossy(&out.stderr))
+            panic!(
+                "not json ({error}): {text:?} stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
         });
         (code, value)
     }
@@ -203,10 +203,7 @@ fn rig() -> Rig {
             ) {
                 break (http, gateway, key);
             }
-            assert!(
-                Instant::now() < deadline,
-                "server did not start: {text:?}"
-            );
+            assert!(Instant::now() < deadline, "server did not start: {text:?}");
             std::thread::sleep(Duration::from_millis(25));
         }
     };
@@ -250,7 +247,11 @@ fn rig() -> Rig {
                 .output()
                 .expect("run admin");
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            (0, serde_json::from_str::<serde_json::Value>(text.trim()).unwrap_or(serde_json::Value::Null))
+            (
+                0,
+                serde_json::from_str::<serde_json::Value>(text.trim())
+                    .unwrap_or(serde_json::Value::Null),
+            )
         };
         if value["data"]["agents"]
             .as_array()
@@ -268,9 +269,6 @@ fn rig() -> Rig {
         agent,
         ws,
         key,
-        dir,
-        gateway,
-        pubkey,
     }
 }
 
@@ -308,7 +306,10 @@ fn json_run_returns_a_task_id() {
     let (code, value) = rig.json(&["--json"], &["run", "a1", "Write-Output ('JSON'+'RUN')"]);
     assert_eq!(code, 0, "value: {value}");
     assert_eq!(value["ok"], true);
-    assert!(value["data"]["task"].as_u64().is_some(), "no task id: {value}");
+    assert!(
+        value["data"]["task"].as_u64().is_some(),
+        "no task id: {value}"
+    );
     assert_eq!(value["data"]["agent"], "a1");
     rig.agent.kill();
     rig.server.kill();
@@ -383,10 +384,8 @@ fn json_all_wait_returns_every_row() {
         "not all terminal: {value}"
     );
     assert!(
-        rows.iter().any(|row| row["output"]
-            .as_str()
-            .unwrap_or("")
-            .contains("JSONALL")),
+        rows.iter()
+            .any(|row| row["output"].as_str().unwrap_or("").contains("JSONALL")),
         "marker missing: {value}"
     );
     rig.agent.kill();
