@@ -112,7 +112,13 @@ fn port_after(text: &str, marker: &str) -> Option<u16> {
 }
 
 /// One HTTP request over a fresh connection (parity tests carry no client dep).
-fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+fn http(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -187,7 +193,13 @@ fn wait_listed(admin: &mut Proc, timeout: Duration) -> bool {
     while Instant::now() < deadline {
         admin.send("list");
         std::thread::sleep(Duration::from_millis(150));
-        if admin.text().rsplit("#  id").next().unwrap_or("").contains("a1") {
+        if admin
+            .text()
+            .rsplit("#  id")
+            .next()
+            .unwrap_or("")
+            .contains("a1")
+        {
             return true;
         }
     }
@@ -241,15 +253,9 @@ impl Rig {
                 "--server-pubkey",
                 &self.pubkey,
                 "--key",
-                self.dir
-                    .join(format!("{id}.key"))
-                    .to_str()
-                    .expect("utf8"),
+                self.dir.join(format!("{id}.key")).to_str().expect("utf8"),
                 "--state",
-                self.dir
-                    .join(format!("{id}.state"))
-                    .to_str()
-                    .expect("utf8"),
+                self.dir.join(format!("{id}.state")).to_str().expect("utf8"),
                 "--id",
                 id,
             ]);
@@ -323,10 +329,7 @@ fn rig() -> Rig {
             ) {
                 break (http, gateway, ui, key);
             }
-            assert!(
-                Instant::now() < deadline,
-                "server did not start: {text:?}"
-            );
+            assert!(Instant::now() < deadline, "server did not start: {text:?}");
             std::thread::sleep(Duration::from_millis(25));
         }
     };
@@ -384,7 +387,10 @@ fn rig() -> Rig {
 #[test]
 fn poll_agent_upgrades_for_attach_and_returns_to_poll() {
     let mut rig = rig();
-    assert!(wait_listed(&mut rig.admin, Duration::from_secs(10)), "admin never listed a1");
+    assert!(
+        wait_listed(&mut rig.admin, Duration::from_secs(10)),
+        "admin never listed a1"
+    );
     rig.admin.send("use 1");
     assert!(
         wait_text(&rig.admin, "interaktif mod", Duration::from_secs(20)),
@@ -411,7 +417,8 @@ fn poll_agent_upgrades_for_attach_and_returns_to_poll() {
 
     let provisioning = provisioning_body(rig.ui);
     assert!(
-        provisioning.contains("\"agent\":\"a1\"") && provisioning.contains("\"transport\":\"poll\""),
+        provisioning.contains("\"agent\":\"a1\"")
+            && provisioning.contains("\"transport\":\"poll\""),
         "provision record changed: {provisioning}"
     );
 
@@ -425,14 +432,20 @@ fn second_admin_survives_first_detach() {
     let mut rig = rig();
     let mut second = rig.admin_cli();
 
-    assert!(wait_listed(&mut rig.admin, Duration::from_secs(10)), "admin never listed a1");
+    assert!(
+        wait_listed(&mut rig.admin, Duration::from_secs(10)),
+        "admin never listed a1"
+    );
     rig.admin.send("use 1");
     assert!(
         wait_text(&rig.admin, "interaktif mod", Duration::from_secs(20)),
         "first admin never attached: {}",
         rig.admin.text()
     );
-    assert!(wait_listed(&mut second, Duration::from_secs(10)), "second admin never listed a1");
+    assert!(
+        wait_listed(&mut second, Duration::from_secs(10)),
+        "second admin never listed a1"
+    );
     second.send("use 1");
     assert!(
         wait_text(&second, "interaktif mod", Duration::from_secs(20)),
@@ -447,7 +460,11 @@ fn second_admin_survives_first_detach() {
 
     // The first admin leaves; the shared upgrade must stay up for the second.
     rig.admin.send("detach");
-    assert!(wait_text(&rig.admin, "-- detached", Duration::from_secs(10)));
+    assert!(wait_text(
+        &rig.admin,
+        "-- detached",
+        Duration::from_secs(10)
+    ));
     std::thread::sleep(Duration::from_secs(3));
     assert!(
         wait_transport(rig.ui, "ws", Duration::from_secs(1)),

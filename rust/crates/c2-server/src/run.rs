@@ -325,7 +325,10 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
         .unwrap_or_else(|| db.with_file_name(format!("{file_stem}-server.key")));
 
     Ok(Settings {
-        http_bind: args.bind.clone().unwrap_or_else(|| file.server.bind.clone()),
+        http_bind: args
+            .bind
+            .clone()
+            .unwrap_or_else(|| file.server.bind.clone()),
         http_port: args.port.unwrap_or(file.server.port),
         token,
         admin_keys: args
@@ -412,10 +415,7 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             ..file.poll.clone()
         },
         ui_token,
-        ui_bind: args
-            .ui_bind
-            .clone()
-            .unwrap_or_else(|| file.ui.bind.clone()),
+        ui_bind: args.ui_bind.clone().unwrap_or_else(|| file.ui.bind.clone()),
         ui_port: args.ui_port.unwrap_or(file.ui.port),
         ui_allow,
         firewall,
@@ -458,9 +458,7 @@ fn looks_loopback(bind: &str) -> bool {
     if bind.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    bind.parse()
-        .map(access::is_loopback)
-        .unwrap_or(false)
+    bind.parse().map(access::is_loopback).unwrap_or(false)
 }
 
 /// `0` means "pick one": start from `base` when it is a real port.
@@ -529,10 +527,8 @@ pub async fn run(args: ServeArgs) {
             }
         }
     });
-    *state.agent_binary.lock().expect("agent binary") = settings
-        .agent_binary
-        .clone()
-        .filter(|path| path.exists());
+    *state.agent_binary.lock().expect("agent binary") =
+        settings.agent_binary.clone().filter(|path| path.exists());
     if let Ok(mut suffix) = state.dns_suffix.lock() {
         *suffix = settings.dns_suffix.clone();
     }
@@ -575,15 +571,25 @@ pub async fn run(args: ServeArgs) {
         firewall: settings.firewall.clone(),
     };
 
-    let listener = match tokio::net::TcpListener::bind((settings.http_bind.as_str(), settings.http_port)).await {
+    let listener = match tokio::net::TcpListener::bind((
+        settings.http_bind.as_str(),
+        settings.http_port,
+    ))
+    .await
+    {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("bind {}:{}: {error}", settings.http_bind, settings.http_port);
+            eprintln!(
+                "bind {}:{}: {error}",
+                settings.http_bind, settings.http_port
+            );
             std::process::exit(1);
         }
     };
     let port = listener.local_addr().expect("local addr").port();
-    state.http_port.store(port, std::sync::atomic::Ordering::SeqCst);
+    state
+        .http_port
+        .store(port, std::sync::atomic::Ordering::SeqCst);
     println!("listening on {port}");
     tracing::info!(bind = %settings.http_bind, port, "http/websocket listener up");
 
@@ -726,7 +732,8 @@ pub async fn run(args: ServeArgs) {
                 tokio::spawn(async move {
                     let _ = axum::serve(
                         ui_listener,
-                        api_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                        api_app(state)
+                            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
                     )
                     .await;
                 });
@@ -845,7 +852,9 @@ pub async fn run(args: ServeArgs) {
             .map(PortRule::tcp)
             .collect()
     };
-    if firewall.mode == FirewallMode::Native && firewall.allow.is_empty() && !firewall.allow_loopback
+    if firewall.mode == FirewallMode::Native
+        && firewall.allow.is_empty()
+        && !firewall.allow_loopback
     {
         eprintln!("uyari: firewall native ve allow listesi bos - loopback disinda herkes engelli");
     }

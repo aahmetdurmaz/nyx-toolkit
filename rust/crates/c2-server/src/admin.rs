@@ -202,9 +202,16 @@ pub fn push_reconfigure(
                 })
         })
         .unwrap_or_else(|| "127.0.0.1".to_string());
-    let beacon_server = gateway
-        .beacon_port
-        .map(|port| format!("{}:{port}", if ip.is_empty() { "127.0.0.1" } else { ip.as_str() }));
+    let beacon_server = gateway.beacon_port.map(|port| {
+        format!(
+            "{}:{port}",
+            if ip.is_empty() {
+                "127.0.0.1"
+            } else {
+                ip.as_str()
+            }
+        )
+    });
     let endpoints = crate::provision::Endpoints {
         ip,
         http_port: gateway.http_port,

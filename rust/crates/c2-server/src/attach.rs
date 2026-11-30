@@ -42,20 +42,11 @@ fn provisioned_transport(state: &AppState, agent: &str) -> Option<String> {
 /// reach; a direct-mode agent (no record) gets one derived from the address it
 /// polled from.
 pub fn transport_frame(state: &AppState, agent: &str, transport: &str) -> Option<Value> {
-    let config = if let Some(mut config) = state
-        .provision
-        .get(agent)
-        .and_then(|row| row.config)
-    {
+    let config = if let Some(mut config) = state.provision.get(agent).and_then(|row| row.config) {
         config["transport"] = json!(transport);
         config
     } else {
-        let ip = state
-            .agent_ips
-            .lock()
-            .ok()?
-            .get(agent)
-            .cloned()?;
+        let ip = state.agent_ips.lock().ok()?.get(agent).cloned()?;
         let port = state.http_port.load(Ordering::SeqCst);
         if port == 0 {
             return None;

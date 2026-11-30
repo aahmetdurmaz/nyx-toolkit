@@ -1476,7 +1476,11 @@ async fn handle_line(
             .await;
         }
         Parsed::Sessions => {
-            let _ = send_frame(sink, json!({ "type": "admin-sessions", "request": request })).await;
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-sessions", "request": request }),
+            )
+            .await;
         }
         Parsed::Revoke(target) => {
             let agent = resolve_agent(agents, &target)

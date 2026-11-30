@@ -102,9 +102,7 @@ fn start_server() -> (Proc, u16, u16) {
     let keys_path = dir.join("authorized_keys");
     let mut rng = rand_core::OsRng;
     let private = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("keygen");
-    let _ = private
-        .to_openssh(LineEnding::LF)
-        .expect("encode");
+    let _ = private.to_openssh(LineEnding::LF).expect("encode");
     fs::write(&keys_path, private.public_key().to_openssh().expect("pub")).expect("keys");
 
     let server = Proc::spawn({
@@ -152,7 +150,13 @@ fn start_server() -> (Proc, u16, u16) {
 
 /// One request over a fresh connection; `Connection: close` means the body is
 /// everything after the blank line.
-fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+fn http(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))

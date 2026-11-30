@@ -83,7 +83,6 @@ pub struct MeshSection {
     pub peers: Vec<String>,
 }
 
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Server {

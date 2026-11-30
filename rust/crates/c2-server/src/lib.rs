@@ -845,10 +845,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/stage/{token}", get(crate::stage::download))
         .merge(protected)
         .fallback(not_found)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            network_guard,
-        ))
+        .layer(middleware::from_fn_with_state(state.clone(), network_guard))
         .with_state(state)
 }
 

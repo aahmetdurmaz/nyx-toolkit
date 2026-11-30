@@ -182,8 +182,7 @@ impl ProvisionStore {
         let Ok(conn) = self.conn() else {
             return Vec::new();
         };
-        let Ok(mut statement) = conn.prepare("SELECT id, tags FROM agent_tags ORDER BY id")
-        else {
+        let Ok(mut statement) = conn.prepare("SELECT id, tags FROM agent_tags ORDER BY id") else {
             return Vec::new();
         };
         statement
@@ -195,7 +194,9 @@ impl ProvisionStore {
             .map(|rows| {
                 rows.filter_map(Result::ok)
                     .filter_map(|(id, tags)| {
-                        serde_json::from_str::<Vec<String>>(&tags).ok().map(|tags| (id, tags))
+                        serde_json::from_str::<Vec<String>>(&tags)
+                            .ok()
+                            .map(|tags| (id, tags))
                     })
                     .collect()
             })

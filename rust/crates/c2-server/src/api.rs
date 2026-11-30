@@ -7,15 +7,15 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use c2_download::DownloadParams;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
 use crate::AppState;
 
@@ -319,10 +319,7 @@ async fn reconfigure(
     if let Some(response) = guard(&state, &headers) {
         return response;
     }
-    let previous = state
-        .provision
-        .get(&agent_id)
-        .and_then(|row| row.config);
+    let previous = state.provision.get(&agent_id).and_then(|row| row.config);
     match crate::gateway::set_transport(&state.provision, &agent_id, &request.transport) {
         Ok(()) => {
             // Show the new channel immediately instead of leaving the old
@@ -489,11 +486,9 @@ async fn create_enrollment(
     if let Some(response) = guard(&state, &headers) {
         return response;
     }
-    let ttl = request.ttl.unwrap_or_else(|| {
-        state
-            .enroll_ttl
-            .load(std::sync::atomic::Ordering::Relaxed)
-    });
+    let ttl = request
+        .ttl
+        .unwrap_or_else(|| state.enroll_ttl.load(std::sync::atomic::Ordering::Relaxed));
     let uses = request.uses.or(Some(1)).filter(|uses| *uses > 0);
     match state
         .sessions
@@ -501,20 +496,19 @@ async fn create_enrollment(
     {
         Ok(token) => {
             tracing::info!(ttl, uses = ?uses, "enrollment token created (api)");
-            let host = state
-                .public_host
-                .lock()
-                .expect("public host")
-                .clone();
+            let host = state.public_host.lock().expect("public host").clone();
             let port = state
                 .gateway_port
                 .load(std::sync::atomic::Ordering::Relaxed);
-            let binary = if cfg!(windows) { "c2-agent.exe" } else { "c2-agent" };
+            let binary = if cfg!(windows) {
+                "c2-agent.exe"
+            } else {
+                "c2-agent"
+            };
             let gateway = format!("{host}:{port}");
             let pubkey = state.noise_keys.public_hex();
-            let command = format!(
-                "{binary} --gateway {gateway} --enroll {token} --server-pubkey {pubkey}"
-            );
+            let command =
+                format!("{binary} --gateway {gateway} --enroll {token} --server-pubkey {pubkey}");
             let http_port = state
                 .gateway_config
                 .lock()
@@ -576,7 +570,9 @@ async fn mesh_view(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     }
     let mesh = state.mesh.lock().expect("mesh").clone();
     match mesh {
-        Some(mesh) => Json(crate::mesh::snapshot_value(&mesh, &state.registry, &state)).into_response(),
+        Some(mesh) => {
+            Json(crate::mesh::snapshot_value(&mesh, &state.registry, &state)).into_response()
+        }
         None => Json(json!({
             "node": Value::Null,
             "agents": [],
@@ -912,15 +908,27 @@ async fn bridge_pty(socket: WebSocket, state: Arc<AppState>, agent_id: String) {
 }
 
 async fn xterm_js() -> Response {
-    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_JS).into_response()
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        XTERM_JS,
+    )
+        .into_response()
 }
 
 async fn xterm_css() -> Response {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], XTERM_CSS).into_response()
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        XTERM_CSS,
+    )
+        .into_response()
 }
 
 async fn xterm_fit() -> Response {
-    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_FIT).into_response()
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        XTERM_FIT,
+    )
+        .into_response()
 }
 
 async fn ui() -> Response {

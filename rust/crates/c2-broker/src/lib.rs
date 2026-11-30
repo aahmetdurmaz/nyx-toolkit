@@ -272,7 +272,12 @@ impl Broker {
     /// Same as [`pending`], but an inbox known to be empty skips SQLite.
     /// Idle poll traffic is the hot path; publishes and acks clear the cache.
     pub fn pending_fast(&self, agent: &str, limit: usize) -> Vec<Message> {
-        if self.empty.lock().map(|set| set.contains(agent)).unwrap_or(false) {
+        if self
+            .empty
+            .lock()
+            .map(|set| set.contains(agent))
+            .unwrap_or(false)
+        {
             return Vec::new();
         }
         let rows = self.pending(agent, limit);

@@ -301,16 +301,15 @@ fn scenario(name: &str, force_poll: bool) -> (String, Vec<(String, bool)>) {
     std::thread::sleep(Duration::from_millis(1_500));
     env.admin
         .send("Write-Output (\"WHO\" + \"AMI-\" + $env:USERNAME)");
-    checks.push((
-        "use-whoami".into(),
-        {
-            let ok = env.admin.wait(&format!("WHOAMI-{user}"), Duration::from_secs(15));
-            if !ok {
-                eprintln!("DEBUG admin text after whoami:\n{}", env.admin.text());
-            }
-            ok
-        },
-    ));
+    checks.push(("use-whoami".into(), {
+        let ok = env
+            .admin
+            .wait(&format!("WHOAMI-{user}"), Duration::from_secs(15));
+        if !ok {
+            eprintln!("DEBUG admin text after whoami:\n{}", env.admin.text());
+        }
+        ok
+    }));
     env.admin.send(".exit");
     checks.push((
         "use-detach".into(),

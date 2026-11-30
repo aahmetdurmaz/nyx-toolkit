@@ -15,7 +15,10 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 #[derive(Parser, Debug)]
-#[command(name = "c2-loadtool", about = "Poll load generator for fleet-scale checks")]
+#[command(
+    name = "c2-loadtool",
+    about = "Poll load generator for fleet-scale checks"
+)]
 struct Args {
     /// Server base URL, e.g. http://127.0.0.1:8080
     #[arg(long)]
@@ -58,7 +61,8 @@ async fn main() {
 
     let start = Instant::now();
     let seconds = args.seconds.max(1) as usize;
-    let per_second: Arc<Vec<AtomicU64>> = Arc::new((0..=seconds).map(|_| AtomicU64::new(0)).collect());
+    let per_second: Arc<Vec<AtomicU64>> =
+        Arc::new((0..=seconds).map(|_| AtomicU64::new(0)).collect());
     let missing = Arc::new(AtomicU64::new(0));
     let (tx, mut rx) = mpsc::unbounded_channel::<Samples>();
 
@@ -133,12 +137,15 @@ async fn main() {
     while let Some(samples) = rx.recv().await {
         all.extend(samples.events);
         without_next += samples.without_next;
-        if all.len() % 20_000 == 0 {
+        if all.len().is_multiple_of(20_000) {
             eprintln!("collected {} polls...", all.len());
         }
     }
 
-    let counts: Vec<u64> = per_second.iter().map(|v| v.load(Ordering::Relaxed)).collect();
+    let counts: Vec<u64> = per_second
+        .iter()
+        .map(|v| v.load(Ordering::Relaxed))
+        .collect();
     println!("\nrequests per second:");
     for (second, count) in counts.iter().enumerate() {
         if second >= seconds {
@@ -167,14 +174,22 @@ async fn main() {
         println!(
             "steady seconds (warmup {} s excluded): min {min}, max {max}, max/min {ratio:.2}{}",
             args.warmup,
-            if ratio <= 1.5 { " (spread OK)" } else { " (bursty)" }
+            if ratio <= 1.5 {
+                " (spread OK)"
+            } else {
+                " (bursty)"
+            }
         );
     }
     all.sort_by_key(|(_, micros)| *micros);
     if !all.is_empty() {
         let p50 = all[all.len() / 2].1;
         let p99 = all[(all.len() * 99 / 100).min(all.len() - 1)].1;
-        println!("latency: p50 {:.1} ms, p99 {:.1} ms", p50 as f64 / 1000.0, p99 as f64 / 1000.0);
+        println!(
+            "latency: p50 {:.1} ms, p99 {:.1} ms",
+            p50 as f64 / 1000.0,
+            p99 as f64 / 1000.0
+        );
     }
     if !hello_on {
         println!("mode: hello off (nextMs ignored) — the server should have held bursts back");
