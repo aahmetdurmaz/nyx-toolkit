@@ -39,9 +39,10 @@ fn random_nonce() -> String {
 
 /// `blake3` keyed hash, used for the PSK proofs and the link key.
 fn mac(secret: &[u8; 32], text: &str) -> String {
-    blake3::keyed_hash(secret, text.as_bytes()).to_hex().to_string()
+    blake3::keyed_hash(secret, text.as_bytes())
+        .to_hex()
+        .to_string()
 }
-
 
 fn derive_key(secret: &[u8; 32], client: &str, server: &str) -> [u8; 32] {
     let hash = blake3::keyed_hash(secret, format!("link|{client}|{server}").as_bytes());
@@ -128,7 +129,10 @@ impl Mesh {
     }
 
     pub fn local_ui(&self) -> String {
-        self.local_ui.lock().map(|value| value.clone()).unwrap_or_default()
+        self.local_ui
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_default()
     }
 
     pub fn local_pubkey(&self) -> String {
@@ -233,7 +237,10 @@ impl Mesh {
     /// Sends a command to the node that owns `agent` and returns its task id.
     pub async fn command(&self, node: &str, agent: &str, cmd: &str) -> Result<u64, String> {
         let reply = self
-            .request(node, json!({ "type": "command", "agent": agent, "cmd": cmd }))
+            .request(
+                node,
+                json!({ "type": "command", "agent": agent, "cmd": cmd }),
+            )
             .await?;
         reply
             .get("task")
@@ -335,7 +342,12 @@ async fn read_message<R: AsyncRead + Unpin>(
 }
 
 /// Listens for inbound links; also the place a peer's requests are served.
-pub async fn start_listener(mesh: Arc<Mesh>, state: Arc<AppState>, bind: &str, port: u16) -> std::io::Result<u16> {
+pub async fn start_listener(
+    mesh: Arc<Mesh>,
+    state: Arc<AppState>,
+    bind: &str,
+    port: u16,
+) -> std::io::Result<u16> {
     let listener = TcpListener::bind((bind, port)).await?;
     let local = listener.local_addr()?.port();
     tokio::spawn(async move {
@@ -363,7 +375,11 @@ pub async fn start_listener(mesh: Arc<Mesh>, state: Arc<AppState>, bind: &str, p
     Ok(local)
 }
 
-async fn serve_inbound(stream: TcpStream, mesh: Arc<Mesh>, state: Arc<AppState>) -> Result<(), String> {
+async fn serve_inbound(
+    stream: TcpStream,
+    mesh: Arc<Mesh>,
+    state: Arc<AppState>,
+) -> Result<(), String> {
     let (read_half, mut writer) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let hello = tokio::time::timeout(LINK_TIMEOUT, c2_noise::read_frame(&mut reader))

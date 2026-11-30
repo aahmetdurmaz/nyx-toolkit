@@ -263,7 +263,11 @@ pub mod beacon {
         label_bytes.resize(LABEL, b'0');
         plain.extend_from_slice(&label_bytes[..LABEL]);
         plain.extend_from_slice(&millis.to_be_bytes());
-        let mut pad = vec![0u8; rand_core::RngCore::next_u32(&mut rand_core::OsRng) as usize % (MAX_PADDING + 1)];
+        let mut pad = vec![
+            0u8;
+            rand_core::RngCore::next_u32(&mut rand_core::OsRng) as usize
+                % (MAX_PADDING + 1)
+        ];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut pad);
         plain.extend_from_slice(&pad);
         super::seal::seal(key, &plain)

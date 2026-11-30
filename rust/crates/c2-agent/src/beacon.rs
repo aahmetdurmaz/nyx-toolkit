@@ -125,6 +125,5 @@ mod tests {
             c2_protocol::beacon::open(&key, &packet),
             Some(("0123456789abcdef".to_string(), 42))
         );
-
     }
 }

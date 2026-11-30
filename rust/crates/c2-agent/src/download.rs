@@ -160,7 +160,12 @@ async fn spread(
     }
 }
 
-async fn post(client: &reqwest::Client, plan: &crate::NodePlan, agent: &str, frame: &Value) -> bool {
+async fn post(
+    client: &reqwest::Client,
+    plan: &crate::NodePlan,
+    agent: &str,
+    frame: &Value,
+) -> bool {
     let kind = frame.get("type").and_then(Value::as_str).unwrap_or("");
     // A busy node may drop a connection; retry a couple of times so a part
     // is not silently lost.

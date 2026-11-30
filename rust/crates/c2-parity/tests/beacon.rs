@@ -46,8 +46,14 @@ impl Proc {
         let mut child = command.spawn().expect("spawn");
         let out = Arc::new(Mutex::new(Vec::new()));
         for stream in [
-            child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
-            child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
         ]
         .into_iter()
         .flatten()
@@ -100,11 +106,16 @@ fn http(port: u16, method: &str, path: &str, token: &str, body: Option<&str>) ->
         .nth(1)
         .and_then(|code| code.parse().ok())
         .unwrap_or(0);
-    (status, text.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+    (
+        status,
+        text.split("\r\n\r\n").nth(1).unwrap_or("").to_string(),
+    )
 }
 
 fn write_frame(stream: &mut TcpStream, payload: &[u8]) {
-    stream.write_all(&(payload.len() as u32).to_be_bytes()).expect("len");
+    stream
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .expect("len");
     stream.write_all(payload).expect("payload");
 }
 
@@ -124,7 +135,10 @@ fn port_after(text: &str, marker: &str) -> Option<u16> {
 
 fn noise_pubkey(text: &str) -> Option<String> {
     let rest = text.split("noise public key: ").nth(1)?;
-    let key: String = rest.chars().take_while(|ch| ch.is_ascii_hexdigit()).collect();
+    let key: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
+        .collect();
     (key.len() == 64).then_some(key)
 }
 
@@ -188,17 +202,28 @@ fn beacon_keeps_an_offline_agent_visible() {
     let mut server = Proc::spawn({
         let mut command = Command::new(rust_bin("c2-server"));
         command.args([
-            "--port", "0",
-            "--token", "beacon-token",
-            "--admin-keys", keys_path.to_str().expect("utf8"),
-            "--downloads-dir", dir.join("downloads").to_str().expect("utf8"),
-            "--db", dir.join("c2.db").to_str().expect("utf8"),
-            "--log-file", dir.join("c2-server.log").to_str().expect("utf8"),
-            "--dns-port", "0",
-            "--gateway-port", "0",
-            "--beacon-port", "0",
-            "--ui-token", "uisecret",
-            "--enroll-token", "beacon-enroll",
+            "--port",
+            "0",
+            "--token",
+            "beacon-token",
+            "--admin-keys",
+            keys_path.to_str().expect("utf8"),
+            "--downloads-dir",
+            dir.join("downloads").to_str().expect("utf8"),
+            "--db",
+            dir.join("c2.db").to_str().expect("utf8"),
+            "--log-file",
+            dir.join("c2-server.log").to_str().expect("utf8"),
+            "--dns-port",
+            "0",
+            "--gateway-port",
+            "0",
+            "--beacon-port",
+            "0",
+            "--ui-token",
+            "uisecret",
+            "--enroll-token",
+            "beacon-enroll",
         ]);
         command
     });
@@ -225,7 +250,8 @@ fn beacon_keeps_an_offline_agent_visible() {
     let id = reply["id"].as_str().expect("id").to_string();
     let config = &reply["config"];
     let label = config["dnsLabel"].as_str().expect("label").to_string();
-    let key = c2_protocol::seal::key_from_hex(config["dnsKey"].as_str().expect("key")).expect("hex");
+    let key =
+        c2_protocol::seal::key_from_hex(config["dnsKey"].as_str().expect("key")).expect("hex");
     assert_eq!(
         config["beacon"]["server"].as_str(),
         Some(format!("127.0.0.1:{beacon}").as_str())
@@ -236,7 +262,10 @@ fn beacon_keeps_an_offline_agent_visible() {
 
     // A fresh seal puts the (never connected) agent on the board.
     socket
-        .send_to(&beacon_packet(&label, &key, now_ms()), ("127.0.0.1", beacon))
+        .send_to(
+            &beacon_packet(&label, &key, now_ms()),
+            ("127.0.0.1", beacon),
+        )
         .expect("send");
     let mut visible = false;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -251,11 +280,20 @@ fn beacon_keeps_an_offline_agent_visible() {
     checks.push(("beacon-brings-agent-online", visible));
 
     // A stale timestamp is refused, so a captured packet has a short life.
-    let second = enroll(gateway, &pinned, &StaticKeys::generate().expect("k2"), "beacon-box2");
+    let second = enroll(
+        gateway,
+        &pinned,
+        &StaticKeys::generate().expect("k2"),
+        "beacon-box2",
+    );
     let second_id = second["id"].as_str().expect("id2").to_string();
-    let second_label = second["config"]["dnsLabel"].as_str().expect("l2").to_string();
+    let second_label = second["config"]["dnsLabel"]
+        .as_str()
+        .expect("l2")
+        .to_string();
     let second_key =
-        c2_protocol::seal::key_from_hex(second["config"]["dnsKey"].as_str().expect("k2")).expect("hex");
+        c2_protocol::seal::key_from_hex(second["config"]["dnsKey"].as_str().expect("k2"))
+            .expect("hex");
     socket
         .send_to(
             &beacon_packet(&second_label, &second_key, now_ms() - 10 * 60 * 1000),
@@ -311,6 +349,10 @@ fn beacon_keeps_an_offline_agent_visible() {
         .filter(|(_, ok)| !ok)
         .map(|(name, _)| *name)
         .collect();
-    eprintln!("beacon: {} checks compared, {} differences", checks.len(), failed.len());
+    eprintln!(
+        "beacon: {} checks compared, {} differences",
+        checks.len(),
+        failed.len()
+    );
     assert!(failed.is_empty(), "failed: {failed:?}");
 }

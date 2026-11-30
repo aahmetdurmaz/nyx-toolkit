@@ -225,7 +225,10 @@ impl Sessions {
             for row in rows.flatten() {
                 let (key, value) = row;
                 let record = serde_json::from_slice::<EnrollmentRecord>(value.value());
-                if record.map(|record| record.expires_at <= now).unwrap_or(true) {
+                if record
+                    .map(|record| record.expires_at <= now)
+                    .unwrap_or(true)
+                {
                     expired.push(key.value().to_string());
                 }
             }
@@ -418,7 +421,8 @@ impl Sessions {
         let record: Result<EnrollmentRecord, _> = serde_json::from_slice(value.value());
         match record {
             Ok(record) => {
-                record.expires_at > now_ms() && record.uses_left.map(|left| left > 0).unwrap_or(true)
+                record.expires_at > now_ms()
+                    && record.uses_left.map(|left| left > 0).unwrap_or(true)
             }
             Err(_) => false,
         }

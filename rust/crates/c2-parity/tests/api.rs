@@ -144,7 +144,6 @@ fn content_length(port: u16, path: &str) -> Option<usize> {
     digits.parse().ok()
 }
 
-
 fn noise_pubkey(text: &str) -> Option<String> {
     let rest = text.split("noise public key: ").nth(1)?;
     let key: String = rest

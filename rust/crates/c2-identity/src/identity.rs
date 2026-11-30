@@ -102,8 +102,8 @@ impl Identities {
                         registered_at: now_ms(),
                         channel_hash: None,
                     };
-                    let encoded =
-                        serde_json::to_vec(&record).map_err(|error| StoreError(error.to_string()))?;
+                    let encoded = serde_json::to_vec(&record)
+                        .map_err(|error| StoreError(error.to_string()))?;
                     table
                         .insert(agent_id, encoded.as_slice())
                         .map_err(backend)?;
@@ -121,7 +121,10 @@ impl Identities {
     pub fn lookup(&self, agent_id: &str) -> Option<Identity> {
         let txn = self.db.begin_read().ok()?;
         let table = txn.open_table(IDENTITIES).ok()?;
-        let value = table.get(agent_id).ok()?.map(|value| value.value().to_vec())?;
+        let value = table
+            .get(agent_id)
+            .ok()?
+            .map(|value| value.value().to_vec())?;
         let record: Record = serde_json::from_slice(&value).ok()?;
         Some(Identity {
             agent: agent_id.to_string(),
@@ -232,7 +235,9 @@ impl Identities {
             record.channel_hash = Some(hash);
             let encoded =
                 serde_json::to_vec(&record).map_err(|error| StoreError(error.to_string()))?;
-            table.insert(agent_id, encoded.as_slice()).map_err(backend)?;
+            table
+                .insert(agent_id, encoded.as_slice())
+                .map_err(backend)?;
             Ok(())
         };
         txn.commit().map_err(backend)?;
@@ -252,7 +257,9 @@ impl Identities {
     }
 
     pub fn is_revoked(&self, agent_id: &str) -> bool {
-        self.lookup(agent_id).map(|row| row.revoked).unwrap_or(false)
+        self.lookup(agent_id)
+            .map(|row| row.revoked)
+            .unwrap_or(false)
     }
 
     pub fn list(&self) -> Vec<Identity> {
@@ -362,7 +369,9 @@ mod tests {
         assert!(store.remove("a1"));
         assert!(!store.remove("a1"));
         assert!(store.by_pubkey(b"key-one").is_none());
-        store.register("a1", b"key-two").expect("rebind after remove");
+        store
+            .register("a1", b"key-two")
+            .expect("rebind after remove");
         assert_eq!(store.lookup("a1").expect("row").pubkey, b"key-two");
         let _ = std::fs::remove_file(path);
     }

@@ -117,7 +117,9 @@ pub(crate) async fn run(rt: Arc<Runtime>, identity: Arc<NoiseIdentity>) {
         if let Ok(mut node) = rt.current_node.lock() {
             *node = plan.node.clone();
         }
-        let _ = rt.events.send(Event::Reconfigure(json!({ "config": config })));
+        let _ = rt
+            .events
+            .send(Event::Reconfigure(json!({ "config": config })));
         tracing::debug!(node = %plan.node, "stealth channel rotated");
     }
 }

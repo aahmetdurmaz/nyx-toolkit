@@ -65,7 +65,8 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String, options: Arc<Options>)
         });
     }
 
-    rt.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+    rt.connected
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut reassembler = Reassembler::new();
     let mut misses: u32 = 0;
     let label = options.label(&rt.agent_id);
@@ -97,7 +98,8 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String, options: Arc<Options>)
                 continue;
             }
             misses = 0;
-            rt.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+            rt.connected
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             for text in texts {
                 match reassembler.accept_bytes(&text) {
                     Ok(Some(frame)) => {
@@ -124,7 +126,8 @@ pub(crate) async fn run(rt: Arc<Runtime>, server: String, options: Arc<Options>)
             misses += 1;
         }
         if misses > 8 {
-            rt.connected.store(false, std::sync::atomic::Ordering::SeqCst);
+            rt.connected
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }

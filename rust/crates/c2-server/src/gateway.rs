@@ -149,8 +149,8 @@ async fn converse(
     let plain = transport
         .decrypt(&frame)
         .map_err(|error| format!("request: {error}"))?;
-    let request: Value = serde_json::from_slice(&plain)
-        .map_err(|_| "request is not json".to_string())?;
+    let request: Value =
+        serde_json::from_slice(&plain).map_err(|_| "request is not json".to_string())?;
     let echoed = request
         .get("nonce")
         .and_then(Value::as_str)
@@ -190,9 +190,7 @@ async fn converse(
         mail: config.mail.as_ref(),
         default_transport: &config.default_transport,
         dns_suffix: &config.dns_suffix,
-        beacon_server: config
-            .beacon_port
-            .map(|port| format!("{local_ip}:{port}")),
+        beacon_server: config.beacon_port.map(|port| format!("{local_ip}:{port}")),
     };
     let (transport_name, agent_config) =
         provision::provision(&state.provision, &auth.agent, &endpoints);
@@ -212,12 +210,11 @@ async fn converse(
         // computes and stores the same value: the agent's hello stays valid
         // whichever node it moves to. A lone node keeps a random bearer.
         let token = match state.mesh.lock().expect("mesh").clone() {
-            Some(mesh) => blake3::keyed_hash(
-                &mesh.secret,
-                format!("channel|{}", auth.agent).as_bytes(),
-            )
-            .to_hex()
-            .to_string(),
+            Some(mesh) => {
+                blake3::keyed_hash(&mesh.secret, format!("channel|{}", auth.agent).as_bytes())
+                    .to_hex()
+                    .to_string()
+            }
             None => random_hex(32),
         };
         match state.identities.set_channel_token(&auth.agent, &token) {
@@ -244,11 +241,8 @@ async fn converse(
     if let Some(mesh) = state.mesh.lock().expect("mesh").clone() {
         reply["config"]["node"] = json!(mesh.node);
         reply["config"]["meshNodes"] = json!(crate::mesh::nodes_for_agents(&mesh));
-        reply["config"]["meshCredential"] = crate::mesh::credential(
-            &mesh.secret,
-            &auth.agent,
-            &c2_noise::hex(&peer_static),
-        );
+        reply["config"]["meshCredential"] =
+            crate::mesh::credential(&mesh.secret, &auth.agent, &c2_noise::hex(&peer_static));
     }
     encrypt_and_send(&mut transport, &mut writer, &reply).await?;
     Ok((auth.agent, auth.method))
@@ -360,8 +354,10 @@ fn authorize(state: &AppState, request: &Value, peer_static: &[u8]) -> Result<Au
                 .get("mesh")
                 .and_then(|value| mesh_credential(state, value))
             {
-                if !c2_noise::constant_time_eq(pubkey.as_bytes(), c2_noise::hex(peer_static).as_bytes())
-                {
+                if !c2_noise::constant_time_eq(
+                    pubkey.as_bytes(),
+                    c2_noise::hex(peer_static).as_bytes(),
+                ) {
                     return Err("mesh-credential-key-mismatch".to_string());
                 }
                 if state.identities.is_revoked(&agent) {

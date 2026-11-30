@@ -346,8 +346,7 @@ impl Transport {
             return Err(NoiseError::Rejected("frame-too-large"));
         }
         // Rekey before message number REKEY_AFTER + 1 on each direction.
-        if self.state.sending_nonce() > 0
-            && self.state.sending_nonce().is_multiple_of(REKEY_AFTER)
+        if self.state.sending_nonce() > 0 && self.state.sending_nonce().is_multiple_of(REKEY_AFTER)
         {
             self.state.rekey_outgoing();
         }
@@ -448,7 +447,8 @@ mod tests {
     #[test]
     fn round_trip_and_transport() {
         let (server, agent) = paired();
-        let (mut client, mut server_side) = handshake(&server, &agent, "thesis").expect("handshake");
+        let (mut client, mut server_side) =
+            handshake(&server, &agent, "thesis").expect("handshake");
         let frame = client.encrypt(b"hello").expect("encrypt");
         assert_ne!(frame, b"hello");
         let plain = server_side.decrypt(&frame).expect("decrypt");
@@ -521,7 +521,8 @@ mod tests {
     #[test]
     fn rekey_keeps_both_sides_in_sync() {
         let (server, agent) = paired();
-        let (mut client, mut server_side) = handshake(&server, &agent, "thesis").expect("handshake");
+        let (mut client, mut server_side) =
+            handshake(&server, &agent, "thesis").expect("handshake");
         for index in 0..(REKEY_AFTER + 8) {
             let text = format!("client-{index}");
             let frame = client.encrypt(text.as_bytes()).expect("encrypt");
@@ -533,10 +534,7 @@ mod tests {
         for index in 0..(REKEY_AFTER + 8) {
             let text = format!("server-{index}");
             let frame = server_side.encrypt(text.as_bytes()).expect("encrypt");
-            assert_eq!(
-                client.decrypt(&frame).expect("decrypt"),
-                text.as_bytes()
-            );
+            assert_eq!(client.decrypt(&frame).expect("decrypt"), text.as_bytes());
         }
     }
 

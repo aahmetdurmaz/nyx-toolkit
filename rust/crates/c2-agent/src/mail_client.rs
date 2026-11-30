@@ -19,7 +19,8 @@ pub(crate) async fn run(
     address: String,
     server_address: String,
 ) {
-    rt.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+    rt.connected
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     *rt.out.lock().expect("out mutex") = Some(tx.clone());
 
@@ -58,14 +59,16 @@ pub(crate) async fn run(
         }
         if let Ok(values) = c2_mail::fetch_all(&config).await {
             misses = 0;
-            rt.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+            rt.connected
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             for value in values {
                 route_incoming(&rt, &value);
             }
         } else {
             misses += 1;
             if misses > 5 {
-                rt.connected.store(false, std::sync::atomic::Ordering::SeqCst);
+                rt.connected
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
             }
         }
         tokio::time::sleep(POLL_EVERY).await;

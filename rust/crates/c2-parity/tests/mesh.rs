@@ -46,8 +46,14 @@ impl Proc {
         let mut child = command.spawn().expect("spawn");
         let out = Arc::new(Mutex::new(Vec::new()));
         for stream in [
-            child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
-            child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
         ]
         .into_iter()
         .flatten()
@@ -100,7 +106,10 @@ fn http(port: u16, method: &str, path: &str, token: &str, body: Option<&str>) ->
         .nth(1)
         .and_then(|code| code.parse().ok())
         .unwrap_or(0);
-    (status, text.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+    (
+        status,
+        text.split("\r\n\r\n").nth(1).unwrap_or("").to_string(),
+    )
 }
 
 fn port_after(text: &str, marker: &str) -> Option<u16> {
@@ -111,7 +120,10 @@ fn port_after(text: &str, marker: &str) -> Option<u16> {
 
 fn noise_pubkey(text: &str) -> Option<String> {
     let rest = text.split("noise public key: ").nth(1)?;
-    let key: String = rest.chars().take_while(|ch| ch.is_ascii_hexdigit()).collect();
+    let key: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
+        .collect();
     (key.len() == 64).then_some(key)
 }
 
@@ -188,7 +200,11 @@ fn start_node(dir: &Path, keys: &Path, node: &str, secret: &str, peers: &[String
                 pubkey,
             };
         }
-        assert!(Instant::now() < deadline, "{} did not start: {text:?}", node);
+        assert!(
+            Instant::now() < deadline,
+            "{} did not start: {text:?}",
+            node
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -386,7 +402,11 @@ fn two_nodes_share_agents_and_commands() {
         .filter(|(_, ok)| !ok)
         .map(|(name, _)| *name)
         .collect();
-    eprintln!("mesh: {} checks compared, {} differences", checks.len(), failed.len());
+    eprintln!(
+        "mesh: {} checks compared, {} differences",
+        checks.len(),
+        failed.len()
+    );
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
 
@@ -466,14 +486,16 @@ fn download_stripes_across_nodes() {
         "POST",
         "/api/downloads",
         "uisecret",
-        Some(&json!({
-            "agent": id,
-            "path": source.to_string_lossy(),
-            "chunkSize": 512,
-            "intervalMs": 0,
-            "windowMs": 0,
-        })
-        .to_string()),
+        Some(
+            &json!({
+                "agent": id,
+                "path": source.to_string_lossy(),
+                "chunkSize": 512,
+                "intervalMs": 0,
+                "windowMs": 0,
+            })
+            .to_string(),
+        ),
     );
     checks.push(("download-started", status == 200));
 
@@ -508,7 +530,10 @@ fn download_stripes_across_nodes() {
     ));
     checks.push((
         "main-hash-exposed",
-        job["blake3"].as_str().map(|value| value.len() == 64).unwrap_or(false),
+        job["blake3"]
+            .as_str()
+            .map(|value| value.len() == 64)
+            .unwrap_or(false),
     ));
 
     agent.kill();
@@ -523,6 +548,10 @@ fn download_stripes_across_nodes() {
         .filter(|(_, ok)| !ok)
         .map(|(name, _)| *name)
         .collect();
-    eprintln!("mesh-transfer: {} checks compared, {} differences", checks.len(), failed.len());
+    eprintln!(
+        "mesh-transfer: {} checks compared, {} differences",
+        checks.len(),
+        failed.len()
+    );
     assert!(failed.is_empty(), "failed: {failed:?}");
 }

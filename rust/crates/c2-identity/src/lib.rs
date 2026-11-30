@@ -62,7 +62,8 @@ pub trait IdentityStore {
 
 impl SessionStore for Sessions {
     fn insert(&self, token_hash: &str, agent_id: &str, ttl: Duration) -> Result<(), StoreError> {
-        self.insert_hashed(token_hash, agent_id, "", ttl).map_err(StoreError::from)
+        self.insert_hashed(token_hash, agent_id, "", ttl)
+            .map_err(StoreError::from)
     }
 
     fn validate(&self, token: &str) -> Option<String> {

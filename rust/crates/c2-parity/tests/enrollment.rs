@@ -458,7 +458,13 @@ fn noise_enrollment_reactivation_and_revocation() {
     ));
 
     // ---- a real agent binary enrolls and shows up in the fleet ----
-    let (_, body) = http(server.ui, "POST", "/api/enrollments", "uisecret", Some("{}"));
+    let (_, body) = http(
+        server.ui,
+        "POST",
+        "/api/enrollments",
+        "uisecret",
+        Some("{}"),
+    );
     let agent_enrollment = serde_json::from_str::<Value>(&body)
         .ok()
         .and_then(|value| value["token"].as_str().map(str::to_string))
@@ -504,10 +510,7 @@ fn noise_enrollment_reactivation_and_revocation() {
             .unwrap_or_default()
             .contains(&agent_enrollment),
     ));
-    checks.push((
-        "agent-key-on-disk",
-        dir.join("agent.key").exists(),
-    ));
+    checks.push(("agent-key-on-disk", dir.join("agent.key").exists()));
 
     // ---- uninstall: the fleet forgets it and the agent deletes its files ----
     let agent_id = saved
