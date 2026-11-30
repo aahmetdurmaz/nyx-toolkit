@@ -38,7 +38,7 @@ struct Args {
     hello: String,
     /// Seconds ignored when judging the spread (first-contact registration
     /// and the staggered start make the opening seconds noisy).
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 10)]
     warmup: u64,
 }
 
@@ -55,7 +55,10 @@ async fn main() {
     let hello_on = !matches!(args.hello.as_str(), "off" | "no" | "false" | "0");
     let base = args.url.trim_end_matches('/').to_string();
     let client = reqwest::Client::builder()
-        .pool_max_idle_per_host(8)
+        // Real agents hold one keep-alive connection each; without a big idle
+        // pool the generator would pay a TCP handshake per poll.
+        .pool_max_idle_per_host(args.agents.max(64))
+        .pool_idle_timeout(Duration::from_secs(120))
         .build()
         .expect("client");
 
