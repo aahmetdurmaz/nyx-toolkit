@@ -1,93 +1,93 @@
 # C2 — Rust
 
-Kendi makinelerini yönetmek için üç ikili:
+Kendi makinelerini yönetmek için kendi kendine barındırılan C2 / filo aracı.
+Sunucu, agent ve operatör arayüzü; HTTP poll (varsayılan), talep üzerine
+WebSocket, DNS ve mail taşımaları; Noise XK kimlik doğrulama; mesh ve fileless
+çalıştırma.
 
-- **c2-server** — daemon: agent bağlantıları + SSH anahtarıyla korunan admin kanalı. Yerel terminali yoktur.
-- **c2-agent** — hedefte tek `.exe`; WebSocket (push) / HTTP long-poll (pull) ile server'a bağlanır.
-- **c2-admin** — operatör konsolu; `/admin` kanalına SSH anahtarıyla bağlanır.
+## Bileşenler
 
-Windows v1 (ConPTY).
+| Bileşen | Ne yapar |
+|---|---|
+| `c2-server` | Daemon. Agent'ları, admin kanalını, provisioning gateway'i, UI/API'yi, DNS ve beacon dinleyicilerini ve mesh bağlantılarını çalıştırır. |
+| `c2-agent` | Hedefte çalışan tek ikili. Gateway'den yapılandırma alır, WS/poll/DNS/mail ile bağlanır, komut/PTY çalıştırır, dosya indirir, kanal yokken beacon gönderir. |
+| `c2-admin` | İsteğe bağlı terminal istemcisi (SSH anahtarıyla `/admin` kanalı). Günlük kullanım için web UI yeterli. |
+| `c2-winmap` | Windows'ta bir PE'yi **diske yazmadan** bellekte çalıştıran map loader (agent fileless modu). |
 
-## Gereksinimler
+Ayrıntılı kullanım: **[docs/kullanim.md](docs/kullanim.md)**
 
-- Rust 1.99+ (stable, `x86_64-pc-windows-msvc`), Windows 10/11, PowerShell 5.1.
-- Admin için ed25519 SSH anahtarı (parolasız).
-
-## Derleme
+## Hızlı başlangıç
 
 ```powershell
-.\build.ps1           # release (üç ikili)
-.\build.ps1 -Test     # release + testler
+# 1) derle
+.\build.ps1
+
+# 2) yapılandır (c2.toml yoksa örnekten kopyala; varsa düzenle)
+copy c2.example.toml c2.toml
+#   [server] token, [ui] token, admin_keys ve agent_binary alanlarını doldur
+
+# 3) sunucu
+rust\target\release\c2-server.exe --config c2.toml
 ```
+
+Açılışta log'da şunlar çıkar:
+
+```
+noise public key: <64 hex>          <- agent'ın pinleyeceği anahtar
+provisioning gateway up ... port=8081
+ready: ws/poll on 8080, gateway on 8081, ui on 8082
+```
+
+UI varsayılan olarak **sadece loopback** dinler; uzaktan SSH tüneliyle aç:
 
 ```bash
-./build.sh            # release
-./build.sh --test     # release + testler
+ssh -L 8082:127.0.0.1:8082 kullanici@sunucu
+# tarayıcı: http://127.0.0.1:8082/api/ui
 ```
 
-İkililer: `rust/target/release/c2-server.exe`, `c2-agent.exe`, `c2-admin.exe`.
-
-## Kurulum
-
-Admin anahtarı:
-
-```bash
-ssh-keygen -t ed25519 -f ~/.ssh/c2_admin -C "c2 admin"
-# sunucuya yetkili anahtar listesi (açık anahtar satırı):
-cp ~/.ssh/c2_admin.pub authorized_keys
-```
-
-## Çalıştırma
-
-Sunucu (terminal yok; istersen servis olarak çalıştır):
+UI'da **New agent** → Windows/Linux seç → komutu kopyala. En kısa yol:
 
 ```powershell
-c2-server.exe --token <token> --admin-keys .\authorized_keys --port 8080
+rust\target\release\c2-agent.exe --gateway <sunucu>:8081 --enroll <token> `
+  --server-pubkey <hex> --id lab-1 --debug
 ```
 
-Agent (hedef makinede):
+Agent UI'da görünür; satırı seçip **Run command**, **Console** (PTY), **Uninstall**
+kullanılabilir.
+
+## Windows'ta gerçekten bellekte (fileless)
 
 ```powershell
-c2-agent.exe --server ws://<server-ip>:8080 --token <token> --id <ad> --tags web,db
+powershell -ExecutionPolicy Bypass -File rust\tools\winmap\build.ps1
+
+$env:C2_GATEWAY="127.0.0.1:8081"
+$env:C2_ENROLL="<token>"
+$env:C2_SERVER_PUBKEY="<hex>"
+$env:C2_FILELESS="1"
+$env:MAP="-"
+Start-Process -FilePath rust\tools\winmap\c2-winmap.exe `
+  -RedirectStandardInput rust\target\release\c2-agent.exe -NoNewWindow
 ```
 
-Admin (operatör makinesinde):
+`cmd.exe` içinde aynı iş: `c2-winmap.exe < c2-agent.exe` (PowerShell'de `<`
+operatörü yoktur; `Start-Process -RedirectStandardInput` kullanın).
 
-```powershell
-c2-admin.exe --server ws://<server-ip>:8080 --identity $HOME\.ssh\c2_admin
-```
+Agent imajı stdin'den okunur, bellekte map edilir; diske agent dosyası yazılmaz,
+süreçte `agent` modülü görünmez, key/state dosyası oluşmaz. Ayrıntı ve loader
+bayrakları: **[docs/winmap.md](docs/winmap.md)**.
 
-`--admin-keys` verilmezse/boşsa sunucu başlamaz. Dosya satır başına bir
-açık anahtar içerir; yalnızca ed25519 desteklenir.
+Windows UI bootstrap'ı şimdilik *staged* (TEMP + self-delete) yolu kullanır;
+yukarıdaki `c2-winmap` yolu doğrulanmış in-memory yoldur ve sunucu
+bootstrap'ına bağlanması sıradaki adımdır. Linux tarafında UI, `memfd` ile
+gerçek fileless komut üretir.
 
-Taşımalar: varsayılan `ws` (kopmada otomatik HTTP long-poll). DNS tüneli
-için sunucuda `--dns-port 5353`, agent'ta
-`--transport dns --dns-server <server-ip>:5353`. Ayrıntı:
-[docs/transports.md](docs/transports.md).
+## Dokümanlar
 
-## Komutlar
-
-```
-c2> list                      # agent listesi
-c2> use 1                     # canlı oturum (Ctrl+] ile ayrıl)
-c2> run 1 "ipconfig"          # tek makinede tek komut
-c2> all "hostname"            # tüm agent'lara
-c2> tag web "uptime"          # etiketli gruba
-c2> batch 3                   # toplu sonuç özeti
-c2> .reset 1                  # takılan PTY'yi yeniden başlat
-c2> .exit                     # çık
-```
-
-Canlı oturumda yazdığın her şey karşı tarafa gider (Ctrl+C dahil);
-çıkmak için Ctrl+]. Terminal TTY değilse oturum satır bazında çalışır.
-
-## Bilinen sınırlar
-
-- Windows hedefler (v1); TLS yok (LAN), token/anahtar düz metin trafikte.
-- Dosya transferi yok.
-- Batch komutları tek satır; açık blok 300 sn sonra timeout + shell restart.
-- Teslim en-çok-bir-kez: bağlantı koparsa görev `unknown`, otomatik tekrar yok.
-- Görev çıktısı 8 MB (bayt) ile kırpılır.
+- [Kullanım kılavuzu](docs/kullanim.md) — config, UI, agent, taşımalar, beacon, mesh, sorun giderme
+- [HTTP/WS API](docs/api.md) — REST uçları, admin protokolü, örnekler
+- [Windows in-memory loader](docs/winmap.md) — `c2-winmap` derleme/kullanım/teknik notlar
+- [Taşıma protokolleri](docs/transports.md) — poll (varsayılan) / ws (attach) / dns / mail
+- [Admin istemcisi](docs/admin-client.md) — `c2-admin` protokolü (eski istemci, hâlâ çalışır)
 
 ## Doğrulama
 
@@ -97,10 +97,15 @@ cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D war
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 ```
 
-Harness: `crates/c2-parity` — gerçek server + agent + admin süreçleri,
-üretilen geçici SSH anahtarıyla; WS ve pull modu, komut/batch/PTY ve yetkisiz
-anahtar reddi.
+`crates/c2-parity` gerçek sunucu + agent süreçleriyle uçtan uca test eder
+(enrollment, WS/poll, DNS, mail, mesh, download hash doğrulama, UI/API).
 
-- Admin kanalı: [docs/admin-client.md](docs/admin-client.md)
-- Taşıma sözleşmesi/notları: [docs/porting/](docs/porting/)
-- Mimari çizim: [docs/architecture.svg](docs/architecture.svg)
+## Bilinen sınırlar
+
+- LAN için tasarlandı: agent ve UI kanallarında TLS yok. UI'yı SSH tüneliyle
+  kullan; gerekirse `[firewall]` ile kaynak IP kısıtla.
+- Dosya transferi tek yönlü (agent → server); mesh'te parçalı ve BLAKE3
+  doğrulamalı.
+- Görev çıktısı 8 MB ile kırpılır; teslim en-çok-bir-kez.
+- Windows fileless yolu `c2-winmap` ile doğrulandı; sunucu bootstrap'ına
+  otomatik bağlanması henüz yok.
