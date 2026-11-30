@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::outbox::{Outbox, SendFn};
-use c2_noise::KeyStore;
 use crate::shell_batch::{BatchShell, BatchState};
 use crate::shell_pty::{DataCallback, PtyShell};
+use c2_noise::KeyStore;
 use c2_protocol::{b64_decode, b64_encode, msg};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -17,12 +17,12 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub mod beacon;
 pub mod dns_client;
-pub mod rotation;
 pub mod download;
 pub mod logging;
 pub mod machine;
 pub mod mail_client;
 pub mod outbox;
+pub mod rotation;
 pub mod selfdestruct;
 pub mod session;
 pub mod shell_batch;
@@ -449,10 +449,7 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
                                 route_incoming(&rt, item);
                             }
                         }
-                        (
-                            value.get("nextMs").and_then(Value::as_u64),
-                            true,
-                        )
+                        (value.get("nextMs").and_then(Value::as_u64), true)
                     }
                     Err(_) => (None, false),
                 },
@@ -691,6 +688,10 @@ fn resolved_from_args(args: &AgentArgs) -> Result<Resolved, String> {
     let transport = if args.transport.is_empty() {
         if args.dns_server.is_some() {
             "dns".to_string()
+        } else if std::env::var("C2_FORCE_POLL").ok().as_deref() == Some("1") {
+            // Test/compat override for the starting transport only; a later
+            // server reconfigure (attach, migration) always wins.
+            "poll".to_string()
         } else {
             inferred_mail.unwrap_or("poll").to_string()
         }
@@ -1125,8 +1126,7 @@ pub async fn run(args: AgentArgs) {
     let mut resolved = match args.gateway.clone() {
         Some(gateway) => {
             let identity = noise_identity.as_ref().expect("checked above");
-            let reply =
-                provision_loop(&gateway, &hello, args.enroll.as_deref(), identity).await;
+            let reply = provision_loop(&gateway, &hello, args.enroll.as_deref(), identity).await;
             if let Some(id) = reply
                 .get("agent")
                 .or_else(|| reply.get("id"))
@@ -1154,11 +1154,17 @@ pub async fn run(args: AgentArgs) {
                             .get("session")
                             .and_then(Value::as_str)
                             .map(str::to_string),
-                        token: hello.get("token").and_then(Value::as_str).map(str::to_string),
+                        token: hello
+                            .get("token")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                     },
                 );
             }
-            let config = reply.get("config").cloned().unwrap_or_else(|| reply.clone());
+            let config = reply
+                .get("config")
+                .cloned()
+                .unwrap_or_else(|| reply.clone());
             // Other mesh nodes: adopt each one with the shared credential so
             // any node can serve this agent, and collect their beacon targets.
             if let Some(settings) = beacon_settings(&config) {
@@ -1183,7 +1189,10 @@ pub async fn run(args: AgentArgs) {
                     pin: primary_pin,
                     http_url: url.to_string(),
                     token: token.to_string(),
-                    session: hello.get("session").and_then(Value::as_str).map(str::to_string),
+                    session: hello
+                        .get("session")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     config: config.clone(),
                 });
             }
@@ -1406,11 +1415,14 @@ pub async fn run(args: AgentArgs) {
                         }
                         set_hello(&rt, updated);
                         if let Ok(mut plans) = rt.node_plans.lock() {
-                            if let Some(entry) = plans.iter_mut().find(|entry| entry.node == plan.node) {
+                            if let Some(entry) =
+                                plans.iter_mut().find(|entry| entry.node == plan.node)
+                            {
                                 if let Some(token) = reply.get("token").and_then(Value::as_str) {
                                     entry.token = token.to_string();
                                 }
-                                if let Some(session) = reply.get("session").and_then(Value::as_str) {
+                                if let Some(session) = reply.get("session").and_then(Value::as_str)
+                                {
                                     entry.session = Some(session.to_string());
                                 }
                             }
@@ -1601,7 +1613,7 @@ fn start_transport(
             address,
             server_address,
         )));
-    } else if resolved.force_poll || std::env::var("C2_FORCE_POLL").ok().as_deref() == Some("1") {
+    } else if resolved.force_poll {
         handles.push(start_poll(rt.clone(), resolved.http_url.clone()));
     } else {
         handles.push(spawn_ws(rt.clone(), resolved.ws_url.clone(), epoch));
