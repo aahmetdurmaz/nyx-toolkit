@@ -907,6 +907,76 @@ async fn bridge_pty(socket: WebSocket, state: Arc<AppState>, agent_id: String) {
     tracing::info!(agent = %agent_id, "operator closed the web terminal");
 }
 
+#[derive(Deserialize)]
+struct ForwardRequest {
+    agent: String,
+    port: u16,
+    #[serde(default)]
+    listen: Option<u16>,
+    #[serde(default)]
+    target: Option<String>,
+}
+
+async fn forwards(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    Json(json!({ "forwards": crate::port_forward::list(&state) })).into_response()
+}
+
+async fn forward_start(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<ForwardRequest>,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let target = match request.target.as_deref() {
+        Some(text) => match crate::admin::parse_host_port(text) {
+            Some(pair) => Some(pair),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid-target" })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
+    let req = crate::port_forward::StartRequest {
+        agent: request.agent,
+        target_port: request.port,
+        listen_port: request.listen,
+        target,
+    };
+    match crate::port_forward::start(&state, req).await {
+        Ok(info) => Json(info).into_response(),
+        Err(error) => {
+            let status = match error.as_str() {
+                "port-in-use" | "unknown-agent" => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(json!({ "error": error }))).into_response()
+        }
+    }
+}
+
+async fn forward_stop(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    match crate::port_forward::stop(&state, id) {
+        Ok(info) => Json(info).into_response(),
+        Err(error) => not_found(&error),
+    }
+}
+
 async fn xterm_js() -> Response {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
@@ -952,6 +1022,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/batches/{id}", get(batch_summary))
         .route("/downloads", get(downloads).post(download_start))
         .route("/downloads/{id}", get(download_status))
+        .route("/forwards", get(forwards).post(forward_start))
+        .route("/forwards/{id}", delete(forward_stop))
         .route("/provisioning", get(provisioning))
         .route("/topics", get(topics))
         .route("/topics/{topic}/publish", post(publish_topic))

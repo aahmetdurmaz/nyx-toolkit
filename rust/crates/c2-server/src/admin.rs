@@ -224,6 +224,11 @@ pub fn push_reconfigure(
     let requested = transport;
     let (transport, mut config) =
         crate::provision::build_config(agent, requested, &endpoints, previous);
+    // A forward only runs over the websocket; an explicit move to another
+    // transport ends its listeners instead of leaving a dead port behind.
+    if !transport.eq_ignore_ascii_case("ws") {
+        crate::port_forward::stop_for_agent(state, agent);
+    }
     crate::provision::apply_beacon(&mut config, &state.provision, agent, &endpoints);
     if transport != requested {
         tracing::warn!(
@@ -733,6 +738,7 @@ async fn handle_request(
         }
         "admin-uninstall" => {
             let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+            crate::port_forward::stop_for_agent(state, agent);
             let removed = state.uninstall_agent(agent);
             send(
                 out,
@@ -747,6 +753,8 @@ async fn handle_request(
         }
         "admin-revoke" => {
             let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+            // A revoked agent may not keep a listener pointing at its host.
+            crate::port_forward::stop_for_agent(state, agent);
             // Revocation removes the identity (so the static key can never
             // re-activate) and every live session.
             let identity = state.identities.revoke(agent);
@@ -930,6 +938,89 @@ async fn handle_request(
             )
             .await
         }
+        "admin-forward" => {
+            let target_text = value.get("target").and_then(Value::as_str);
+            let target = match target_text {
+                Some(text) => match parse_host_port(text) {
+                    Some(pair) => Some(pair),
+                    None => {
+                        return send(
+                            out,
+                            json!({ "type": "admin-error", "request": request, "error": "invalid-target" }),
+                        )
+                        .await;
+                    }
+                },
+                None => None,
+            };
+            let req = crate::port_forward::StartRequest {
+                agent: value
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                target_port: value
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .filter(|port| *port <= u16::MAX as u64)
+                    .unwrap_or(0) as u16,
+                listen_port: value
+                    .get("listen")
+                    .and_then(Value::as_u64)
+                    .filter(|port| *port <= u16::MAX as u64)
+                    .map(|port| port as u16),
+                target,
+            };
+            match crate::port_forward::start(state, req).await {
+                Ok(info) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-forward-result", "request": request, "data": info }),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-error", "request": request, "error": error }),
+                    )
+                    .await
+                }
+            }
+        }
+        "admin-forwards" => {
+            let forwards = crate::port_forward::list(state);
+            send(
+                out,
+                json!({ "type": "admin-forwards-result", "request": request, "forwards": forwards }),
+            )
+            .await
+        }
+        "admin-forward-stop" => {
+            let Some(id) = value.get("id").and_then(Value::as_u64) else {
+                return send(
+                    out,
+                    json!({ "type": "admin-error", "request": request, "error": "id-required" }),
+                )
+                .await;
+            };
+            match crate::port_forward::stop(state, id) {
+                Ok(_) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-forward-stop-result", "request": request, "ok": true, "id": id }),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-error", "request": request, "error": error }),
+                    )
+                    .await
+                }
+            }
+        }
         _ => {
             send(
                 out,
@@ -937,5 +1028,149 @@ async fn handle_request(
             )
             .await
         }
+    }
+}
+
+/// Parses a `host:port` target. IPv6 literals must be bracketed; the v1
+/// command line does not support the bare form.
+pub(crate) fn parse_host_port(text: &str) -> Option<(String, u16)> {
+    let (host, port) = text.rsplit_once(':')?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = port.parse::<u16>().ok()?;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use c2_registry::{Agent, Transport};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("c2-admin-{tag}-{}-{stamp}", std::process::id()))
+    }
+
+    fn test_state(tag: &str) -> Arc<AppState> {
+        let dir = temp_dir(tag);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let state = Arc::new(AppState::with_downloads(
+            "fleet".to_string(),
+            Arc::new(crate::admin_auth::AuthorizedKeys::empty()),
+            dir.join("downloads"),
+            dir.join("c2.db"),
+            crate::StorePaths {
+                sessions: dir.join("sessions.redb"),
+                identities: dir.join("identities.redb"),
+                noise_key: dir.join("server.key"),
+            },
+            "test",
+        ));
+        state.http_port.store(8080, std::sync::atomic::Ordering::SeqCst);
+        *state.forward_bind.lock().expect("forward bind") = "127.0.0.1".to_string();
+        state
+    }
+
+    fn agent(id: &str, transport: Transport) -> Agent {
+        Agent {
+            id: id.to_string(),
+            host: "h".into(),
+            user: "u".into(),
+            os: "linux".into(),
+            tags: Vec::new(),
+            transport,
+            last_seen: 0,
+            last_beacon: 0,
+            connected: transport == Transport::Ws,
+        }
+    }
+
+    async fn next_json(rx: &mut mpsc::UnboundedReceiver<Message>) -> Value {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("timed out waiting for an admin frame")
+                .expect("admin channel closed");
+            if let Message::Text(text) = message {
+                return serde_json::from_str(text.as_str()).expect("frame json");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_forward_starts_lists_and_stops() {
+        let state = test_state("forward");
+        state.registry.upsert_agent(agent("a1", Transport::Poll));
+        // A fake agent socket keeps the forward's attach pinned to a live
+        // connection; the test never drives any stream.
+        let (agent_tx, _agent_rx) = mpsc::channel(64);
+        state.sockets.lock().expect("sockets").insert(
+            "a1".to_string(),
+            crate::SocketEntry {
+                conn_id: 1,
+                tx: agent_tx,
+            },
+        );
+
+        // Any free port stands in for the agent-side service.
+        let target = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("target bind");
+        let target_port = target.local_addr().expect("target addr").port();
+
+        let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
+        let mut attached = None;
+
+        let start = json!({
+            "type": "admin-forward",
+            "request": 1,
+            "agent": "a1",
+            "port": target_port,
+            "listen": 0,
+        });
+        assert!(handle_request(&state, &start, &mut attached, &out).await);
+        let reply = next_json(&mut out_rx).await;
+        assert_eq!(reply["type"], "admin-forward-result");
+        let id = reply["data"]["id"].as_u64().expect("forward id");
+        let listen = reply["data"]["listen"].as_str().expect("listen");
+        let listen_port: u16 = listen
+            .rsplit_once(':')
+            .expect("host:port")
+            .1
+            .parse()
+            .expect("listen port");
+        assert!(listen_port > 0, "ephemeral listen port was not returned");
+
+        let list = json!({ "type": "admin-forwards", "request": 2 });
+        assert!(handle_request(&state, &list, &mut attached, &out).await);
+        let reply = next_json(&mut out_rx).await;
+        assert_eq!(reply["type"], "admin-forwards-result");
+        assert_eq!(
+            reply["forwards"].as_array().expect("forwards").len(),
+            1,
+            "the started forward is missing from the list"
+        );
+        assert_eq!(reply["forwards"][0]["id"].as_u64(), Some(id));
+
+        let stop = json!({ "type": "admin-forward-stop", "request": 3, "id": id });
+        assert!(handle_request(&state, &stop, &mut attached, &out).await);
+        let reply = next_json(&mut out_rx).await;
+        assert_eq!(reply["type"], "admin-forward-stop-result");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["id"].as_u64(), Some(id));
+
+        let list = json!({ "type": "admin-forwards", "request": 4 });
+        assert!(handle_request(&state, &list, &mut attached, &out).await);
+        let reply = next_json(&mut out_rx).await;
+        assert_eq!(reply["type"], "admin-forwards-result");
+        assert!(
+            reply["forwards"].as_array().expect("forwards").is_empty(),
+            "the forward survived its stop"
+        );
     }
 }

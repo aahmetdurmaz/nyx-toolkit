@@ -310,6 +310,50 @@ pub fn cleanup_iptables(firewall: &Firewall) {
     let _ = iptables(&["-X", &firewall.chain]);
 }
 
+/// The `INPUT` jump rule that sends a forwarded port into the firewall chain.
+pub fn port_jump_args(proto: Proto, port: u16, chain: &str) -> Vec<String> {
+    vec![
+        "-p".into(),
+        proto.as_str().into(),
+        "--dport".into(),
+        port.to_string(),
+        "-j".into(),
+        chain.to_string(),
+    ]
+}
+
+/// Adds an `INPUT` jump for a forwarded port. Idempotent, and a no-op unless
+/// the firewall is in `iptables` mode. The server-wide config `ports` list is
+/// left alone: this rule lives only as long as the forward does.
+pub fn open_port(firewall: &Firewall, proto: Proto, port: u16) -> Result<(), String> {
+    if firewall.mode != FirewallMode::Iptables {
+        return Ok(());
+    }
+    let jump = port_jump_args(proto, port, &firewall.chain);
+    let present = Command::new("iptables")
+        .args(["-w", "5", "-C", "INPUT"])
+        .args(&jump)
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    if present {
+        return Ok(());
+    }
+    let mut args = vec!["-I".to_string(), "INPUT".to_string()];
+    args.extend(jump);
+    iptables_owned(&args)
+}
+
+/// Removes the `INPUT` jump for a forwarded port (best effort).
+pub fn close_port(firewall: &Firewall, proto: Proto, port: u16) {
+    if firewall.mode != FirewallMode::Iptables {
+        return;
+    }
+    let mut args = vec!["-D".to_string(), "INPUT".to_string()];
+    args.extend(port_jump_args(proto, port, &firewall.chain));
+    let _ = iptables_owned(&args);
+}
+
 fn iptables(args: &[&str]) -> Result<(), String> {
     let owned: Vec<String> = args.iter().map(|value| value.to_string()).collect();
     iptables_owned(&owned)
@@ -397,5 +441,25 @@ mod tests {
             FirewallMode::Iptables
         );
         assert!(FirewallMode::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn port_jump_args_builds_the_input_rule() {
+        assert_eq!(
+            port_jump_args(Proto::Tcp, 3389, "C2_SERVER"),
+            vec!["-p", "tcp", "--dport", "3389", "-j", "C2_SERVER"]
+        );
+    }
+
+    #[test]
+    fn dynamic_port_rules_are_noops_outside_iptables() {
+        for mode in [FirewallMode::Off, FirewallMode::Native] {
+            let firewall = Firewall {
+                mode,
+                ..Firewall::default()
+            };
+            assert!(open_port(&firewall, Proto::Tcp, 3389).is_ok());
+            close_port(&firewall, Proto::Tcp, 3389); // panik yok
+        }
     }
 }

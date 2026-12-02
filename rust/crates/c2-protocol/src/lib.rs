@@ -30,6 +30,18 @@ pub mod msg {
     pub const UNINSTALL: &str = "uninstall";
     /// Operator changed the offline beacon mode.
     pub const BEACON: &str = "beacon";
+    /// Server asks the agent to open a TCP stream to the fixed forward target.
+    pub const FWD_OPEN: &str = "fwd-open";
+    /// Agent reports the target connection is up.
+    pub const FWD_OPENED: &str = "fwd-opened";
+    /// One chunk of forwarded bytes (canonical base64).
+    pub const FWD_DATA: &str = "fwd-data";
+    /// Bytes written to the far end, credited back to the sending window.
+    pub const FWD_ACK: &str = "fwd-ack";
+    /// Either side ended the stream.
+    pub const FWD_CLOSE: &str = "fwd-close";
+    /// Agent could not open or drive the target connection.
+    pub const FWD_ERROR: &str = "fwd-error";
 
     pub const ALL: &[&str] = &[
         HELLO,
@@ -53,6 +65,12 @@ pub mod msg {
         ACK,
         UNINSTALL,
         BEACON,
+        FWD_OPEN,
+        FWD_OPENED,
+        FWD_DATA,
+        FWD_ACK,
+        FWD_CLOSE,
+        FWD_ERROR,
     ];
 }
 
@@ -88,6 +106,11 @@ fn is_base64(text: &str) -> bool {
             .map(|bytes| STANDARD.encode(bytes) == text)
             .unwrap_or(false)
 }
+
+/// Largest raw payload one `fwd-data` frame may carry. The sender chunks at
+/// this size; validation rejects anything bigger so a buggy peer cannot make
+/// the receiver buffer arbitrary frames.
+pub const MAX_FWD_CHUNK: usize = 16 * 1024;
 
 /// Validates a decoded JSON message. The error strings are part of the wire
 /// contract with the Node implementation and its tests.
@@ -174,6 +197,63 @@ pub fn validate(value: &Value) -> Result<(), ValidationError> {
             }
             if !is_non_empty_str(object.get("path")) {
                 return Err(ValidationError("path-required"));
+            }
+        }
+        msg::FWD_OPEN => {
+            if !object.get("id").is_some_and(is_positive_integer) {
+                return Err(ValidationError("id-required"));
+            }
+            if !is_non_empty_str(object.get("host")) {
+                return Err(ValidationError("host-required"));
+            }
+            let port_ok = object.get("port").is_some_and(|port| {
+                is_positive_integer(port) && port.as_f64().is_some_and(|n| n <= 65535.0)
+            });
+            if !port_ok {
+                return Err(ValidationError("port-required"));
+            }
+        }
+        msg::FWD_OPENED | msg::FWD_CLOSE => {
+            if !object.get("id").is_some_and(is_positive_integer) {
+                return Err(ValidationError("id-required"));
+            }
+        }
+        msg::FWD_DATA => {
+            if !object.get("id").is_some_and(is_positive_integer) {
+                return Err(ValidationError("id-required"));
+            }
+            let Some(text) = object
+                .get("data")
+                .and_then(Value::as_str)
+                .filter(|text| is_base64(text))
+            else {
+                return Err(ValidationError("data-required"));
+            };
+            if b64_decode(text)
+                .map(|bytes| bytes.len())
+                .unwrap_or(0)
+                > MAX_FWD_CHUNK
+            {
+                return Err(ValidationError("data-too-large"));
+            }
+        }
+        msg::FWD_ACK => {
+            if !object.get("id").is_some_and(is_positive_integer) {
+                return Err(ValidationError("id-required"));
+            }
+            let count_ok = object
+                .get("n")
+                .is_some_and(|n| is_integer(n) && n.as_f64().is_some_and(|v| v >= 0.0));
+            if !count_ok {
+                return Err(ValidationError("n-required"));
+            }
+        }
+        msg::FWD_ERROR => {
+            if !object.get("id").is_some_and(is_positive_integer) {
+                return Err(ValidationError("id-required"));
+            }
+            if !is_non_empty_str(object.get("error")) {
+                return Err(ValidationError("error-required"));
             }
         }
         _ => {}
@@ -431,6 +511,83 @@ mod tests {
         assert!(is_base64(&encoded));
         assert_eq!(b64_decode(&encoded).unwrap(), b"merhaba");
         assert_eq!(b64_decode("!!"), None);
+    }
+
+    #[test]
+    fn fwd_open_requires_id_host_and_valid_port() {
+        assert_eq!(
+            validate(&json!({ "type": msg::FWD_OPEN }))
+                .unwrap_err()
+                .0,
+            "id-required"
+        );
+        assert_eq!(
+            validate(&json!({ "type": msg::FWD_OPEN, "id": 1, "port": 80 }))
+                .unwrap_err()
+                .0,
+            "host-required"
+        );
+        assert_eq!(
+            validate(&json!({ "type": msg::FWD_OPEN, "id": 1, "host": "127.0.0.1" }))
+                .unwrap_err()
+                .0,
+            "port-required"
+        );
+        assert_eq!(
+            validate(&json!({ "type": msg::FWD_OPEN, "id": 1, "host": "h", "port": 65536 }))
+                .unwrap_err()
+                .0,
+            "port-required"
+        );
+        assert!(validate(
+            &json!({ "type": msg::FWD_OPEN, "id": 1, "host": "127.0.0.1", "port": 3389 })
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn fwd_data_requires_canonical_base64() {
+        assert_eq!(
+            validate(&json!({ "type": msg::FWD_DATA, "id": 1, "data": "!!" }))
+                .unwrap_err()
+                .0,
+            "data-required"
+        );
+        assert!(validate(&json!({ "type": msg::FWD_DATA, "id": 1, "data": b64_encode(b"hi") })).is_ok());
+        // The receiver must never buffer a frame larger than one chunk.
+        let too_big = b64_encode(&vec![0u8; MAX_FWD_CHUNK + 1]);
+        assert_eq!(
+            validate(&json!({ "type": msg::FWD_DATA, "id": 1, "data": too_big }))
+                .unwrap_err()
+                .0,
+            "data-too-large"
+        );
+        let exact = b64_encode(&vec![0u8; MAX_FWD_CHUNK]);
+        assert!(validate(&json!({ "type": msg::FWD_DATA, "id": 1, "data": exact })).is_ok());
+    }
+
+    #[test]
+    fn fwd_ack_requires_non_negative_count_and_close_requires_id() {
+        assert_eq!(
+            validate(&json!({ "type": msg::FWD_ACK, "id": 1, "n": -1 }))
+                .unwrap_err()
+                .0,
+            "n-required"
+        );
+        assert!(validate(&json!({ "type": msg::FWD_ACK, "id": 1, "n": 0 })).is_ok());
+        assert_eq!(
+            validate(&json!({ "type": msg::FWD_CLOSE }))
+                .unwrap_err()
+                .0,
+            "id-required"
+        );
+        assert!(validate(&json!({ "type": msg::FWD_CLOSE, "id": 2, "reason": "eof" })).is_ok());
+        assert_eq!(
+            validate(&json!({ "type": msg::FWD_ERROR, "id": 2, "error": "" }))
+                .unwrap_err()
+                .0,
+            "error-required"
+        );
     }
 }
 

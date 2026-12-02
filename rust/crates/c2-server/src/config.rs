@@ -18,6 +18,28 @@ pub struct FileConfig {
     pub firewall: FirewallSection,
     pub mesh: MeshSection,
     pub poll: PollSection,
+    pub forward: ForwardSection,
+}
+
+/// Port forwarding. The listener's bind address is deliberately independent of
+/// `[server] bind`: the C2 channel may be pinned to one interface while
+/// forwards are opened on the outside. `[firewall]` is the security boundary.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ForwardSection {
+    /// Address forwarded listeners bind to (default: all interfaces).
+    pub bind: String,
+    /// How long a client waits for the agent's ws upgrade, in seconds.
+    pub connect_wait_secs: u64,
+}
+
+impl Default for ForwardSection {
+    fn default() -> Self {
+        Self {
+            bind: "0.0.0.0".to_string(),
+            connect_wait_secs: 20,
+        }
+    }
 }
 
 /// Poll transport pacing. The server owns the fleet's rhythm: every poll reply
@@ -263,6 +285,20 @@ mod tests {
     #[test]
     fn default_transport_is_poll() {
         assert_eq!(Server::default().default_transport, "poll");
+    }
+
+    #[test]
+    fn parses_a_forward_section() {
+        let config = FileConfig::parse(
+            "[forward]\nbind = \"127.0.0.1\"\nconnect_wait_secs = 5\n",
+        )
+        .expect("parse");
+        assert_eq!(config.forward.bind, "127.0.0.1");
+        assert_eq!(config.forward.connect_wait_secs, 5);
+
+        let defaults = FileConfig::default();
+        assert_eq!(defaults.forward.bind, "0.0.0.0");
+        assert_eq!(defaults.forward.connect_wait_secs, 20);
     }
 
     #[test]

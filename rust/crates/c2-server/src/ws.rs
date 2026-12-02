@@ -7,23 +7,44 @@ use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
 use c2_protocol::{msg, validate};
 use c2_registry::{Agent, TaskState, Transport};
-use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
-use tokio::time::{interval, sleep, MissedTickBehavior};
+use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
 use crate::{AppState, Outbound, SocketEntry};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_EVERY: Duration = Duration::from_secs(15);
 const OFFLINE_AFTER: Duration = Duration::from_secs(90);
+/// Frames the writer task may queue before a send applies backpressure.
+const OUTBOUND_QUEUE: usize = 4096;
+/// How long the writer task may take to flush the close frame.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
-    let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
+    let (sink, mut stream) = socket.split();
+    // The socket sink belongs to a dedicated writer task: the select loop only
+    // enqueues frames, so a slow agent never blocks reads, pongs or task
+    // dispatch.
+    let (tx, mut rx) = mpsc::channel::<Outbound>(OUTBOUND_QUEUE);
     let conn_id = state.next_conn_id();
+    let mut sink_for_writer = sink;
+    let mut writer = tokio::spawn(async move {
+        while let Some(out) = rx.recv().await {
+            let sent = match out {
+                Outbound::Text(text) => sink_for_writer.send(Message::Text(text.into())).await,
+                Outbound::Ping => sink_for_writer.send(Message::Ping(Bytes::new())).await,
+                Outbound::Pong(payload) => sink_for_writer.send(Message::Pong(payload.into())).await,
+                Outbound::Close => break,
+            };
+            if sent.is_err() {
+                break;
+            }
+        }
+        let _ = sink_for_writer.close().await;
+    });
 
     let mut agent_id: Option<String> = None;
     let mut hellod = false;
@@ -49,24 +70,10 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     misses = 0;
                 }
                 alive = false;
-                if sink.send(Message::Ping(Bytes::new())).await.is_err() {
-                    break;
-                }
-            }
-
-            out = rx.recv() => {
-                match out {
-                    Some(Outbound::Text(text)) => {
-                        if sink.send(Message::Text(text.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Outbound::Ping) => {
-                        if sink.send(Message::Ping(Bytes::new())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Outbound::Close) | None => break,
+                if tx.try_send(Outbound::Ping).is_err() {
+                    // The writer is behind; skip this round rather than block
+                    // the read path. The next tick retries.
+                    tracing::trace!("websocket ping skipped: writer queue full");
                 }
             }
 
@@ -74,7 +81,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 let Some(Ok(message)) = received else { break };
                 match message {
                     Message::Ping(payload) => {
-                        let _ = sink.send(Message::Pong(payload)).await;
+                        let _ = tx.try_send(Outbound::Pong(payload.to_vec()));
                     }
                     Message::Pong(_) => {
                         alive = true;
@@ -166,11 +173,9 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                 if state.pty_attached(&id) {
                                     // Someone is already watching this agent's
                                     // terminal: warm the shell up right away.
-                                    let _ = sink
-                                        .send(Message::Text(
-                                            json!({ "type": msg::PTY_OPEN }).to_string().into(),
-                                        ))
-                                        .await;
+                                    let _ = tx.try_send(Outbound::Text(
+                                        json!({ "type": msg::PTY_OPEN }).to_string(),
+                                    ));
                                 }
                                 agent_id = Some(id.clone());
                                 hellod = true;
@@ -179,7 +184,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                 // poll is a leftover socket (crashed server,
                                 // finished attach): send it back.
                                 crate::attach::reconcile(&state, &id);
-                                drain(&state, &id, &mut sink).await;
+                                drain(&state, &id, &tx).await;
                             }
                             Some(msg::DONE) => {
                                 let Some(id) = &agent_id else { continue };
@@ -224,6 +229,12 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                     state.ack_message(id, &value);
                                 }
                             }
+                            Some(msg::FWD_OPENED) | Some(msg::FWD_DATA) | Some(msg::FWD_ACK)
+                            | Some(msg::FWD_CLOSE) | Some(msg::FWD_ERROR) => {
+                                if let Some(id) = &agent_id {
+                                    crate::port_forward::route_frame(&state, id, &value);
+                                }
+                            }
                             Some(msg::MSG) | Some(msg::RECONFIGURE) | Some(msg::DOWNLOAD) => {}
                             Some(msg::PONG) => {
                                 alive = true;
@@ -243,12 +254,12 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 match work {
                     Ok(id) => {
                         if agent_id.as_deref() == Some(id.as_str()) {
-                            drain(&state, &id, &mut sink).await;
+                            drain(&state, &id, &tx).await;
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
                         if let Some(id) = agent_id.clone() {
-                            drain(&state, &id, &mut sink).await;
+                            drain(&state, &id, &tx).await;
                         }
                     }
                     Err(RecvError::Closed) => {}
@@ -268,33 +279,42 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             drop(sockets);
             state.registry.set_connected(&id, false);
             state.registry.expire_agent_tasks(&id);
+            // Every stream this agent carried is dead; the forward listeners
+            // stay bound for its next connection.
+            crate::port_forward::agent_gone(&state, &id);
         }
     }
-    let _ = sink.send(Message::Close(None)).await;
+    // Ask the writer to flush and close; a wedged sink is aborted rather than
+    // leaking the task.
+    let _ = tx.send(Outbound::Close).await;
+    if timeout(CLOSE_TIMEOUT, &mut writer).await.is_err() {
+        tracing::debug!("websocket writer did not drain before the close timeout");
+        writer.abort();
+    }
 }
 
-async fn drain(state: &AppState, agent_id: &str, sink: &mut SplitSink<WebSocket, Message>) {
+async fn drain(state: &AppState, agent_id: &str, tx: &mpsc::Sender<Outbound>) {
     while let Some(task) = state.registry.take(agent_id) {
         tracing::debug!(agent = %agent_id, task = task.id, cmd = %task.cmd, "task sent");
         let frame = json!({ "type": msg::TASK, "id": task.id, "cmd": task.cmd }).to_string();
-        if sink.send(Message::Text(frame.into())).await.is_err() {
+        if tx.send(Outbound::Text(frame)).await.is_err() {
             return;
         }
     }
     for frame in state.registry.take_control(agent_id) {
-        if sink.send(Message::Text(frame.into())).await.is_err() {
+        if tx.send(Outbound::Text(frame)).await.is_err() {
             return;
         }
     }
     for frame in state.message_frames(agent_id, 16) {
-        if sink.send(Message::Text(frame.into())).await.is_err() {
+        if tx.send(Outbound::Text(frame)).await.is_err() {
             return;
         }
     }
     for data in state.registry.take_pty_in(agent_id) {
         tracing::debug!(agent = %agent_id, "flushing queued pty input");
         let frame = json!({ "type": msg::PTY_IN, "data": data }).to_string();
-        if sink.send(Message::Text(frame.into())).await.is_err() {
+        if tx.send(Outbound::Text(frame)).await.is_err() {
             return;
         }
     }

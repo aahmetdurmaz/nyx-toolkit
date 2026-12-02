@@ -14,6 +14,7 @@ pub mod logging;
 pub mod mail;
 pub mod mesh;
 pub mod pollplan;
+pub mod port_forward;
 pub mod provision;
 pub mod run;
 pub mod stage;
@@ -46,12 +47,16 @@ pub const MAX_RESULT_BODY: usize = 16 * 1024 * 1024;
 pub enum Outbound {
     Text(String),
     Ping,
+    /// Echo of an agent's ping payload, written by the socket writer task.
+    Pong(Vec<u8>),
     Close,
 }
 
 pub struct SocketEntry {
     pub conn_id: u64,
-    pub tx: mpsc::UnboundedSender<Outbound>,
+    /// Bounded so a slow agent socket applies backpressure instead of growing
+    /// the server's memory. A dedicated writer task owns the websocket sink.
+    pub tx: mpsc::Sender<Outbound>,
 }
 
 /// One admin connection that may be attached to an agent's PTY. Output is
@@ -115,6 +120,17 @@ pub struct AppState {
     pub http_port: AtomicU16,
     /// Live websocket attaches (poll agent -> ephemeral ws).
     pub attaches: Mutex<HashMap<String, attach::Entry>>,
+    /// Live port forwards, keyed by forward id.
+    pub forwards: Mutex<HashMap<u64, port_forward::ForwardEntry>>,
+    /// Live forwarded streams, keyed by stream id.
+    pub streams: Mutex<HashMap<u64, port_forward::StreamEntry>>,
+    /// Global id counter for forwards and forwarded streams (separate
+    /// namespaces, so the ids never collide in a frame).
+    pub next_stream: AtomicU64,
+    /// Bind address for forwarded listeners (set once at startup).
+    pub forward_bind: Mutex<String>,
+    /// How long a client waits for the agent's ws upgrade (set at startup).
+    pub forward_wait_secs: AtomicU64,
     /// Agents whose uninstall frame is queued: purge as soon as a poll
     /// collects it, since the identity must stay valid until then.
     pub uninstalling: Mutex<HashSet<String>>,
@@ -196,6 +212,11 @@ impl AppState {
             poll_window: Mutex::new((0, 0)),
             http_port: AtomicU16::new(0),
             attaches: Mutex::new(HashMap::new()),
+            forwards: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+            next_stream: AtomicU64::new(0),
+            forward_bind: Mutex::new("0.0.0.0".to_string()),
+            forward_wait_secs: AtomicU64::new(20),
             uninstalling: Mutex::new(HashSet::new()),
         }
     }
@@ -203,7 +224,12 @@ impl AppState {
     pub fn send_to_agent(&self, agent_id: &str, payload: &Value) -> bool {
         let sockets = self.sockets.lock().expect("sockets mutex");
         match sockets.get(agent_id) {
-            Some(entry) => entry.tx.send(Outbound::Text(payload.to_string())).is_ok(),
+            // A full queue reports failure so a forward stream can close
+            // instead of stalling or growing without bound.
+            Some(entry) => entry
+                .tx
+                .try_send(Outbound::Text(payload.to_string()))
+                .is_ok(),
             None => false,
         }
     }
@@ -877,5 +903,44 @@ mod tests {
         assert!(!check_bearer(Some("Bearer secret"), "other"));
         assert!(!check_bearer(None, "secret"));
         assert!(!check_bearer(Some("Bearer "), ""));
+    }
+
+    #[test]
+    fn send_to_agent_reports_a_full_queue() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("c2-lib-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let state = AppState::with_downloads(
+            "fleet".to_string(),
+            Arc::new(admin_auth::AuthorizedKeys::empty()),
+            dir.join("downloads"),
+            dir.join("c2.db"),
+            StorePaths {
+                sessions: dir.join("sessions.redb"),
+                identities: dir.join("identities.redb"),
+                noise_key: dir.join("server.key"),
+            },
+            "test",
+        );
+
+        // One slot, one queued frame: the next send must report the queue as
+        // full instead of silently dropping the frame.
+        let (tx, mut rx) = mpsc::channel(1);
+        state.sockets.lock().expect("sockets").insert(
+            "a1".to_string(),
+            SocketEntry {
+                conn_id: 1,
+                tx,
+            },
+        );
+        assert!(state.send_to_agent("a1", &json!({ "type": "probe" })));
+        assert!(
+            !state.send_to_agent("a1", &json!({ "type": "probe" })),
+            "a full queue was reported as sent"
+        );
+        assert!(rx.try_recv().is_ok());
     }
 }

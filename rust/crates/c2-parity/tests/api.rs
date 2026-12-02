@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -406,4 +406,154 @@ fn rest_api_drives_an_agent_end_to_end() {
         failed.len()
     );
     assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+fn json_body(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap_or_else(|error| panic!("bad json {body:?}: {error}"))
+}
+
+#[test]
+fn forward_endpoints_round_trip() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("c2-api-fwd-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&dir).expect("tmp");
+
+    let mut rng = rand_core::OsRng;
+    let private = PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("keygen");
+    let keys_path = dir.join("authorized_keys");
+    fs::write(&keys_path, private.public_key().to_openssh().expect("pub")).expect("write keys");
+
+    let mut server = Proc::spawn({
+        let mut command = Command::new(rust_bin("c2-server"));
+        command.args([
+            "--port",
+            "0",
+            "--token",
+            "api-token",
+            "--enroll-token",
+            "api-enroll",
+            "--admin-keys",
+            keys_path.to_str().expect("utf8"),
+            "--downloads-dir",
+            dir.join("downloads").to_str().expect("utf8"),
+            "--db",
+            dir.join("c2.db").to_str().expect("utf8"),
+            "--log-file",
+            dir.join("c2-server.log").to_str().expect("utf8"),
+            "--dns-port",
+            "0",
+            "--beacon-port",
+            "0",
+            "--gateway-port",
+            "0",
+            "--ui-token",
+            "uisecret",
+        ]);
+        command
+    });
+
+    let (gateway_port, ui_port, pubkey) = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = server.text();
+            if let (Some(gateway), Some(ui), Some(key)) = (
+                port_after(&text, "gateway listening on "),
+                port_after(&text, "ui listening on "),
+                noise_pubkey(&text),
+            ) {
+                break (gateway, ui, key);
+            }
+            assert!(Instant::now() < deadline, "server did not start: {text:?}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+
+    let state_path = dir.join("agent.state");
+    let mut agent = Proc::spawn({
+        let mut command = Command::new(rust_bin("c2-agent"));
+        command.args([
+            "--gateway",
+            &format!("127.0.0.1:{gateway_port}"),
+            "--token",
+            "api-token",
+            "--enroll",
+            "api-enroll",
+            "--server-pubkey",
+            &pubkey,
+            "--key",
+            dir.join("agent.key").to_str().expect("utf8"),
+            "--state",
+            state_path.to_str().expect("utf8"),
+            "--id",
+            "a1",
+        ]);
+        command
+    });
+
+    let listed = wait_for(Duration::from_secs(20), || {
+        let (status, body) = http(ui_port, "GET", "/api/agents", Some("uisecret"), None);
+        status == 200 && body.contains("\"a1\"")
+    });
+    assert!(listed, "agent a1 never registered");
+
+    // A bound-but-idle socket stands in for the agent-side service.
+    let target = TcpListener::bind(("127.0.0.1", 0)).expect("target bind");
+    let target_port = target.local_addr().expect("target addr").port();
+
+    let payload = format!("{{\"agent\":\"a1\",\"port\":{target_port},\"listen\":0}}");
+    let (status, body) = http(
+        ui_port,
+        "POST",
+        "/api/forwards",
+        Some("uisecret"),
+        Some(&payload),
+    );
+    assert_eq!(status, 200, "POST /api/forwards failed: {body}");
+    let created = json_body(&body);
+    let id = created["id"].as_u64().expect("forward id");
+    assert_eq!(created["agent"], "a1");
+    assert_eq!(created["target"], format!("127.0.0.1:{target_port}"));
+    let listen_port: u16 = created["listen"]
+        .as_str()
+        .expect("listen")
+        .rsplit_once(':')
+        .expect("host:port")
+        .1
+        .parse()
+        .expect("listen port");
+    assert!(listen_port > 0, "ephemeral listen port was not returned");
+
+    let (status, body) = http(ui_port, "GET", "/api/forwards", Some("uisecret"), None);
+    assert_eq!(status, 200, "GET /api/forwards failed: {body}");
+    let listed = json_body(&body);
+    let rows = listed["forwards"].as_array().expect("forwards array");
+    assert_eq!(rows.len(), 1, "the started forward is missing from the list");
+    assert_eq!(rows[0]["id"].as_u64(), Some(id));
+
+    let (status, body) = http(
+        ui_port,
+        "DELETE",
+        &format!("/api/forwards/{id}"),
+        Some("uisecret"),
+        None,
+    );
+    assert_eq!(status, 200, "DELETE /api/forwards/{id} failed: {body}");
+    let stopped = json_body(&body);
+    assert_eq!(stopped["ok"], true);
+    assert_eq!(stopped["id"].as_u64(), Some(id));
+
+    let (status, body) = http(ui_port, "GET", "/api/forwards", Some("uisecret"), None);
+    assert_eq!(status, 200, "GET /api/forwards failed: {body}");
+    let listed = json_body(&body);
+    assert!(
+        listed["forwards"].as_array().expect("forwards array").is_empty(),
+        "the forward survived its stop"
+    );
+
+    agent.kill();
+    server.kill();
+    let _ = fs::remove_dir_all(&dir);
 }

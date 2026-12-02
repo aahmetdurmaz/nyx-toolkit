@@ -540,6 +540,10 @@ function startPty(term, fit, agent, button, badge) {
         <svg viewBox="0 0 24 24"><path d="M12 4v10m0 0 3.5-3.5M12 14l-3.5-3.5"/><path d="M5 17v2h14v-2"/></svg>
         <span>Transfers</span><span class="count" id="nav-downloads"></span>
       </a>
+      <a href="#/forwards" data-view="forwards">
+        <svg viewBox="0 0 24 24"><path d="M4 8h11m0 0-3-3m3 3-3 3"/><path d="M20 16H9m0 0 3-3m-3 3 3 3"/></svg>
+        <span>Forwards</span><span class="count" id="nav-forwards"></span>
+      </a>
       <div class="nav-label">Control</div>
       <a href="#/provisioning" data-view="provisioning">
         <svg viewBox="0 0 24 24"><path d="M6 4h12M12 4v6m0 0-3 3m3-3 3 3M6 20h12M9 20l3-6 3 6"/></svg>
@@ -660,6 +664,25 @@ function startPty(term, fit, agent, button, badge) {
         </div>
       </section>
 
+      <section class="view" id="view-forwards">
+        <div class="view-head">
+          <h1>Forwards</h1>
+          <div class="meta" id="forwards-meta">—</div>
+          <div class="actions">
+            <button class="btn primary" id="forwards-refresh">Refresh</button>
+          </div>
+        </div>
+        <div class="tile">
+          <table id="forwards-table">
+            <thead><tr>
+              <th class="right">ID</th><th>Agent</th><th>Listen</th><th>Target</th><th class="right">Streams</th><th>State</th><th class="right">Actions</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+          <div class="empty" id="forwards-empty" style="display:none">No forwards. Open an agent and add a forward port.</div>
+        </div>
+      </section>
+
       <section class="view" id="view-provisioning">
         <div class="view-head">
           <h1>Provisioning</h1>
@@ -775,6 +798,8 @@ const state = {
   agents: [],
   topics: [],
   downloads: [],
+  forwards: [],
+  forwardChanges: {},
   provisioning: [],
   sessions: [],
   mesh: { node: null, agents: [], peers: [] },
@@ -897,7 +922,7 @@ $("logout").onclick = () => {
 };
 
 /* ---------- routing ---------- */
-const VIEW_TITLES = { agents: "Agents", mesh: "Mesh", topics: "Topics", downloads: "Transfers", provisioning: "Provisioning", settings: "Settings" };
+const VIEW_TITLES = { agents: "Agents", mesh: "Mesh", topics: "Topics", downloads: "Transfers", forwards: "Forwards", provisioning: "Provisioning", settings: "Settings" };
 
 function route() {
   const hash = location.hash.replace("#/", "");
@@ -927,10 +952,11 @@ $("search").addEventListener("input", (event) => {
 /* ---------- data ---------- */
 async function refreshAll() {
   try {
-    const [agents, topics, downloads, provisioning, sessions, health] = await Promise.all([
+    const [agents, topics, downloads, forwards, provisioning, sessions, health] = await Promise.all([
       api("/api/agents"),
       api("/api/topics"),
       api("/api/downloads"),
+      api("/api/forwards"),
       api("/api/provisioning"),
       api("/api/sessions"),
       api("/api/health"),
@@ -938,6 +964,7 @@ async function refreshAll() {
     state.agents = agents.agents || [];
     state.topics = topics.topics || [];
     state.downloads = downloads.downloads || [];
+    state.forwards = forwards.forwards || [];
     state.provisioning = provisioning.agents || [];
     state.sessions = sessions.sessions || [];
     const mesh = await api("/api/mesh").catch(() => null);
@@ -947,6 +974,7 @@ async function refreshAll() {
     $("nav-agents").textContent = state.agents.length;
     $("nav-topics").textContent = state.topics.length;
     $("nav-downloads").textContent = state.downloads.length;
+    $("nav-forwards").textContent = state.forwards.length;
     $("settings-health").textContent = "ok";
     $("settings-agents").textContent = String(health.agents === undefined ? state.agents.length : health.agents);
     $("settings-downloads").textContent = String(health.downloads === undefined ? state.downloads.length : health.downloads);
@@ -954,6 +982,7 @@ async function refreshAll() {
     renderAgents();
     renderTopics();
     renderDownloads();
+    renderForwards();
     renderProvisioning();
     renderSessions();
   } catch (error) {
@@ -966,6 +995,7 @@ function refreshCurrent() {
   else if (state.view === "mesh") refreshMesh();
   else if (state.view === "topics") refreshTopics();
   else if (state.view === "downloads") refreshDownloads();
+  else if (state.view === "forwards") refreshForwards();
   else if (state.view === "provisioning") refreshProvisioning();
 }
 
@@ -991,6 +1021,14 @@ async function refreshDownloads() {
     state.downloads = downloads.downloads || [];
     $("nav-downloads").textContent = state.downloads.length;
     renderDownloads();
+  } catch (error) { /* noop */ }
+}
+async function refreshForwards() {
+  try {
+    const forwards = await api("/api/forwards");
+    state.forwards = forwards.forwards || [];
+    $("nav-forwards").textContent = state.forwards.length;
+    renderForwards();
   } catch (error) { /* noop */ }
 }
 async function refreshProvisioning() {
@@ -1130,6 +1168,36 @@ async function openAgent(agent) {
 
   body.appendChild(el("div", { class: "section-label", text: "Offline beacon" }));
   body.appendChild(beaconEditor(agent));
+
+  body.appendChild(el("div", { class: "section-label", text: "Forward port" }));
+  const fwdPort = el("input", { class: "input", id: "fwd-port", type: "number", min: "1", max: "65535", placeholder: "target port, e.g. 3389" });
+  const fwdListen = el("input", { class: "input", type: "number", min: "0", max: "65535", placeholder: "listen port (optional)" });
+  const fwdRow = el("div", { class: "field-row" });
+  fwdRow.append(
+    el("div", { class: "field" }, [el("label", { text: "Target port" }), fwdPort]),
+    el("div", { class: "field" }, [el("label", { text: "Listen port" }), fwdListen])
+  );
+  body.appendChild(fwdRow);
+  body.appendChild(el("button", {
+    class: "btn", text: "Forward", onclick: async () => {
+      const port = Number(fwdPort.value);
+      if (!port || port < 1 || port > 65535) { toast("Target port is required"); return; }
+      const transport = String(agent.transport || "");
+      if (["dns", "mail"].some((kind) => transport.startsWith(kind))) {
+        if (!confirm("Bu agent şu an " + transport + " kullanıyor. Forward süresince WebSocket'e geçecek ve forward kapanınca geri dönecek. Devam?")) return;
+      }
+      const request = { agent: agent.id, port };
+      if (fwdListen.value) request.listen = Number(fwdListen.value);
+      try {
+        const result = await api("/api/forwards", { method: "POST", body: JSON.stringify(request) });
+        if (result.transportChange) state.forwardChanges[result.id] = result.transportChange;
+        if (result.warning) toast(result.warning, "warn");
+        else toast("forward " + result.id + " on " + result.listen, "ok");
+        refreshForwards();
+      } catch (error) { toast("Forward failed: " + error.message, "err"); }
+    },
+  }));
+  body.appendChild(el("p", { class: "muted", text: "The server listens on its own interface; the agent dials 127.0.0.1:<target port>." }));
 
   body.appendChild(el("div", { class: "section-label", text: "Terminal" }));
   const terminalMount = el("div");
@@ -1722,6 +1790,50 @@ async function openTopic(topic) {
 }
 
 $("topics-publish").onclick = () => openTopic("broadcast");
+
+/* ---------- forwards ---------- */
+function forwardStatePill(name) {
+  return el("span", { class: "pill " + (name === "ready" ? "ok" : "warn"), text: name || "waiting" });
+}
+
+function renderForwards() {
+  const body = $("forwards-table").querySelector("tbody");
+  body.replaceChildren();
+  const items = state.forwards.slice().reverse();
+  for (const item of items) {
+    const row = el("tr");
+    cell(row, String(item.id), { class: "cell-id right" });
+    cell(row, item.agent);
+    cell(row, item.listen, { class: "mono" });
+    cell(row, item.target, { class: "mono" });
+    cell(row, String(item.streams || 0), { class: "right nu" });
+    const stateCell = el("td");
+    stateCell.appendChild(forwardStatePill(item.state));
+    const change = item.transportChange || state.forwardChanges[item.id];
+    if (change && change.from && change.to) {
+      stateCell.appendChild(el("span", { class: "tag", text: "fwd · " + change.to, style: "margin-left:6px" }));
+    }
+    row.appendChild(stateCell);
+    const actions = el("td", { class: "row-actions" });
+    actions.appendChild(el("button", {
+      class: "btn danger", text: "Stop",
+      onclick: async () => {
+        try {
+          await api("/api/forwards/" + encodeURIComponent(item.id), { method: "DELETE" });
+          delete state.forwardChanges[item.id];
+          toast("forward " + item.id + " stopped", "ok");
+          await refreshForwards();
+        } catch (error) { toast("Stop failed: " + error.message, "err"); }
+      },
+    }));
+    row.appendChild(actions);
+    body.appendChild(row);
+  }
+  $("forwards-meta").textContent = state.forwards.length + " forwards";
+  $("forwards-empty").style.display = state.forwards.length ? "none" : "block";
+}
+
+$("forwards-refresh").onclick = () => refreshForwards();
 
 /* ---------- downloads ---------- */
 function downloadStatePill(name) {

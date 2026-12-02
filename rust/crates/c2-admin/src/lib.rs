@@ -69,6 +69,14 @@ pub enum Parsed {
     },
     Downloads,
     DownloadStatus(u64),
+    Forward {
+        target: String,
+        port: u16,
+        listen: Option<u16>,
+        target_addr: Option<String>,
+    },
+    Forwards,
+    ForwardStop(u64),
     Clear,
     Provision {
         target: String,
@@ -177,6 +185,34 @@ pub fn parse_command(line: &str) -> Parsed {
         "download-status" if rest.len() == 1 => {
             Parsed::DownloadStatus(rest[0].parse().unwrap_or(0))
         }
+        "forward" if rest.len() >= 2 => {
+            let Ok(port) = rest[1].parse::<u16>() else {
+                return Parsed::Unknown(trimmed.to_string());
+            };
+            let mut listen = None;
+            let mut target_addr = None;
+            for item in &rest[2..] {
+                if let Some(value) = item.strip_prefix("listen=") {
+                    let Ok(parsed) = value.parse::<u16>() else {
+                        return Parsed::Unknown(trimmed.to_string());
+                    };
+                    listen = Some(parsed);
+                } else if let Some(value) = item.strip_prefix("target=") {
+                    target_addr = Some(value.to_string());
+                }
+            }
+            Parsed::Forward {
+                target: rest[0].clone(),
+                port,
+                listen,
+                target_addr,
+            }
+        }
+        "forwards" => Parsed::Forwards,
+        "forward-stop" if rest.len() == 1 => match rest[0].parse::<u64>() {
+            Ok(id) if id > 0 => Parsed::ForwardStop(id),
+            _ => Parsed::Unknown(trimmed.to_string()),
+        },
         "provision" if rest.len() >= 2 => Parsed::Provision {
             target: rest[0].clone(),
             transport: rest[1..]
@@ -261,7 +297,7 @@ fn leave_session_screen(is_tty: bool) {
 
 /// Lines starting with these are operator commands even while attached in
 /// line mode; everything else is a command for the agent.
-const ADMIN_COMMANDS: [&str; 20] = [
+const ADMIN_COMMANDS: [&str; 23] = [
     "list",
     "use",
     "run",
@@ -271,6 +307,9 @@ const ADMIN_COMMANDS: [&str; 20] = [
     "download",
     "downloads",
     "download-status",
+    "forward",
+    "forwards",
+    "forward-stop",
     "provision",
     "provisioning",
     "enroll",
@@ -403,6 +442,26 @@ fn print_rows(rows: &[Value]) {
             .take(120)
             .collect();
         write_out(format!("  {agent}  {state}  exit={code}  {first_line}\n").as_bytes());
+    }
+}
+
+fn print_forwards(forwards: &[Value]) {
+    if forwards.is_empty() {
+        write_out(b"no forwards\n");
+        return;
+    }
+    write_out(b"id  agent               listen                    target                    streams  state\n");
+    for row in forwards {
+        let id = row.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let agent = row.get("agent").and_then(Value::as_str).unwrap_or("");
+        let listen = row.get("listen").and_then(Value::as_str).unwrap_or("");
+        let target = row.get("target").and_then(Value::as_str).unwrap_or("");
+        let streams = row.get("streams").and_then(Value::as_u64).unwrap_or(0);
+        let state = row.get("state").and_then(Value::as_str).unwrap_or("");
+        write_out(
+            format!("{id:<3} {agent:<19} {listen:<25} {target:<25} {streams:>7}  {state}\n")
+                .as_bytes(),
+        );
     }
 }
 
@@ -570,6 +629,7 @@ fn show_help() {
         b"commands: list | use <n> | run <n> \"<cmd>\" | all \"<cmd>\" | tag <tag> \"<cmd>\" | batch <id>\n\
           download <n> <path> [chunk=4096 interval=100 window=0 level=19 block=262144 delay=200]\n\
           downloads | download-status <id>\n\
+          forward <n|id> <port> [listen=<port>] [target=<host:port>] | forwards | forward-stop <id>\n\
           provision <n|id|all> <ws|poll|dns|mail-imap|mail-pop> | provisioning | config <n|id>
           enroll [ttl_secs] [uses] | sessions | revoke <n|id> | uninstall <n|id>\n\
           pub <topic> <cmd|json> | topics | history <topic> [n] | sub <n|id> <topic> | unsub <n|id> <topic> | subs <n|id>\n\
@@ -838,6 +898,13 @@ async fn run_once(args: &AdminArgs, command: &[String]) -> i32 {
     match await_reply(&mut stream, request, expected).await {
         Ok(value) => {
             let mut envelope = payload(value);
+            if matches!(parsed, Parsed::Forward { .. }) {
+                // `admin-forward-result` carries the new record under "data";
+                // the one-shot envelope already owns the outer "data" key.
+                if let Some(inner) = envelope.get("data").cloned() {
+                    envelope = inner;
+                }
+            }
             if args.wait {
                 let deadline =
                     tokio::time::Instant::now() + Duration::from_secs(args.timeout.max(1));
@@ -911,6 +978,7 @@ fn needs_agents(parsed: &Parsed) -> bool {
         parsed,
         Parsed::Run { .. }
             | Parsed::Download { .. }
+            | Parsed::Forward { .. }
             | Parsed::Config(_)
             | Parsed::Revoke(_)
             | Parsed::Uninstall(_)
@@ -985,6 +1053,33 @@ fn frame_for(
         Parsed::DownloadStatus(id) => (
             json!({ "type": "admin-download-status", "id": id, "request": request }),
             "admin-download-status-result",
+        ),
+        Parsed::Forward {
+            target,
+            port,
+            listen,
+            target_addr,
+        } => {
+            let mut frame = json!({
+                "type": "admin-forward",
+                "agent": resolve_target(agents, target)?,
+                "port": port,
+                "request": request,
+            });
+            frame["listen"] = listen.map(Value::from).unwrap_or(Value::Null);
+            frame["target"] = target_addr
+                .as_deref()
+                .map(Value::from)
+                .unwrap_or(Value::Null);
+            (frame, "admin-forward-result")
+        }
+        Parsed::Forwards => (
+            json!({ "type": "admin-forwards", "request": request }),
+            "admin-forwards-result",
+        ),
+        Parsed::ForwardStop(id) => (
+            json!({ "type": "admin-forward-stop", "id": id, "request": request }),
+            "admin-forward-stop-result",
         ),
         Parsed::Provisioning => (
             json!({ "type": "admin-provisioning", "request": request }),
@@ -1200,6 +1295,9 @@ fn summarize(parsed: &Parsed) -> &'static str {
         Parsed::Download { .. } => "download",
         Parsed::Downloads => "downloads",
         Parsed::DownloadStatus(_) => "download-status",
+        Parsed::Forward { .. } => "forward",
+        Parsed::Forwards => "forwards",
+        Parsed::ForwardStop(_) => "forward-stop",
         Parsed::Clear => "clear",
         Parsed::Provision { .. } => "provision",
         Parsed::Provisioning => "provisioning",
@@ -1748,6 +1846,34 @@ pub async fn run(args: AdminArgs) {
                         print_downloads(&item.into_iter().collect::<Vec<Value>>());
                         prompt(is_tty);
                     }
+                    Some("admin-forward-result") => {
+                        let data = value.get("data").cloned().unwrap_or(Value::Null);
+                        let id = data.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        let agent = data.get("agent").and_then(Value::as_str).unwrap_or("");
+                        let listen = data.get("listen").and_then(Value::as_str).unwrap_or("");
+                        let target = data.get("target").and_then(Value::as_str).unwrap_or("");
+                        write_out(
+                            format!("forward {id} -> {agent}: {listen} => {target}\n").as_bytes(),
+                        );
+                        if let Some(warning) = data.get("warning").and_then(Value::as_str) {
+                            write_out(format!("warning: {warning}\n").as_bytes());
+                        }
+                        prompt(is_tty);
+                    }
+                    Some("admin-forwards-result") => {
+                        let forwards = value
+                            .get("forwards")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        print_forwards(&forwards);
+                        prompt(is_tty);
+                    }
+                    Some("admin-forward-stop-result") => {
+                        let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        write_out(format!("forward {id} stopped\n").as_bytes());
+                        prompt(is_tty);
+                    }
                     Some("admin-error") => {
                         let error = value.get("error").and_then(Value::as_str).unwrap_or("error");
                         write_out(format!("error: {error}\n").as_bytes());
@@ -2110,6 +2236,42 @@ async fn handle_line(
             )
             .await;
         }
+        Parsed::Forward {
+            target,
+            port,
+            listen,
+            target_addr,
+        } => match resolve_agent(agents, &target) {
+            Some(agent) => {
+                let mut frame = json!({
+                    "type": "admin-forward",
+                    "agent": agent.id,
+                    "port": port,
+                    "request": request,
+                });
+                frame["listen"] = listen.map(Value::from).unwrap_or(Value::Null);
+                frame["target"] = target_addr
+                    .as_deref()
+                    .map(Value::from)
+                    .unwrap_or(Value::Null);
+                let _ = send_frame(sink, frame).await;
+            }
+            None => write_out(format!("no such agent: {target}\n").as_bytes()),
+        },
+        Parsed::Forwards => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-forwards", "request": request }),
+            )
+            .await;
+        }
+        Parsed::ForwardStop(id) => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-forward-stop", "id": id, "request": request }),
+            )
+            .await;
+        }
         Parsed::Directive { name, args } => match name.as_str() {
             "exit" | "quit" => return true,
             "help" => show_help(),
@@ -2192,5 +2354,38 @@ mod tests {
     #[test]
     fn prints_and_strips_sequences() {
         assert_eq!(strip_win32_input_mode(b"a\x1b[?9001hb"), b"ab".to_vec());
+    }
+
+    #[test]
+    fn parses_forward_commands() {
+        assert_eq!(
+            parse_command("forward a1 3389"),
+            Parsed::Forward {
+                target: "a1".into(),
+                port: 3389,
+                listen: None,
+                target_addr: None,
+            }
+        );
+        assert_eq!(
+            parse_command("forward a1 3389 listen=13389 target=10.0.0.5:3389"),
+            Parsed::Forward {
+                target: "a1".into(),
+                port: 3389,
+                listen: Some(13389),
+                target_addr: Some("10.0.0.5:3389".into()),
+            }
+        );
+        assert_eq!(parse_command("forwards"), Parsed::Forwards);
+        assert_eq!(parse_command("forward-stop 3"), Parsed::ForwardStop(3));
+        assert_eq!(parse_command("forward"), Parsed::Unknown("forward".into()));
+        assert_eq!(
+            parse_command("forward a1 3389 listen=abc"),
+            Parsed::Unknown("forward a1 3389 listen=abc".into())
+        );
+        assert_eq!(
+            parse_command("forward-stop 0"),
+            Parsed::Unknown("forward-stop 0".into())
+        );
     }
 }

@@ -154,6 +154,9 @@ pub struct ServeArgs {
     /// iptables chain name.
     #[arg(long)]
     firewall_chain: Option<String>,
+    /// Where forwarded ports listen (default: 0.0.0.0).
+    #[arg(long = "forward-bind")]
+    forward_bind: Option<String>,
 }
 
 struct Settings {
@@ -193,6 +196,10 @@ struct Settings {
     firewall: Firewall,
     /// Ports listed in the config file (empty = every listener).
     firewall_ports: Vec<u16>,
+    /// Bind address for forwarded ports.
+    forward_bind: String,
+    /// Client wait for the agent's ws upgrade, seconds.
+    forward_wait_secs: u64,
     mail: MailArgs,
 }
 
@@ -420,6 +427,11 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
         ui_allow,
         firewall,
         firewall_ports: file.firewall.ports.clone(),
+        forward_bind: args
+            .forward_bind
+            .clone()
+            .unwrap_or_else(|| file.forward.bind.clone()),
+        forward_wait_secs: file.forward.connect_wait_secs,
         mail: MailArgs {
             smtp: args.mail_smtp.clone().or_else(|| file.mail.smtp.clone()),
             read: args.mail_read.clone().or_else(|| file.mail.read.clone()),
@@ -515,6 +527,12 @@ pub async fn run(args: ServeArgs) {
     state
         .registry
         .set_offline_after(settings.poll.offline_after_ms());
+    // Forwarded ports do not exist yet; the bind address and the client's wait
+    // budget are fixed for the process.
+    *state.forward_bind.lock().expect("forward bind") = settings.forward_bind.clone();
+    state
+        .forward_wait_secs
+        .store(settings.forward_wait_secs, std::sync::atomic::Ordering::Relaxed);
     // Expire live attaches that went quiet; sweep is cheap and only touches
     // the in-memory table.
     tokio::spawn({
@@ -880,7 +898,7 @@ pub async fn run(args: ServeArgs) {
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let router = app(state);
+    let router = app(state.clone());
     let server = tokio::spawn(async move {
         let _ = axum::serve(
             listener,
@@ -925,6 +943,9 @@ pub async fn run(args: ServeArgs) {
     // Live websocket agents and long-poll waiters would keep graceful
     // shutdown open; give it a moment, then leave.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server).await;
+    // Forward listeners first, so their INPUT rules are gone before the chain
+    // they jump into is flushed.
+    crate::port_forward::stop_all(&state);
     access::cleanup_iptables(&firewall);
     println!("stopped");
     std::process::exit(0);

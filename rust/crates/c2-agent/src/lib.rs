@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +22,7 @@ pub mod logging;
 pub mod machine;
 pub mod mail_client;
 pub mod outbox;
+pub mod port_forward;
 pub mod rotation;
 pub mod selfdestruct;
 pub mod session;
@@ -97,6 +98,10 @@ pub(crate) enum Event {
     Resize { cols: u16, rows: u16 },
     PtyClose,
     PtyOpen,
+    FwdOpen { id: u64, host: String, port: u16 },
+    FwdData { id: u64, data: Vec<u8> },
+    FwdAck { id: u64, n: u64 },
+    FwdClose { id: u64 },
     Control(Value),
     Reconfigure(Value),
     Message(Value),
@@ -131,6 +136,8 @@ pub(crate) struct Runtime {
     current_node: Mutex<String>,
     /// Mesh credential, so any node can re-admit this agent.
     mesh_credential: Mutex<Option<Value>>,
+    /// Live TCP forward streams, keyed by the server's stream id.
+    forwards: tokio::sync::Mutex<HashMap<u64, port_forward::ForwardStream>>,
 }
 
 /// One mesh node the agent may send frames to in parallel.
@@ -290,6 +297,42 @@ pub(crate) fn route_incoming(rt: &Runtime, value: &Value) {
         }
         Some(msg::PTY_OPEN) => {
             let _ = rt.events.send(Event::PtyOpen);
+        }
+        Some(msg::FWD_OPEN) => {
+            if let (Some(id), Some(host), Some(port)) = (
+                value.get("id").and_then(Value::as_u64),
+                value.get("host").and_then(Value::as_str),
+                value.get("port").and_then(Value::as_u64),
+            ) {
+                if id > 0 && (1..=65535).contains(&port) {
+                    let _ = rt.events.send(Event::FwdOpen {
+                        id,
+                        host: host.to_string(),
+                        port: port as u16,
+                    });
+                }
+            }
+        }
+        Some(msg::FWD_DATA) => {
+            if let (Some(id), Some(data)) = (
+                value.get("id").and_then(Value::as_u64),
+                value.get("data").and_then(Value::as_str).and_then(b64_decode),
+            ) {
+                let _ = rt.events.send(Event::FwdData { id, data });
+            }
+        }
+        Some(msg::FWD_ACK) => {
+            if let (Some(id), Some(n)) = (
+                value.get("id").and_then(Value::as_u64),
+                value.get("n").and_then(Value::as_u64),
+            ) {
+                let _ = rt.events.send(Event::FwdAck { id, n });
+            }
+        }
+        Some(msg::FWD_CLOSE) => {
+            if let Some(id) = value.get("id").and_then(Value::as_u64) {
+                let _ = rt.events.send(Event::FwdClose { id });
+            }
         }
         Some(msg::DOWNLOAD) => {
             let _ = rt.events.send(Event::Control(value.clone()));
@@ -848,6 +891,21 @@ fn resolved_from_config(config: &Value, hello: &mut Value) -> Result<Resolved, S
     })
 }
 
+/// Applies a server reconfigure on top of the startup config. A `baseline`
+/// transport tells a direct-mode agent to re-apply exactly what it started
+/// with; anything else is resolved as usual.
+fn next_resolved(initial: &Resolved, config: &Value) -> Result<Resolved, String> {
+    if config
+        .get("transport")
+        .and_then(Value::as_str)
+        .is_some_and(|transport| transport.eq_ignore_ascii_case("baseline"))
+    {
+        return Ok(initial.clone());
+    }
+    let mut hello = json!({});
+    resolved_from_config(config, &mut hello)
+}
+
 #[derive(Clone)]
 struct NoiseIdentity {
     keys: c2_noise::StaticKeys,
@@ -1289,6 +1347,9 @@ pub async fn run(args: AgentArgs) {
             }
         },
     };
+    // A `baseline` reconfigure restores exactly this config, even when the
+    // server holds no provisioning record for a direct-mode agent.
+    let initial_resolved = resolved.clone();
 
     let (events, mut events_rx) = mpsc::unbounded_channel::<Event>();
     let out: Arc<Mutex<Option<mpsc::UnboundedSender<Value>>>> = Arc::new(Mutex::new(None));
@@ -1336,6 +1397,7 @@ pub async fn run(args: AgentArgs) {
         node_plans: Mutex::new(node_plans.clone()),
         current_node: Mutex::new(current_node.clone()),
         mesh_credential: Mutex::new(mesh_credential.lock().expect("credential").clone()),
+        forwards: tokio::sync::Mutex::new(HashMap::new()),
     });
 
     tracing::debug!(
@@ -1517,6 +1579,16 @@ pub async fn run(args: AgentArgs) {
                     Event::Resize { cols, rows } => pty_resize(&rt, cols, rows).await,
                     Event::PtyClose => pty_close(&rt).await,
                     Event::PtyOpen => pty_resize(&rt, 120, 30).await,
+                    Event::FwdOpen { id, host, port } => {
+                        // Register synchronously on the event loop so a
+                        // fwd-data for this id cannot overtake the stream.
+                        port_forward::open(&rt, id, host, port).await;
+                    }
+                    Event::FwdData { id, data } => {
+                        port_forward::write(&rt, id, data).await;
+                    }
+                    Event::FwdAck { id, n } => port_forward::ack(&rt, id, n).await,
+                    Event::FwdClose { id } => port_forward::close(&rt, id).await,
                     Event::Control(value) => {
                         tokio::spawn(download::handle(rt.clone(), value));
                     }
@@ -1526,8 +1598,11 @@ pub async fn run(args: AgentArgs) {
                     Event::Reconfigure(value) => {
                         let config = value.get("config").cloned().unwrap_or(value.clone());
                         let mut updated_hello = hello_value(&rt);
-                        match resolved_from_config(&config, &mut updated_hello) {
+                        match next_resolved(&initial_resolved, &config) {
                             Ok(next) => {
+                                if let Some((_, address, _)) = &next.mail {
+                                    updated_hello["mailbox"] = json!(address);
+                                }
                                 for handle in handles.drain(..) {
                                     handle.abort();
                                 }
@@ -1555,7 +1630,16 @@ pub async fn run(args: AgentArgs) {
                                         );
                                     }
                                 }
-                                                    tracing::info!(transport = %next.transport, "transport switched");
+                                if !transport_supports_forward(&next.transport) {
+                                    // A forward only lives on ws; leaving it
+                                    // behind would leave a dead listener.
+                                    port_forward::close_all(&rt).await;
+                                    tracing::info!(
+                                        transport = %next.transport,
+                                        "forward streams closed (transport cannot carry them)"
+                                    );
+                                }
+                                tracing::info!(transport = %next.transport, "transport switched");
                                 resolved = next;
                                 start_transport(&rt, &resolved, epoch, &mut handles);
                             }
@@ -1571,6 +1655,12 @@ pub async fn run(args: AgentArgs) {
 }
 
 fn transport_supports_pty(transport: &str) -> bool {
+    transport.eq_ignore_ascii_case("ws")
+}
+
+/// Forward streams ride the websocket only; a reconfigure to poll/dns/mail
+/// closes them (the server drops the matching listeners).
+fn transport_supports_forward(transport: &str) -> bool {
     transport.eq_ignore_ascii_case("ws")
 }
 
@@ -1634,6 +1724,30 @@ mod tests {
         let resolved = resolved_from_config(&config, &mut hello).expect("poll config");
         assert_eq!(resolved.transport, "poll");
         assert!(resolved.force_poll);
+    }
+
+    #[test]
+    fn baseline_reconfigure_returns_the_startup_resolved() {
+        let mut hello = json!({});
+        let initial = resolved_from_config(
+            &json!({
+                "transport": "poll",
+                "httpUrl": "http://127.0.0.1:8080",
+            }),
+            &mut hello,
+        )
+        .expect("startup config");
+        let restored =
+            next_resolved(&initial, &json!({ "transport": "baseline" })).expect("baseline");
+        assert_eq!(restored.transport, initial.transport);
+        assert_eq!(restored.ws_url, initial.ws_url);
+        assert_eq!(restored.http_url, initial.http_url);
+        assert_eq!(restored.force_poll, initial.force_poll);
+        assert_eq!(restored.dns_server, initial.dns_server);
+        assert_eq!(restored.dns_label, initial.dns_label);
+        assert_eq!(restored.dns_key, initial.dns_key);
+        assert_eq!(restored.dns_suffix, initial.dns_suffix);
+        assert!(restored.mail.is_none());
     }
 }
 
