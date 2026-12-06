@@ -29,7 +29,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Query, Request, State};
-use axum::http::{header::AUTHORIZATION, StatusCode};
+use axum::http::{
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
+    HeaderMap, StatusCode,
+};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -532,6 +535,7 @@ async fn poll(
     State(state): State<Arc<AppState>>,
     Query(query): Query<PollQuery>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let Some(agent) = query.agent else {
@@ -546,8 +550,26 @@ async fn poll(
     // The first poll carries the hello, so a poll-only agent is listed without
     // needing the separate heartbeat loop.
     if !body.is_empty() && state.registry.get_agent(&agent).is_none() {
-        if let Ok(hello) = serde_json::from_slice::<Value>(&body) {
+        let hello = if header_is_nyx(&headers, CONTENT_TYPE) {
+            c2_protocol::nyx::decode_bundle(&body)
+                .ok()
+                .and_then(|packets| packets.first().and_then(c2_protocol::nyx::Packet::to_value))
+        } else {
+            serde_json::from_slice::<Value>(&body).ok()
+        };
+        if let Some(hello) = hello {
             register_poll_agent(&state, &agent, &hello);
+        }
+    }
+    // Inbound packets riding the poll request (results, pty output, acks) are
+    // handled exactly like a `/result` post.
+    if header_is_nyx(&headers, CONTENT_TYPE) && state.registry.get_agent(&agent).is_some() {
+        if let Ok(packets) = c2_protocol::nyx::decode_bundle(&body) {
+            for packet in packets {
+                if packet.kind != c2_protocol::nyx::Kind::Json || !is_hello(&packet) {
+                    let _ = process_nyx_packet(&state, &agent, &packet);
+                }
+            }
         }
     }
     state.registry.touch_agent(&agent);
@@ -611,6 +633,35 @@ async fn poll(
     );
     let rps = poll_tick(&state);
     let next = pollplan::reply_next(schedule, !work.is_empty(), &agent, &settings, rps);
+    if header_is_nyx(&headers, CONTENT_TYPE) || header_is_nyx(&headers, ACCEPT) {
+        use c2_protocol::nyx::Packet;
+        let mut packets: Vec<Packet> = Vec::new();
+        for task in &tasks {
+            if let (Some(id), Some(cmd)) = (
+                task.get("id").and_then(Value::as_u64),
+                task.get("cmd").and_then(Value::as_str),
+            ) {
+                packets.push(Packet::task(id, cmd));
+            }
+        }
+        for data in &work.pty_in {
+            packets.push(Packet::from_value(
+                &json!({ "type": c2_protocol::msg::PTY_IN, "data": data }),
+            ));
+        }
+        packets.extend(control.iter().map(Packet::from_value));
+        packets.extend(messages.iter().map(Packet::from_value));
+        packets.push(Packet::from_value(&json!({
+            "type": "plan",
+            "nextMs": next,
+            "section": section,
+        })));
+        return (
+            [(CONTENT_TYPE, NYX_MIME)],
+            c2_protocol::nyx::encode_bundle(&packets),
+        )
+            .into_response();
+    }
     Json(json!({
         "tasks": tasks,
         "ptyIn": work.pty_in,
@@ -642,24 +693,92 @@ async fn read_body(body: axum::body::Body, limit: usize) -> Result<Bytes, Respon
         .map_err(|_| bad_request("body-too-large"))
 }
 
-async fn result(State(state): State<Arc<AppState>>, body: axum::body::Body) -> Response {
+const NYX_MIME: &str = "application/x-nyx";
+
+fn header_is_nyx(headers: &HeaderMap, name: axum::http::HeaderName) -> bool {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with(NYX_MIME))
+}
+
+fn is_hello(packet: &c2_protocol::nyx::Packet) -> bool {
+    packet
+        .to_value()
+        .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_owned))
+        .as_deref()
+        == Some(c2_protocol::msg::HELLO)
+}
+
+/// Routes one inbound nyx packet through the same handler the JSON `/result`
+/// body uses, so both encodings share every rule.
+#[allow(clippy::result_large_err)]
+fn process_nyx_packet(
+    state: &Arc<AppState>,
+    agent: &str,
+    packet: &c2_protocol::nyx::Packet,
+) -> Result<(), Response> {
+    use c2_protocol::nyx::Kind;
+    if packet.kind == Kind::Ack {
+        return Ok(());
+    }
+    let Some(mut value) = packet.to_value() else {
+        return Err(bad_request("bad-packet"));
+    };
+    if packet.kind == Kind::PtyOut {
+        value["kind"] = json!("pty-out");
+    }
+    value["agent"] = json!(agent);
+    let response = process_result(state, agent, &value);
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(response)
+    }
+}
+
+async fn result(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
     let body = match read_body(body, MAX_RESULT_BODY).await {
         Ok(bytes) => bytes,
         Err(response) => return response,
     };
+    if header_is_nyx(&headers, CONTENT_TYPE) {
+        let Some(agent) = headers
+            .get("x-c2-agent")
+            .and_then(|value| value.to_str().ok())
+        else {
+            return bad_request("agent-required");
+        };
+        let Ok(packets) = c2_protocol::nyx::decode_bundle(&body) else {
+            return bad_request("bad-packet");
+        };
+        for packet in &packets {
+            if let Err(response) = process_nyx_packet(&state, agent, packet) {
+                return response;
+            }
+        }
+        return ok();
+    }
     let Ok(value) = serde_json::from_slice::<Value>(&body) else {
         return bad_request("bad-json");
     };
     let Some(agent) = value.get("agent").and_then(Value::as_str) else {
         return bad_request("agent-required");
     };
+    process_result(&state, agent, &value)
+}
 
+fn process_result(state: &Arc<AppState>, agent: &str, value: &Value) -> Response {
     if value.get("type").and_then(Value::as_str) == Some(c2_protocol::msg::ACK) {
-        state.ack_message(agent, &value);
+        state.ack_message(agent, value);
         return ok();
     }
 
-    if downloads::route_frame(&state, agent, &value) {
+    if downloads::route_frame(state, agent, value) {
         return ok();
     }
 

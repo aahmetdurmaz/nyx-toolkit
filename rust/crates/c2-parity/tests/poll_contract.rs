@@ -239,3 +239,102 @@ fn post_hello_registers_the_agent() {
     );
     server.kill();
 }
+
+/// Like `http`, but the body is raw bytes in both directions and the caller
+/// picks the content type. Returns the status, the reply's content type and
+/// its body bytes.
+fn http_bytes(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !body.is_empty() {
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    let mut raw = request.into_bytes();
+    raw.extend_from_slice(body);
+    stream.write_all(&raw).expect("write");
+
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).expect("read");
+    let split = reply
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("header end");
+    let head = String::from_utf8_lossy(&reply[..split]).into_owned();
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let content_type = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-type")
+                .then(|| value.trim().to_string())
+        })
+        .unwrap_or_default();
+    (status, content_type, reply[split + 4..].to_vec())
+}
+
+#[test]
+fn nyx_poll_registers_with_a_packet_hello_and_replies_with_a_bundle() {
+    use c2_protocol::nyx::{decode_bundle, encode_bundle, Packet};
+    use serde_json::json;
+
+    let (mut server, http_port, ui_port) = start_server();
+    let auth = ("Authorization", "Bearer fleet-token");
+    let nyx = ("Content-Type", "application/x-nyx");
+
+    let hello = encode_bundle(&[Packet::from_value(
+        &json!({ "type": "hello", "host": "h", "user": "u", "os": "windows", "tags": [] }),
+    )]);
+    let (status, content_type, body) =
+        http_bytes(http_port, "POST", "/poll?agent=n1", &[auth, nyx], &hello);
+    assert_eq!(status, 200);
+    assert!(
+        content_type.starts_with("application/x-nyx"),
+        "{content_type}"
+    );
+    let packets = decode_bundle(&body).expect("reply is a bundle");
+    let plan = packets
+        .iter()
+        .filter_map(Packet::to_value)
+        .find(|value| value["type"] == "plan")
+        .expect("reply carries a plan packet");
+    assert!(plan["nextMs"].is_u64(), "{plan}");
+    assert!(
+        listed_agents(ui_port).contains("\"n1\""),
+        "packet hello must register the agent"
+    );
+
+    // A bodyless GET asks for packets with Accept alone.
+    let (status, content_type, body) = http_bytes(
+        http_port,
+        "GET",
+        "/poll?agent=n1",
+        &[auth, ("Accept", "application/x-nyx")],
+        b"",
+    );
+    assert_eq!(status, 200);
+    assert!(content_type.starts_with("application/x-nyx"));
+    assert!(decode_bundle(&body).is_ok());
+
+    // A plain JSON client is untouched.
+    let (status, body) = http(http_port, "GET", "/poll?agent=n1", &[auth], "");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"tasks\""), "{body}");
+    server.kill();
+}

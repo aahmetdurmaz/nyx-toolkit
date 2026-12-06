@@ -6,6 +6,8 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
 
+pub mod nyx;
+
 pub mod msg {
     pub const HELLO: &str = "hello";
     pub const TASK: &str = "task";

@@ -7,6 +7,7 @@ use crate::outbox::{Outbox, SendFn};
 use crate::shell_batch::{BatchShell, BatchState};
 use crate::shell_pty::{DataCallback, PtyShell};
 use c2_noise::KeyStore;
+use c2_protocol::nyx;
 use c2_protocol::{b64_decode, b64_encode, msg};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -161,6 +162,19 @@ fn set_hello(rt: &Runtime, value: Value) {
     *rt.hello.lock().expect("hello mutex") = value;
 }
 
+/// nyx packets are the default wire format; `NYX_PROTOCOL=0` falls back to the
+/// legacy JSON frames (for talking to a server that predates nyx).
+pub(crate) fn nyx_enabled() -> bool {
+    !matches!(
+        std::env::var("NYX_PROTOCOL").as_deref(),
+        Ok("0") | Ok("false") | Ok("off")
+    )
+}
+
+fn nyx_message(value: &Value) -> Message {
+    Message::Binary(nyx::Packet::from_value(value).encode().into())
+}
+
 fn spawn_ws(rt: Arc<Runtime>, ws_url: String, epoch: u64) -> JoinHandle<()> {
     if rt.ws_pending.swap(true, Ordering::SeqCst) {
         return tokio::spawn(async {});
@@ -193,10 +207,13 @@ fn spawn_ws(rt: Arc<Runtime>, ws_url: String, epoch: u64) -> JoinHandle<()> {
             let _ = sink.close().await;
         });
 
-        if write_tx
-            .send(Message::Text(hello_value(&rt).to_string().into()))
-            .is_err()
-        {
+        let binary = nyx_enabled();
+        let hello_message = if binary {
+            nyx_message(&hello_value(&rt))
+        } else {
+            Message::Text(hello_value(&rt).to_string().into())
+        };
+        if write_tx.send(hello_message).is_err() {
             rt.connected.store(false, Ordering::SeqCst);
             if rt.epoch.load(Ordering::SeqCst) == epoch {
                 let _ = rt.events.send(Event::Down);
@@ -213,10 +230,12 @@ fn spawn_ws(rt: Arc<Runtime>, ws_url: String, epoch: u64) -> JoinHandle<()> {
                 outgoing = rx.recv() => {
                     match outgoing {
                         Some(value) => {
-                            if write_tx
-                                .send(Message::Text(value.to_string().into()))
-                                .is_err()
-                            {
+                            let message = if binary {
+                                nyx_message(&value)
+                            } else {
+                                Message::Text(value.to_string().into())
+                            };
+                            if write_tx.send(message).is_err() {
                                 break;
                             }
                         }
@@ -228,6 +247,13 @@ fn spawn_ws(rt: Arc<Runtime>, ws_url: String, epoch: u64) -> JoinHandle<()> {
                         Some(Ok(Message::Text(text))) => {
                             if let Ok(value) = serde_json::from_str::<Value>(text.as_str()) {
                                 route_incoming(&rt, &value);
+                            }
+                        }
+                        Some(Ok(Message::Binary(data))) => {
+                            if let Ok(packets) = nyx::decode_bundle(&data) {
+                                for value in packets.iter().filter_map(nyx::Packet::to_value) {
+                                    route_incoming(&rt, &value);
+                                }
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => {
@@ -359,6 +385,16 @@ async fn poll_sleep(cancel: Arc<AtomicBool>, delay: Duration) {
     }
 }
 
+const NYX_MIME: &str = "application/x-nyx";
+
+fn is_nyx_reply(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with(NYX_MIME))
+}
+
 fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
     tokio::spawn(async move {
         let client = reqwest::Client::new();
@@ -378,14 +414,18 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
                     if cancel.load(Ordering::SeqCst) {
                         break;
                     }
-                    let body = translate_outbound(&agent_id, &value);
-                    let _ = client
+                    let request = client
                         .post(format!("{base}/result"))
                         .header("X-C2-Agent", &agent_id)
-                        .bearer_auth(&token)
-                        .json(&body)
-                        .send()
-                        .await;
+                        .bearer_auth(&token);
+                    let request = if nyx_enabled() {
+                        request
+                            .header("Content-Type", NYX_MIME)
+                            .body(nyx::encode_bundle(&[nyx::Packet::from_value(&value)]))
+                    } else {
+                        request.json(&translate_outbound(&agent_id, &value))
+                    };
+                    let _ = request.send().await;
                 }
             })
         };
@@ -397,16 +437,40 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
         let mut backoff = Duration::from_secs(1);
         while !rt.poll_cancel.load(Ordering::SeqCst) {
             let url = format!("{}/poll?agent={}", http_url, rt.agent_id);
-            let request = if first {
-                client.post(url).json(&hello)
-            } else {
-                client.get(url)
+            let binary = nyx_enabled();
+            let request = match (first, binary) {
+                (true, true) => client
+                    .post(url)
+                    .header("Content-Type", NYX_MIME)
+                    .body(nyx::encode_bundle(&[nyx::Packet::from_value(&hello)])),
+                (true, false) => client.post(url).json(&hello),
+                (false, true) => client.get(url).header("Accept", NYX_MIME),
+                (false, false) => client.get(url),
             }
             .header("X-C2-Agent", rt.agent_id.as_str())
             .bearer_auth(&rt.token);
             let response = request.send().await;
             first = false;
             let (next_ms, replied) = match response {
+                Ok(response) if is_nyx_reply(&response) => match response.bytes().await {
+                    Ok(bytes) => {
+                        backoff = Duration::from_secs(1);
+                        let mut next_ms = None;
+                        for value in nyx::decode_bundle(&bytes)
+                            .unwrap_or_default()
+                            .iter()
+                            .filter_map(nyx::Packet::to_value)
+                        {
+                            if value.get("type").and_then(Value::as_str) == Some("plan") {
+                                next_ms = value.get("nextMs").and_then(Value::as_u64);
+                            } else {
+                                route_incoming(&rt, &value);
+                            }
+                        }
+                        (next_ms, true)
+                    }
+                    Err(_) => (None, false),
+                },
                 Ok(response) => match response.json::<Value>().await {
                     Ok(value) => {
                         backoff = Duration::from_secs(1);

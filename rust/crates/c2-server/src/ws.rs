@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
-use c2_protocol::{msg, validate};
+use c2_protocol::{msg, nyx, validate};
 use c2_registry::{Agent, TaskState, Transport};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
@@ -34,8 +34,11 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let mut alive = true;
     let mut misses: u64 = 0;
     let mut work_rx = state.registry.subscribe_work();
+    // Set once the agent speaks nyx packets (its hello arrives as a binary
+    // message); every frame to it is then a packet too.
+    let mut nyx = false;
 
-    loop {
+    'conn: loop {
         tokio::select! {
             _ = &mut hello_deadline, if !hellod => break,
 
@@ -57,7 +60,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             out = rx.recv() => {
                 match out {
                     Some(Outbound::Text(text)) => {
-                        if sink.send(Message::Text(text.into())).await.is_err() {
+                        if !push(&mut sink, nyx, text).await {
                             break;
                         }
                     }
@@ -83,10 +86,23 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                             state.registry.touch_agent(id);
                         }
                     }
-                    Message::Text(text) => {
-                        let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
-                            continue;
+                    message @ (Message::Text(_) | Message::Binary(_)) => {
+                        let values: Vec<Value> = match message {
+                            Message::Binary(data) => {
+                                nyx = true;
+                                match nyx::decode_bundle(&data) {
+                                    Ok(packets) => {
+                                        packets.iter().filter_map(nyx::Packet::to_value).collect()
+                                    }
+                                    Err(_) => continue,
+                                }
+                            }
+                            Message::Text(text) => {
+                                serde_json::from_str::<Value>(text.as_str()).into_iter().collect()
+                            }
+                            _ => Vec::new(),
                         };
+                        for value in values {
                         if let Err(error) = validate(&value) {
                             tracing::trace!(error = %error, "agent frame rejected by validation");
                             continue;
@@ -103,7 +119,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                     .unwrap_or_default()
                                     .to_string();
                                 if id.is_empty() {
-                                    break;
+                                    break 'conn;
                                 }
                                 let presented = value
                                     .get("token")
@@ -116,7 +132,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                         .verify_channel_token(&id, presented)
                                 {
                                     tracing::warn!(agent = %id, "agent hello with a bad token");
-                                    break;
+                                    break 'conn;
                                 }
                                 let tags = value
                                     .get("tags")
@@ -166,11 +182,12 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                 if state.pty_attached(&id) {
                                     // Someone is already watching this agent's
                                     // terminal: warm the shell up right away.
-                                    let _ = sink
-                                        .send(Message::Text(
-                                            json!({ "type": msg::PTY_OPEN }).to_string().into(),
-                                        ))
-                                        .await;
+                                    let _ = push(
+                                        &mut sink,
+                                        nyx,
+                                        json!({ "type": msg::PTY_OPEN }).to_string(),
+                                    )
+                                    .await;
                                 }
                                 agent_id = Some(id.clone());
                                 hellod = true;
@@ -179,7 +196,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                                 // poll is a leftover socket (crashed server,
                                 // finished attach): send it back.
                                 crate::attach::reconcile(&state, &id);
-                                drain(&state, &id, &mut sink).await;
+                                drain(&state, &id, &mut sink, nyx).await;
                             }
                             Some(msg::DONE) => {
                                 let Some(id) = &agent_id else { continue };
@@ -234,8 +251,9 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                             }
                             _ => {}
                         }
+                        }
                     }
-                    Message::Binary(_) | Message::Close(_) => break,
+                    Message::Close(_) => break,
                 }
             }
 
@@ -243,12 +261,12 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 match work {
                     Ok(id) => {
                         if agent_id.as_deref() == Some(id.as_str()) {
-                            drain(&state, &id, &mut sink).await;
+                            drain(&state, &id, &mut sink, nyx).await;
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
                         if let Some(id) = agent_id.clone() {
-                            drain(&state, &id, &mut sink).await;
+                            drain(&state, &id, &mut sink, nyx).await;
                         }
                     }
                     Err(RecvError::Closed) => {}
@@ -273,29 +291,47 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let _ = sink.send(Message::Close(None)).await;
 }
 
-async fn drain(state: &AppState, agent_id: &str, sink: &mut SplitSink<WebSocket, Message>) {
+async fn drain(
+    state: &AppState,
+    agent_id: &str,
+    sink: &mut SplitSink<WebSocket, Message>,
+    nyx: bool,
+) {
     while let Some(task) = state.registry.take(agent_id) {
         tracing::debug!(agent = %agent_id, task = task.id, cmd = %task.cmd, "task sent");
         let frame = json!({ "type": msg::TASK, "id": task.id, "cmd": task.cmd }).to_string();
-        if sink.send(Message::Text(frame.into())).await.is_err() {
+        if !push(sink, nyx, frame).await {
             return;
         }
     }
     for frame in state.registry.take_control(agent_id) {
-        if sink.send(Message::Text(frame.into())).await.is_err() {
+        if !push(sink, nyx, frame).await {
             return;
         }
     }
     for frame in state.message_frames(agent_id, 16) {
-        if sink.send(Message::Text(frame.into())).await.is_err() {
+        if !push(sink, nyx, frame).await {
             return;
         }
     }
     for data in state.registry.take_pty_in(agent_id) {
         tracing::debug!(agent = %agent_id, "flushing queued pty input");
         let frame = json!({ "type": msg::PTY_IN, "data": data }).to_string();
-        if sink.send(Message::Text(frame.into())).await.is_err() {
+        if !push(sink, nyx, frame).await {
             return;
         }
     }
+}
+
+/// Sends one JSON-shaped frame, as a binary nyx packet when the peer speaks
+/// nyx and as a text message otherwise. Returns false when the socket is gone.
+async fn push(sink: &mut SplitSink<WebSocket, Message>, nyx: bool, frame: String) -> bool {
+    let message = match nyx
+        .then(|| serde_json::from_str::<Value>(&frame).ok())
+        .flatten()
+    {
+        Some(value) => Message::Binary(nyx::Packet::from_value(&value).encode().into()),
+        None => Message::Text(frame.into()),
+    };
+    sink.send(message).await.is_ok()
 }
