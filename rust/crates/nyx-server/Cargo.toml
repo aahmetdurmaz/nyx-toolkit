@@ -1,0 +1,34 @@
+[package]
+name = "nyx-server"
+version = "0.1.0"
+edition = "2021"
+
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+bytes = "1"
+nyx-protocol = { path = "../nyx-protocol" }
+nyx-registry = { path = "../nyx-registry" }
+nyx-dns = { path = "../nyx-dns" }
+nyx-download = { path = "../nyx-download" }
+nyx-mail = { path = "../nyx-mail" }
+blake3 = "1"
+nyx-broker = { path = "../nyx-broker" }
+nyx-identity = { path = "../nyx-identity" }
+nyx-noise = { path = "../nyx-noise" }
+nyx-transport = { path = "../nyx-transport" }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tokio = { version = "1", features = ["full"] }
+ssh-key = { version = "0.6", features = ["ed25519", "rand_core"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "ansi", "env-filter"] }
+tracing-appender = "0.2"
