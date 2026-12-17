@@ -198,11 +198,15 @@ fn scenario(kind: &str) -> Vec<(&'static str, bool)> {
         command
     });
 
-    let ws_port = {
+    let (ws_port, admin_port) = {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(port) = port_after(&server.text(), "listening on ") {
-                break port;
+            let text = server.text();
+            if let (Some(port), Some(admin)) = (
+                port_after(&text, "listening on "),
+                port_after(&text, "admin listening on "),
+            ) {
+                break (port, admin);
             }
             assert!(
                 Instant::now() < deadline,
@@ -213,11 +217,12 @@ fn scenario(kind: &str) -> Vec<(&'static str, bool)> {
         }
     };
     let ws_url = format!("ws://127.0.0.1:{ws_port}");
+    let admin_url = format!("ws://127.0.0.1:{admin_port}");
     let mut admin = Proc::spawn({
         let mut command = bin_command("admin");
         command.args([
             "--server",
-            &ws_url,
+            &admin_url,
             "--identity",
             key_path.to_str().expect("utf8"),
         ]);

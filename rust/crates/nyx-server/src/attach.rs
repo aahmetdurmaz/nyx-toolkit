@@ -32,16 +32,32 @@ pub fn transport_frame(state: &AppState, agent: &str, transport: &str) -> Option
         config["transport"] = json!(transport);
         config
     } else {
-        let ip = state.agent_ips.lock().ok()?.get(agent).cloned()?;
-        let port = state.http_port.load(Ordering::SeqCst);
-        if port == 0 {
-            return None;
+        let origin = state.agent_ips.lock().ok()?.get(agent).cloned()?;
+        if origin.contains("://") {
+            let origin = origin.trim_end_matches('/').to_string();
+            let ws = if let Some(rest) = origin.strip_prefix("https://") {
+                format!("wss://{rest}")
+            } else if let Some(rest) = origin.strip_prefix("http://") {
+                format!("ws://{rest}")
+            } else {
+                origin.clone()
+            };
+            json!({
+                "transport": transport,
+                "httpUrl": origin,
+                "wsUrl": ws,
+            })
+        } else {
+            let port = state.http_port.load(Ordering::SeqCst);
+            if port == 0 {
+                return None;
+            }
+            json!({
+                "transport": transport,
+                "httpUrl": format!("http://{origin}:{port}"),
+                "wsUrl": format!("ws://{origin}:{port}"),
+            })
         }
-        json!({
-            "transport": transport,
-            "httpUrl": format!("http://{ip}:{port}"),
-            "wsUrl": format!("ws://{ip}:{port}"),
-        })
     };
     Some(json!({
         "type": nyx_protocol::msg::RECONFIGURE,
@@ -168,7 +184,15 @@ pub fn reconcile(state: &Arc<AppState>, agent: &str) {
     let Some(target) = provisioned_transport(state, agent) else {
         return;
     };
-    if target == "ws" {
+    if target == "ws" || target == "tcp" {
+        return;
+    }
+    let viewed_transport = state
+        .registry
+        .get_agent(agent)
+        .map(|viewed| viewed.transport.as_str().to_string())
+        .unwrap_or_default();
+    if viewed_transport == target {
         return;
     }
     if state.is_connected(agent) {

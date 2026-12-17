@@ -54,7 +54,13 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
     let (pty_tx, mut pty_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     state.register_pty_admin(conn_id, pty_tx, event_tx);
+    let mut changes = state.registry.subscribe_changes();
     let mut attached: Option<String> = None;
+    // Forwarder task for the currently-attached screen stream, if any (see
+    // `admin-screen-attach`/`admin-screen-detach` below). Replacing or
+    // dropping this aborts the previous forwarder.
+    let mut screen_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut screen_agent: Option<String> = None;
     let mut authed = false;
     let deadline = sleep(AUTH_TIMEOUT);
     tokio::pin!(deadline);
@@ -91,7 +97,16 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
                             }
                             continue;
                         }
-                        if !handle_request(&state, &value, &mut attached, &out_tx).await {
+                        if !handle_request(
+                            &state,
+                            &value,
+                            &mut attached,
+                            &out_tx,
+                            &mut screen_task,
+                            &mut screen_agent,
+                        )
+                        .await
+                        {
                             break;
                         }
                         state.set_pty_agent(conn_id, attached.clone());
@@ -102,6 +117,34 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     _ => {}
+                }
+            }
+            changed = changes.recv(), if authed => {
+                if changed.is_err() {
+                    // lagged or closed; keep going on lagged, break on closed
+                    if matches!(changed, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        break;
+                    }
+                    continue;
+                }
+                let agents: Vec<Value> = state
+                    .registry
+                    .list_agents()
+                    .into_iter()
+                    .map(|agent| {
+                        json!({
+                            "id": agent.id,
+                            "host": agent.host,
+                            "user": agent.user,
+                            "os": agent.os,
+                            "tags": agent.tags,
+                            "transport": agent.transport.as_str(),
+                            "online": !state.registry.is_agent_offline(&agent.id),
+                        })
+                    })
+                    .collect();
+                if !send(&out_tx, json!({ "type": "admin-list-result", "request": Value::Null, "agents": agents })).await {
+                    break;
                 }
             }
             event = event_rx.recv() => {
@@ -144,6 +187,14 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
     if let Some(agent) = attached.take() {
         crate::attach::leave(&state, &agent);
     }
+    if let Some(task) = screen_task.take() {
+        task.abort();
+    }
+    if let Some(agent) = screen_agent.take() {
+        if state.is_connected(&agent) {
+            state.send_to_agent(&agent, &json!({ "type": nyx_protocol::msg::SCREEN_STOP }));
+        }
+    }
     tracing::info!(authenticated = authed, "admin connection closed");
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
@@ -179,27 +230,44 @@ pub fn push_reconfigure(
                 .get(agent)
                 .and_then(|row| row.config)
                 .and_then(|config| {
-                    config
-                        .get("wsUrl")
-                        .and_then(Value::as_str)
-                        .and_then(|url| url.rsplit_once(':').map(|(host, _)| host.to_string()))
-                        .map(|host| host.trim_start_matches("ws://").to_string())
+                    let http = config.get("httpUrl").and_then(Value::as_str)?;
+                    let scheme_end = http.find("://").map(|index| index + 3).unwrap_or(0);
+                    let scheme = &http[..scheme_end];
+                    let rest = &http[scheme_end..];
+                    let host = rest.split('/').next().unwrap_or(rest);
+                    if scheme.contains("https") || scheme.contains("http") {
+                        // Keep https/http proxy origins whole; ws-only excerpts
+                        // are stripped down to the host part below.
+                        let ws = config.get("wsUrl").and_then(Value::as_str).unwrap_or("");
+                        if ws.starts_with("wss://") || http.starts_with("https://") {
+                            return Some(http.trim_end_matches('/').to_string());
+                        }
+                    }
+                    Some(host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host).to_string())
                 })
+                .filter(|value| !value.is_empty())
         })
         .unwrap_or_else(|| "127.0.0.1".to_string());
-    let beacon_server = gateway.beacon_port.map(|port| {
-        format!(
-            "{}:{port}",
-            if ip.is_empty() {
-                "127.0.0.1"
-            } else {
-                ip.as_str()
-            }
-        )
-    });
+    let proxied = ip.contains("://");
+    let beacon_server = if proxied {
+        None
+    } else {
+        gateway.beacon_port.map(|port| {
+            format!(
+                "{}:{port}",
+                if ip.is_empty() {
+                    "127.0.0.1"
+                } else {
+                    ip.as_str()
+                }
+            )
+        })
+    };
     let endpoints = crate::provision::Endpoints {
         ip,
         http_port: gateway.http_port,
+        tcp_port: gateway.tcp_port,
+        tcp_only: gateway.tcp_only,
         dns_port: gateway.dns_port,
         mail: gateway.mail.as_ref(),
         default_transport: &gateway.default_transport,
@@ -210,6 +278,7 @@ pub fn push_reconfigure(
     let (transport, mut config) =
         crate::provision::build_config(agent, requested, &endpoints, previous);
     crate::provision::apply_beacon(&mut config, &state.provision, agent, &endpoints);
+    crate::provision::apply_protocol(&mut config, &state.provision, agent);
     if transport != requested {
         tracing::warn!(
             agent = %agent,
@@ -240,6 +309,8 @@ async fn handle_request(
     value: &Value,
     attached: &mut Option<String>,
     out: &mpsc::UnboundedSender<Message>,
+    screen_task: &mut Option<tokio::task::JoinHandle<()>>,
+    screen_agent: &mut Option<String>,
 ) -> bool {
     let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     let request = value.get("request").cloned().unwrap_or(Value::Null);
@@ -500,6 +571,133 @@ async fn handle_request(
                     .await
                 }
             }
+        }
+        "admin-devices" => {
+            let devices: Vec<Value> = state
+                .registry
+                .list_devices()
+                .iter()
+                .map(crate::api::device_value)
+                .collect();
+            send(
+                out,
+                json!({ "type": "admin-devices-result", "request": request, "devices": devices }),
+            )
+            .await
+        }
+        "admin-device-add" => {
+            let Ok(request_body) = serde_json::from_value::<crate::api::AddDeviceRequest>(
+                value.get("device").cloned().unwrap_or(Value::Null),
+            ) else {
+                return send(
+                    out,
+                    json!({ "type": "admin-error", "request": request, "error": "bad-device-request" }),
+                )
+                .await;
+            };
+            match crate::api::add_device_internal(state, request_body).await {
+                Ok(device) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-device-add-result", "request": request, "device": device }),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-error", "request": request, "error": error }),
+                    )
+                    .await
+                }
+            }
+        }
+        "admin-device-test" => {
+            let device_id = value.get("device").and_then(Value::as_str).unwrap_or("");
+            match crate::api::test_device_internal(state, device_id).await {
+                Ok(device) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-device-test-result", "request": request, "device": device }),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-error", "request": request, "error": error }),
+                    )
+                    .await
+                }
+            }
+        }
+        "admin-device-rm" => {
+            let device_id = value.get("device").and_then(Value::as_str).unwrap_or("");
+            let _ = state.device_store.remove(device_id);
+            state.registry.remove_device(device_id);
+            send(
+                out,
+                json!({ "type": "admin-device-rm-result", "request": request, "device": device_id }),
+            )
+            .await
+        }
+        "admin-playbook-run" => {
+            let yaml = value.get("yaml").and_then(Value::as_str).unwrap_or("");
+            match crate::playbook::start(state, yaml) {
+                Ok(run) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-playbook-run-result", "request": request, "run": run.snapshot() }),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-error", "request": request, "error": error }),
+                    )
+                    .await
+                }
+            }
+        }
+        "admin-playbook-status" => {
+            let Some(run_id) = value.get("run").and_then(Value::as_u64) else {
+                return send(
+                    out,
+                    json!({ "type": "admin-error", "request": request, "error": "run-required" }),
+                )
+                .await;
+            };
+            match crate::playbook::get(state, run_id) {
+                Some(run) => {
+                    send(
+                        out,
+                        json!({ "type": "admin-playbook-status-result", "request": request, "run": run.snapshot() }),
+                    )
+                    .await
+                }
+                None => {
+                    send(
+                        out,
+                        json!({ "type": "admin-error", "request": request, "error": "no-such-run" }),
+                    )
+                    .await
+                }
+            }
+        }
+        "admin-agent-logs" => {
+            let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+            let lines: Vec<Value> = state
+                .registry
+                .agent_logs(agent)
+                .into_iter()
+                .map(|line| json!({ "ts": line.ts, "level": line.level, "message": line.message }))
+                .collect();
+            send(
+                out,
+                json!({ "type": "admin-agent-logs-result", "request": request, "agent": agent, "lines": lines }),
+            )
+            .await
         }
         "admin-publish" => {
             let (Some(topic), Some(payload)) = (
@@ -886,6 +1084,143 @@ async fn handle_request(
                     &json!({ "type": "pty-resize", "cols": cols, "rows": rows }),
                 );
             }
+            true
+        }
+        "admin-screen-attach" => {
+            let Some(agent) = value.get("agent").and_then(Value::as_str).map(str::to_string)
+            else {
+                return send(
+                    out,
+                    json!({ "type": "admin-error", "request": request, "error": "agent-required" }),
+                )
+                .await;
+            };
+            if state.registry.get_agent(&agent).is_none() {
+                return send(
+                    out,
+                    json!({ "type": "admin-error", "request": request, "error": "no-such-agent" }),
+                )
+                .await;
+            }
+            if let Some(task) = screen_task.take() {
+                task.abort();
+            }
+            if let Some(previous) = screen_agent.take() {
+                if previous != agent && state.is_connected(&previous) {
+                    state.send_to_agent(
+                        &previous,
+                        &json!({ "type": nyx_protocol::msg::SCREEN_STOP }),
+                    );
+                }
+            }
+            let mut rx = state.screen_subscribe(&agent);
+            // Bounded channel in front of the ws writer. `try_send` failing
+            // means the network is behind: drop the whole current AU and
+            // skip everything until the next keyframe, so the decoder never
+            // sees a broken inter-frame chain (which is what left stale
+            // cursor pixels on screen before).
+            let (relay_tx, mut relay_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+            let writer_out = out.clone();
+            tokio::spawn(async move {
+                while let Some(bytes) = relay_rx.recv().await {
+                    if writer_out.send(Message::Binary(bytes.into())).is_err() {
+                        break;
+                    }
+                }
+            });
+            let handle = tokio::spawn(async move {
+                let mut need_key = true;
+                let mut dropped: u64 = 0;
+                while let Some(au) = rx.recv().await {
+                    if au.bytes.is_empty() {
+                        continue;
+                    }
+                    if need_key {
+                        if !au.key {
+                            continue;
+                        }
+                        need_key = false;
+                    }
+                    match relay_tx.try_send(au.bytes.clone()) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            dropped += 1;
+                            need_key = true;
+                            tracing::debug!(
+                                dropped,
+                                "screen relay backpressure: dropping access units until the next key frame"
+                            );
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+            });
+            *screen_task = Some(handle);
+            *screen_agent = Some(agent.clone());
+            let monitor = value.get("monitor").and_then(Value::as_u64).unwrap_or(0);
+            let started = state.is_connected(&agent)
+                && state.send_to_agent(
+                    &agent,
+                    &json!({ "type": nyx_protocol::msg::SCREEN_START, "monitor": monitor }),
+                );
+            let _ = &started;
+            send(
+                out,
+                json!({
+                    "type": "admin-screen-attach-result",
+                    "request": request,
+                    "agent": agent,
+                    "ok": true,
+                    "started": started,
+                }),
+            )
+            .await
+        }
+        "admin-screen-monitors" => {
+            let Some(agent) = value.get("agent").and_then(Value::as_str) else {
+                return true;
+            };
+            if state.is_connected(agent) {
+                let request = value.get("request").cloned().unwrap_or(Value::Null);
+                state.send_to_agent(
+                    agent,
+                    &json!({ "type": nyx_protocol::msg::SCREEN_MONITORS, "request": request }),
+                );
+            }
+            true
+        }
+        "admin-screen-detach" => {
+            if let Some(task) = screen_task.take() {
+                task.abort();
+            }
+            if let Some(agent) = screen_agent.take() {
+                if state.is_connected(&agent) {
+                    state
+                        .send_to_agent(&agent, &json!({ "type": nyx_protocol::msg::SCREEN_STOP }));
+                }
+            }
+            send(
+                out,
+                json!({ "type": "admin-screen-detach-result", "request": request, "ok": true }),
+            )
+            .await
+        }
+        "admin-screen-input" => {
+            let Some(agent) = screen_agent.clone() else {
+                return true;
+            };
+            if !state.is_connected(&agent) {
+                return true;
+            }
+            let mut frame = json!({ "type": nyx_protocol::msg::INPUT_EVENT });
+            if let (Some(dest), Some(src)) = (frame.as_object_mut(), value.as_object()) {
+                for key in ["kind", "x", "y", "button", "pressed", "code", "down", "dx", "dy", "text"] {
+                    if let Some(field) = src.get(key) {
+                        dest.insert(key.to_string(), field.clone());
+                    }
+                }
+            }
+            state.send_to_agent(&agent, &frame);
             true
         }
         "admin-reset" => {

@@ -1,11 +1,19 @@
 
+/// True when `path_text` names something that isn't really a file to
+/// remove: an already-deleted inode (Linux appends `(deleted)` to the
+/// `/proc/self/exe` link once the backing file is gone) or an in-memory
+/// `memfd` image that was never on disk to begin with.
+fn should_skip(path_text: &str) -> bool {
+    path_text.contains("(deleted)") || path_text.starts_with("/memfd:")
+}
+
 pub fn arm() {
     let Ok(path) = std::env::current_exe() else {
         return;
     };
     let path = path.canonicalize().unwrap_or(path);
     let text = path.to_string_lossy().to_string();
-    if text.contains("(deleted)") || text.starts_with("/memfd:") {
+    if should_skip(&text) {
         return;
     }
 
@@ -33,5 +41,26 @@ pub fn arm() {
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_an_already_deleted_inode() {
+        assert!(should_skip("/usr/bin/nyx-agent (deleted)"));
+    }
+
+    #[test]
+    fn skips_a_memfd_image() {
+        assert!(should_skip("/memfd:nyx (deleted)"));
+    }
+
+    #[test]
+    fn does_not_skip_a_real_path() {
+        assert!(!should_skip("/opt/nyx/nyx-agent"));
+        assert!(!should_skip("C:\\nyx\\nyx-agent.exe"));
     }
 }

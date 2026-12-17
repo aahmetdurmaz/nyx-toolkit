@@ -15,11 +15,6 @@ use tokio::sync::mpsc;
 
 use crate::AppState;
 
-const INDEX: &str = include_str!("../ui/index.html");
-const XTERM_JS: &str = include_str!("../ui/xterm.js");
-const XTERM_CSS: &str = include_str!("../ui/xterm.css");
-const XTERM_FIT: &str = include_str!("../ui/fit.js");
-
 fn unauthorized(message: &str) -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({ "error": message }))).into_response()
 }
@@ -75,6 +70,7 @@ fn agent_value(state: &AppState, agent: &nyx_registry::Agent) -> Value {
         "os": agent.os,
         "tags": agent.tags,
         "transport": agent.transport.as_str(),
+        "protocol": state.provision.protocol(&agent.id),
         "online": !state.registry.is_agent_offline(&agent.id),
         "beacon": state.registry.beacon_recent(&agent.id),
         "beaconMode": beacon_mode,
@@ -229,6 +225,304 @@ async fn batch_summary(
     Json(json!({ "batch": batch_id, "rows": rows })).into_response()
 }
 
+// -- Agentless devices --------------------------------------------------
+
+pub(crate) fn device_value(device: &nyx_registry::Device) -> Value {
+    json!({
+        "id": device.id,
+        "host": device.host,
+        "port": device.port,
+        "user": device.user,
+        "method": device.method,
+        "tags": device.tags,
+        "status": device.status.as_str(),
+        "lastError": device.last_error,
+        "lastChecked": device.last_checked,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum AuthRequest {
+    Password {
+        password: String,
+    },
+    PrivateKey {
+        #[serde(rename = "keyPem")]
+        key_pem: String,
+        #[serde(default)]
+        passphrase: Option<String>,
+    },
+}
+
+impl From<AuthRequest> for nyx_connect::Auth {
+    fn from(value: AuthRequest) -> Self {
+        match value {
+            AuthRequest::Password { password } => nyx_connect::Auth::Password { password },
+            AuthRequest::PrivateKey { key_pem, passphrase } => {
+                nyx_connect::Auth::PrivateKey { key_pem, passphrase }
+            }
+        }
+    }
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn default_method() -> String {
+    "ssh".to_string()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AddDeviceRequest {
+    id: String,
+    host: String,
+    #[serde(default = "default_ssh_port")]
+    port: u16,
+    user: String,
+    #[serde(default = "default_method")]
+    method: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    auth: AuthRequest,
+}
+
+/// Add (or replace) an agentless device and immediately try to connect to
+/// it, so the caller learns right away whether it is reachable. Shared by
+/// the REST endpoint and the admin-channel command.
+pub(crate) async fn add_device_internal(
+    state: &Arc<AppState>,
+    request: AddDeviceRequest,
+) -> Result<Value, String> {
+    if request.id.trim().is_empty() {
+        return Err("missing id".to_string());
+    }
+    let Some(method) = nyx_connect::Method::parse(&request.method) else {
+        return Err("unknown connection method".to_string());
+    };
+    let auth: nyx_connect::Auth = request.auth.into();
+    let sealed = crate::crypto::seal_auth(&state.device_key, &auth)
+        .map_err(|error| format!("encrypt: {error}"))?;
+    state
+        .device_store
+        .put(
+            &request.id,
+            &request.host,
+            request.port,
+            &request.user,
+            method.as_str(),
+            &request.tags,
+            &sealed,
+        )
+        .map_err(|error| format!("store: {error}"))?;
+    state.registry.upsert_device(nyx_registry::Device {
+        id: request.id.clone(),
+        host: request.host.clone(),
+        port: request.port,
+        user: request.user.clone(),
+        method: method.as_str().to_string(),
+        tags: request.tags.clone(),
+        status: nyx_registry::DeviceStatus::Unknown,
+        last_error: None,
+        last_checked: 0,
+    });
+
+    let target = nyx_connect::Target {
+        host: request.host,
+        port: request.port,
+        user: request.user,
+        auth,
+    };
+    let connector = nyx_connect::connector(method, target);
+    let device = match connector.check().await {
+        Ok(()) => state
+            .registry
+            .set_device_status(&request.id, nyx_registry::DeviceStatus::Connectable, None),
+        Err(error) => state.registry.set_device_status(
+            &request.id,
+            nyx_registry::DeviceStatus::Unreachable,
+            Some(error),
+        ),
+    };
+    Ok(device_value(&device.expect("just upserted")))
+}
+
+/// Add (or replace) an agentless device and immediately try to connect to
+/// it, so the caller learns right away whether it is reachable.
+async fn add_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<AddDeviceRequest>,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    match add_device_internal(&state, request).await {
+        Ok(device) => Json(device).into_response(),
+        Err(error) => bad_request(&error),
+    }
+}
+
+async fn list_devices(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let items: Vec<Value> = state
+        .registry
+        .list_devices()
+        .iter()
+        .map(device_value)
+        .collect();
+    Json(json!({ "devices": items })).into_response()
+}
+
+/// Re-check connectivity for a device already on file, using its stored
+/// (encrypted) credentials. Shared by the REST endpoint and the admin-channel
+/// command.
+pub(crate) async fn test_device_internal(
+    state: &Arc<AppState>,
+    device_id: &str,
+) -> Result<Value, String> {
+    let Some(stored) = state.device_store.get(device_id) else {
+        return Err("no such device".to_string());
+    };
+    let target = stored
+        .target(&state.device_key)
+        .map_err(|error| format!("credentials: {error}"))?;
+    let method = nyx_connect::Method::parse(&stored.method).unwrap_or(nyx_connect::Method::Ssh);
+    let connector = nyx_connect::connector(method, target);
+    let device = match connector.check().await {
+        Ok(()) => {
+            state
+                .registry
+                .set_device_status(device_id, nyx_registry::DeviceStatus::Connectable, None)
+        }
+        Err(error) => state.registry.set_device_status(
+            device_id,
+            nyx_registry::DeviceStatus::Unreachable,
+            Some(error),
+        ),
+    };
+    device.map(|device| device_value(&device)).ok_or_else(|| "no such device".to_string())
+}
+
+async fn test_device(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    match test_device_internal(&state, &device_id).await {
+        Ok(device) => Json(device).into_response(),
+        Err(error) => not_found(&error),
+    }
+}
+
+async fn remove_device(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let _ = state.device_store.remove(&device_id);
+    state.registry.remove_device(&device_id);
+    Json(json!({ "removed": device_id })).into_response()
+}
+
+// -- Agent logs -----------------------------------------------------------
+
+async fn agent_logs(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let lines: Vec<Value> = state
+        .registry
+        .agent_logs(&agent_id)
+        .into_iter()
+        .map(|line| json!({ "ts": line.ts, "level": line.level, "message": line.message }))
+        .collect();
+    Json(json!({ "agent": agent_id, "lines": lines })).into_response()
+}
+
+// -- Playbooks --------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct RunPlaybookRequest {
+    yaml: String,
+}
+
+async fn run_playbook(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<RunPlaybookRequest>,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    match crate::playbook::start(&state, &request.yaml) {
+        Ok(run) => Json(run.snapshot()).into_response(),
+        Err(error) => bad_request(&error),
+    }
+}
+
+async fn playbook_run(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    match crate::playbook::get(&state, run_id) {
+        Some(run) => Json(run.snapshot()).into_response(),
+        None => not_found("no such playbook run"),
+    }
+}
+
+/// Live status for a playbook run as Server-Sent Events: one JSON snapshot
+/// right away, then one more every time a cell changes.
+async fn playbook_stream(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let Some(run) = crate::playbook::get(&state, run_id) else {
+        return not_found("no such playbook run");
+    };
+    let initial = run.snapshot();
+    let rx = run.subscribe();
+    let updates = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|item| async move {
+        match item {
+            Ok(value) => Some(Ok::<_, std::convert::Infallible>(
+                axum::response::sse::Event::default()
+                    .json_data(value)
+                    .unwrap_or_else(|_| axum::response::sse::Event::default()),
+            )),
+            Err(_lagged) => None,
+        }
+    });
+    let initial_event = futures_util::stream::once(async move {
+        Ok::<_, std::convert::Infallible>(
+            axum::response::sse::Event::default()
+                .json_data(initial)
+                .unwrap_or_else(|_| axum::response::sse::Event::default()),
+        )
+    });
+    axum::response::sse::Sse::new(initial_event.chain(updates)).into_response()
+}
+
 async fn downloads(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(response) = guard(&state, &headers) {
         return response;
@@ -334,6 +628,13 @@ async fn reconfigure(
                 .get(&agent_id)
                 .map(|row| row.transport)
                 .unwrap_or_else(|| request.transport.clone());
+            // The server may have fallen back to a transport it actually
+            // serves (e.g. dns/tcp in --tcp-only or without a listener); keep
+            // the visible transport in sync with what was really saved.
+            state
+                .registry
+                .set_transport(&agent_id, nyx_registry::Transport::parse(&transport));
+            state.registry.touch_agent(&agent_id);
             Json(json!({
                 "agent": agent_id,
                 "requested": request.transport,
@@ -709,6 +1010,47 @@ struct BeaconRequest {
     interval_secs: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct ProtocolRequest {
+    protocol: String,
+}
+
+async fn set_protocol(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<ProtocolRequest>,
+) -> Response {
+    if let Some(response) = guard(&state, &headers) {
+        return response;
+    }
+    let protocol = match request.protocol.trim().to_ascii_lowercase().as_str() {
+        "nyx" | "binary" => "nyx",
+        "json" => "json",
+        _ => return bad_request("protocol must be nyx or json"),
+    };
+    if let Err(error) = state.provision.set_protocol(&agent_id, protocol) {
+        return bad_request(&error);
+    }
+    let previous = state.provision.get(&agent_id).and_then(|row| row.config);
+    // Keep the agent on whatever transport it is using right now; only the
+    // wire protocol changes.
+    let transport = state
+        .provision
+        .get(&agent_id)
+        .map(|row| row.transport)
+        .or_else(|| {
+            state
+                .registry
+                .get_agent(&agent_id)
+                .map(|agent| agent.transport.as_str().to_string())
+        })
+        .unwrap_or_else(|| "poll".to_string());
+    let pushed = crate::admin::push_reconfigure(&state, &agent_id, &transport, previous.as_ref());
+    tracing::info!(agent = %agent_id, protocol, pushed, "protocol configured");
+    Json(json!({ "agent": agent_id, "protocol": protocol, "pushed": pushed })).into_response()
+}
+
 async fn set_beacon(
     State(state): State<Arc<AppState>>,
     Path(agent_id): Path<String>,
@@ -884,35 +1226,7 @@ async fn bridge_pty(socket: WebSocket, state: Arc<AppState>, agent_id: String) {
     state.set_pty_agent(conn_id, None);
     crate::attach::leave(&state, &agent_id);
     let _ = sink.send(Message::Close(None)).await;
-    tracing::info!(agent = %agent_id, "operator closed the web terminal");
-}
-
-async fn xterm_js() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        XTERM_JS,
-    )
-        .into_response()
-}
-
-async fn xterm_css() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        XTERM_CSS,
-    )
-        .into_response()
-}
-
-async fn xterm_fit() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        XTERM_FIT,
-    )
-        .into_response()
-}
-
-async fn ui() -> Response {
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX).into_response()
+    tracing::info!(agent = %agent_id, "operator closed the terminal session");
 }
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -922,6 +1236,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/agents/{id}/run", post(run_agent))
         .route("/agents/{id}/tags", post(set_tags))
         .route("/agents/{id}/beacon", post(set_beacon))
+        .route("/agents/{id}/protocol", post(set_protocol))
         .route("/mesh", get(mesh_view))
         .route("/mesh/{node}/run", post(mesh_run))
         .route("/mesh/{node}/tasks/{task}", get(mesh_task))
@@ -944,8 +1259,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/identities", get(list_identities))
         .route("/agents/{id}/revoke", post(revoke_identity))
         .route("/agents/{id}/uninstall", post(uninstall_agent))
-        .route("/ui", get(ui))
-        .route("/xterm.js", get(xterm_js))
-        .route("/xterm.css", get(xterm_css))
-        .route("/fit.js", get(xterm_fit))
+        .route("/agents/{id}/logs", get(agent_logs))
+        .route("/devices", get(list_devices).post(add_device))
+        .route("/devices/{id}/test", post(test_device))
+        .route("/devices/{id}", delete(remove_device))
+        .route("/playbooks/run", post(run_playbook))
+        .route("/playbooks/runs/{id}", get(playbook_run))
+        .route("/playbooks/runs/{id}/stream", get(playbook_stream))
 }

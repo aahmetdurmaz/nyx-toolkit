@@ -1,0 +1,17 @@
+# syntax=docker/dockerfile:1
+# nyx-server için çok aşamalı imaj. Bağlam: repo kökü (rust/ dahil).
+FROM docker.io/library/rust:1-bookworm AS build
+WORKDIR /src/rust
+COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY rust/crates ./crates
+RUN cargo build --release -p nyx-server
+
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/rust/target/release/nyx-server /usr/local/bin/nyx-server
+WORKDIR /work
+EXPOSE 31337 31338 31339 31341
+ENTRYPOINT ["/usr/local/bin/nyx-server"]
+CMD ["--config", "/work/nyx.toml"]

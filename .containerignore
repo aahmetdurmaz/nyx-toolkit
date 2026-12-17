@@ -1,0 +1,6 @@
+*
+!rust/Cargo.toml
+!rust/Cargo.lock
+!rust/crates/
+rust/target
+**/target

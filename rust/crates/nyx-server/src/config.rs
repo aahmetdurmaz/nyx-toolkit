@@ -14,6 +14,71 @@ pub struct FileConfig {
     pub firewall: FirewallSection,
     pub mesh: MeshSection,
     pub poll: PollSection,
+    pub transfer: TransferSection,
+}
+
+/// Where `copy` playbook tasks push their file. Both backends can be on at
+/// once: `sftp` needs no extra config and covers agentless (device)
+/// targets directly over the existing SSH connection; `s3` (any
+/// S3-compatible bucket — SeaweedFS, MinIO, AWS S3, ...) is the only one
+/// that reaches agent targets too, since the agent then just downloads the
+/// file itself with a plain HTTP GET (no new agent code, no SDK on its
+/// side). A device prefers `sftp` when both are configured.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TransferSection {
+    pub sftp: bool,
+    pub s3_endpoint: Option<String>,
+    pub s3_bucket: Option<String>,
+    pub s3_access_key: Option<String>,
+    pub s3_secret_key: Option<String>,
+    pub s3_region: String,
+    pub s3_presign_ttl_secs: u64,
+    /// SeaweedFS and most self-hosted S3 gateways want path-style URLs
+    /// (`endpoint/bucket/key`) rather than AWS's virtual-hosted style
+    /// (`bucket.endpoint/key`).
+    pub s3_path_style: bool,
+}
+
+impl Default for TransferSection {
+    fn default() -> Self {
+        Self {
+            sftp: true,
+            s3_endpoint: None,
+            s3_bucket: None,
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_region: "us-east-1".to_string(),
+            s3_presign_ttl_secs: 300,
+            s3_path_style: true,
+        }
+    }
+}
+
+impl TransferSection {
+    /// `Some` only once every field S3 needs is actually filled in.
+    pub fn s3_config(&self) -> Option<S3Config> {
+        Some(S3Config {
+            endpoint: self.s3_endpoint.clone()?,
+            bucket: self.s3_bucket.clone()?,
+            access_key: self.s3_access_key.clone()?,
+            secret_key: self.s3_secret_key.clone()?,
+            region: self.s3_region.clone(),
+            presign_ttl_secs: self.s3_presign_ttl_secs.max(30),
+            path_style: self.s3_path_style,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct S3Config {
+    pub endpoint: String,
+    pub bucket: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub region: String,
+    pub presign_ttl_secs: u64,
+    pub path_style: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -68,6 +133,10 @@ pub struct MeshSection {
 pub struct Server {
     pub bind: String,
     pub port: u16,
+    pub admin_bind: String,
+    pub admin_port: u16,
+    pub tcp_port: Option<u16>,
+    pub tcp_only: bool,
     pub gateway_bind: String,
     pub gateway_port: Option<u16>,
     pub dns_bind: String,
@@ -96,11 +165,19 @@ impl Default for Server {
         Self {
             bind: "0.0.0.0".to_string(),
             port: 8080,
+            admin_bind: "127.0.0.1".to_string(),
+            admin_port: 0,
+            tcp_port: None,
+            tcp_only: false,
             gateway_bind: "0.0.0.0".to_string(),
             gateway_port: None,
             dns_bind: "0.0.0.0".to_string(),
             dns_port: 5353,
-            default_transport: "poll".to_string(),
+            // tcp (carrying the NYX binary protocol) is the preferred
+            // default for a fresh install; `build_config` quietly falls
+            // back to poll on its own if tcp_port is never configured, so
+            // this is safe even when the admin never sets one.
+            default_transport: "tcp".to_string(),
             db: "nyx.db".to_string(),
             downloads_dir: "downloads".to_string(),
             log_file: "nyx-server.log".to_string(),
@@ -205,13 +282,53 @@ mod tests {
     }
 
     #[test]
+    fn transfer_defaults_to_sftp_only() {
+        let transfer = TransferSection::default();
+        assert!(transfer.sftp);
+        assert!(transfer.s3_config().is_none());
+    }
+
+    #[test]
+    fn transfer_s3_config_needs_every_field() {
+        let config = FileConfig::parse(
+            r#"
+            [transfer]
+            s3_endpoint = "http://seaweedfs.local:8333"
+            s3_bucket = "nyx-transfer"
+            s3_access_key = "key"
+            "#,
+        )
+        .expect("parse");
+        // secret_key missing: still not configured.
+        assert!(config.transfer.s3_config().is_none());
+    }
+
+    #[test]
+    fn transfer_s3_config_present_once_fully_set() {
+        let config = FileConfig::parse(
+            r#"
+            [transfer]
+            s3_endpoint = "http://seaweedfs.local:8333"
+            s3_bucket = "nyx-transfer"
+            s3_access_key = "key"
+            s3_secret_key = "secret"
+            "#,
+        )
+        .expect("parse");
+        let s3 = config.transfer.s3_config().expect("s3 configured");
+        assert_eq!(s3.region, "us-east-1");
+        assert_eq!(s3.presign_ttl_secs, 300);
+        assert!(s3.path_style);
+    }
+
+    #[test]
     fn offline_threshold_has_a_floor() {
         assert_eq!(PollSection::default().offline_after_ms(), 45_000);
     }
 
     #[test]
-    fn default_transport_is_poll() {
-        assert_eq!(Server::default().default_transport, "poll");
+    fn default_transport_is_tcp() {
+        assert_eq!(Server::default().default_transport, "tcp");
     }
 
     #[test]

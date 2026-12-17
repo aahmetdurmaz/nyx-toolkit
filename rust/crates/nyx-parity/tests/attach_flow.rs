@@ -312,17 +312,18 @@ fn rig() -> Rig {
         command
     });
 
-    let (http_port, gateway_port, ui, pubkey) = {
+    let (http_port, gateway_port, ui, admin_port, pubkey) = {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let text = server.text();
-            if let (Some(http), Some(gateway), Some(ui), Some(key)) = (
+            if let (Some(http), Some(gateway), Some(ui), Some(admin), Some(key)) = (
                 port_after(&text, "listening on "),
                 port_after(&text, "gateway listening on "),
                 port_after(&text, "ui listening on "),
+                port_after(&text, "admin listening on "),
                 noise_pubkey(&text),
             ) {
-                break (http, gateway, ui, key);
+                break (http, gateway, ui, admin, key);
             }
             assert!(Instant::now() < deadline, "server did not start: {text:?}");
             std::thread::sleep(Duration::from_millis(25));
@@ -333,7 +334,7 @@ fn rig() -> Rig {
         let mut command = Command::new(rust_bin("nyx-admin"));
         command.args([
             "--server",
-            &format!("ws://127.0.0.1:{http_port}"),
+            &format!("ws://127.0.0.1:{admin_port}"),
             "--identity",
             key_path.to_str().expect("utf8"),
         ]);
@@ -371,7 +372,7 @@ fn rig() -> Rig {
         admin,
         agent,
         ui,
-        ws_url: format!("ws://127.0.0.1:{http_port}"),
+        ws_url: format!("ws://127.0.0.1:{admin_port}"),
         key_path,
         gateway: format!("127.0.0.1:{gateway_port}"),
         pubkey,

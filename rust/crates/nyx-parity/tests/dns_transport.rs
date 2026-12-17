@@ -144,15 +144,16 @@ fn dns_tunnel_carries_tasks_and_results() {
         command
     });
 
-    let (ws_port, dns_port) = {
+    let (ws_port, admin_port, dns_port) = {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let text = server.text();
-            if let (Some(ws), Some(dns)) = (
+            if let (Some(ws), Some(admin), Some(dns)) = (
                 port_after(&text, "listening on "),
+                port_after(&text, "admin listening on "),
                 port_after(&text, "dns listening on "),
             ) {
-                break (ws, dns);
+                break (ws, admin, dns);
             }
             assert!(Instant::now() < deadline, "server did not start: {text:?}");
             std::thread::sleep(Duration::from_millis(25));
@@ -160,6 +161,7 @@ fn dns_tunnel_carries_tasks_and_results() {
     };
 
     let ws_url = format!("ws://127.0.0.1:{ws_port}");
+    let admin_url = format!("ws://127.0.0.1:{admin_port}");
     let mut agent = Proc::spawn({
         let mut command = bin_command("agent");
         command.args([
@@ -180,7 +182,7 @@ fn dns_tunnel_carries_tasks_and_results() {
         let mut command = bin_command("admin");
         command.args([
             "--server",
-            &ws_url,
+            &admin_url,
             "--identity",
             key_path.to_str().expect("utf8"),
         ]);

@@ -20,3 +20,10 @@ nyx-agent*.state
 *.key
 
 .codegraph/
+
+# runtime / secrets / local test artifacts
+.devtools/
+authorized_keys
+nyx-devices.db
+NUL
+*.h264

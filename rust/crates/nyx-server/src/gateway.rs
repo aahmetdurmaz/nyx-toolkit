@@ -16,6 +16,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 pub struct GatewayConfig {
     pub http_port: u16,
+    pub tcp_port: Option<u16>,
+    pub tcp_only: bool,
     pub dns_port: Option<u16>,
     pub beacon_port: Option<u16>,
     pub mail: Option<MailSpec>,
@@ -166,6 +168,8 @@ async fn converse(
     let endpoints = Endpoints {
         ip: local_ip.to_string(),
         http_port: config.http_port,
+        tcp_port: config.tcp_port,
+        tcp_only: config.tcp_only,
         dns_port: config.dns_port,
         mail: config.mail.as_ref(),
         default_transport: &config.default_transport,

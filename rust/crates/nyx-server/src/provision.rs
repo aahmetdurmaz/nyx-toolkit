@@ -5,10 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-pub const TRANSPORTS: [&str; 5] = ["ws", "poll", "dns", "mail-imap", "mail-pop"];
+pub const TRANSPORTS: [&str; 6] = ["ws", "tcp", "poll", "dns", "mail-imap", "mail-pop"];
 
 pub fn transport_supports_pty(name: &str) -> bool {
-    name.eq_ignore_ascii_case("ws")
+    name.eq_ignore_ascii_case("ws") || name.eq_ignore_ascii_case("tcp")
 }
 
 pub fn is_transport(name: &str) -> bool {
@@ -18,6 +18,7 @@ pub fn is_transport(name: &str) -> bool {
 pub fn normalize_transport(name: &str) -> Option<&'static str> {
     match name.trim().to_ascii_lowercase().as_str() {
         "ws" | "websocket" | "socket" => Some("ws"),
+        "tcp" | "raw" | "raw-tcp" | "tcp-raw" => Some("tcp"),
         "poll" | "http" | "http-poll" | "pull" => Some("poll"),
         "dns" | "udp" => Some("dns"),
         "mail" | "mail-imap" | "imap" => Some("mail-imap"),
@@ -72,6 +73,11 @@ impl ProvisionStore {
                     id TEXT PRIMARY KEY,
                     mode TEXT NOT NULL,
                     interval_secs INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_protocol (
+                    id TEXT PRIMARY KEY,
+                    protocol TEXT NOT NULL,
                     updated_at INTEGER NOT NULL
                 );",
             )
@@ -227,6 +233,35 @@ impl ProvisionStore {
         Ok(())
     }
 
+    /// Wire protocol for this agent: `nyx` (binary, default) or `json`.
+    pub fn protocol(&self, agent: &str) -> String {
+        let Ok(conn) = self.conn() else {
+            return "nyx".to_string();
+        };
+        conn.query_row(
+            "SELECT protocol FROM agent_protocol WHERE id = ?1",
+            params![agent],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .filter(|value| value == "nyx" || value == "json")
+        .unwrap_or_else(|| "nyx".to_string())
+    }
+
+    pub fn set_protocol(&self, agent: &str, protocol: &str) -> Result<(), String> {
+        let now = now_ms();
+        self.conn()?
+            .execute(
+                "INSERT INTO agent_protocol (id, protocol, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET protocol = ?2, updated_at = ?3",
+                params![agent, protocol, now],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     pub fn remove(&self, id: &str) -> Result<(), String> {
         let conn = self.conn()?;
         conn.execute("DELETE FROM agents WHERE id = ?1", params![id])
@@ -234,6 +269,8 @@ impl ProvisionStore {
         conn.execute("DELETE FROM agent_tags WHERE id = ?1", params![id])
             .map_err(|error| error.to_string())?;
         conn.execute("DELETE FROM agent_beacon WHERE id = ?1", params![id])
+            .map_err(|error| error.to_string())?;
+        conn.execute("DELETE FROM agent_protocol WHERE id = ?1", params![id])
             .map_err(|error| error.to_string())?;
         Ok(())
     }
@@ -264,6 +301,8 @@ pub struct MailSpec {
 pub struct Endpoints<'a> {
     pub ip: String,
     pub http_port: u16,
+    pub tcp_port: Option<u16>,
+    pub tcp_only: bool,
     pub dns_port: Option<u16>,
     pub mail: Option<&'a MailSpec>,
     pub default_transport: &'a str,
@@ -312,6 +351,12 @@ pub fn build_config(
     previous: Option<&Value>,
 ) -> (String, Value) {
     let mut transport = transport.to_string();
+    if endpoints.tcp_only && transport == "dns" {
+        transport = "poll".to_string();
+    }
+    if transport == "tcp" && endpoints.tcp_port.is_none() {
+        transport = "poll".to_string();
+    }
     if transport == "dns" && endpoints.dns_port.is_none() {
         transport = "poll".to_string();
     }
@@ -337,6 +382,9 @@ pub fn build_config(
     if !is_transport(&transport) {
         transport = endpoints.default_transport.to_string();
     }
+    if endpoints.tcp_only && transport == "dns" {
+        transport = "poll".to_string();
+    }
     if !is_transport(&transport) {
         transport = "poll".to_string();
     }
@@ -354,11 +402,40 @@ pub fn build_config(
         .map(str::to_string)
         .unwrap_or_else(|| random_hex(8));
 
-    let ws_url = format!("ws://{}:{}", endpoints.ip, endpoints.http_port);
-    let http_url = format!("http://{}:{}", endpoints.ip, endpoints.http_port);
-    let dns_server = endpoints
-        .dns_port
-        .map(|port| format!("{}:{port}", endpoints.ip));
+    // An origin carrying a scheme means the agent reached us through a
+    // proxy/tunnel: keep the public URL and don't advertise raw UDP/TCP
+    // endpoints that such a path cannot carry.
+    let proxied = endpoints.ip.contains("://");
+    let (ws_url, http_url) = if proxied {
+        let origin = endpoints.ip.trim_end_matches('/').to_string();
+        let ws = if let Some(rest) = origin.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = origin.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            origin.clone()
+        };
+        (ws, origin)
+    } else {
+        (
+            format!("ws://{}:{}", endpoints.ip, endpoints.http_port),
+            format!("http://{}:{}", endpoints.ip, endpoints.http_port),
+        )
+    };
+    let tcp_server = if proxied {
+        None
+    } else {
+        endpoints
+            .tcp_port
+            .map(|port| format!("{}:{port}", endpoints.ip))
+    };
+    let dns_server = if proxied {
+        None
+    } else {
+        endpoints
+            .dns_port
+            .map(|port| format!("{}:{port}", endpoints.ip))
+    };
     let mail = endpoints.mail.and_then(|mail| {
         let read = if transport == "mail-pop" {
             mail.pop.clone()
@@ -388,8 +465,11 @@ pub fn build_config(
         "dnsSuffix": endpoints.dns_suffix,
         "wsUrl": ws_url,
         "httpUrl": http_url,
+        "tcpServer": tcp_server,
+        "tcpOnly": endpoints.tcp_only,
         "dnsServer": dns_server,
         "mail": mail,
+        "protocol": "nyx",
         "beacon": {
             "mode": "periodic",
             "intervalSec": 60,
@@ -405,6 +485,10 @@ pub fn build_config(
         },
     });
     (transport, config)
+}
+
+pub fn apply_protocol(config: &mut Value, store: &ProvisionStore, agent_id: &str) {
+    config["protocol"] = json!(store.protocol(agent_id));
 }
 
 pub fn apply_beacon(
@@ -434,6 +518,7 @@ pub fn provision(
     let previous = stored.as_ref().and_then(|row| row.config.clone());
     let (transport, mut config) = build_config(agent_id, &desired, endpoints, previous.as_ref());
     apply_beacon(&mut config, store, agent_id, endpoints);
+    apply_protocol(&mut config, store, agent_id);
     let _ = store.save_config(agent_id, &transport, &config);
     (transport, config)
 }
@@ -476,6 +561,8 @@ mod tests {
         let endpoints = Endpoints {
             ip: "10.0.0.5".into(),
             http_port: 8080,
+            tcp_port: None,
+            tcp_only: false,
             dns_port: None,
             mail: None,
             default_transport: "ws",
@@ -496,6 +583,8 @@ mod tests {
         let endpoints = Endpoints {
             ip: "10.0.0.5".into(),
             http_port: 8080,
+            tcp_port: None,
+            tcp_only: false,
             dns_port: None,
             mail: None,
             default_transport: "poll",

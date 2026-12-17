@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::access::{self, AccessPolicy, Firewall, FirewallMode, PortRule, Rules};
 use crate::admin_auth::AuthorizedKeys;
 use crate::config::{self, FileConfig};
-use crate::{api_app, app, AppState};
+use crate::{admin_app, api_app, app, AppState};
 use tokio::io::AsyncBufReadExt;
 
 #[derive(clap::Args)]
@@ -22,6 +22,23 @@ pub struct ServeArgs {
     /// OpenSSH public keys allowed to connect as admin (`authorized_keys`).
     #[arg(long)]
     admin_keys: Option<PathBuf>,
+    /// Admin channel bind address; loopback by default so it never leaves the host.
+    #[arg(long)]
+    admin_bind: Option<String>,
+    /// Admin channel port (default: --port + 3). The operator WS lives here, not on the agent port.
+    #[arg(long)]
+    admin_port: Option<u16>,
+    /// Do not open the admin channel at all.
+    #[arg(long)]
+    no_admin: bool,
+    /// Raw TCP agent listener port (default: --port + 4, 0 = ephemeral). Agents use it with
+    /// `--transport tcp`; every frame is Noise-encrypted on one socket.
+    #[arg(long)]
+    tcp_port: Option<u16>,
+    /// Disable every UDP listener (DNS tunnel and beacon) and stop handing those endpoints to
+    /// agents. Everything then flows over TCP, which is what tunnel ingress can carry.
+    #[arg(long)]
+    tcp_only: bool,
     /// DNS TXT tunnel UDP port; on by default (0 = ephemeral).
     #[arg(long)]
     dns_port: Option<u16>,
@@ -30,6 +47,9 @@ pub struct ServeArgs {
     /// Where downloaded files are reassembled.
     #[arg(long)]
     downloads_dir: Option<PathBuf>,
+    /// S3 transfer endpoint, e.g. http://127.0.0.1:8333 (overrides [transfer].s3_endpoint)
+    #[arg(long)]
+    s3_endpoint: Option<String>,
     /// Mail transport: SMTP endpoint for sending, e.g. 127.0.0.1:25
     #[arg(long)]
     mail_smtp: Option<String>,
@@ -159,6 +179,11 @@ pub struct ServeArgs {
 struct Settings {
     http_bind: String,
     http_port: u16,
+    admin_bind: String,
+    admin_port: u16,
+    no_admin: bool,
+    tcp_port: Option<u16>,
+    tcp_only: bool,
     token: String,
     admin_keys: PathBuf,
     downloads_dir: PathBuf,
@@ -186,6 +211,7 @@ struct Settings {
     gateway_port: Option<u16>,
     default_transport: String,
     poll: config::PollSection,
+    transfer: config::TransferSection,
     ui_token: Option<String>,
     ui_bind: String,
     ui_port: u16,
@@ -325,6 +351,14 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             .clone()
             .unwrap_or_else(|| file.server.bind.clone()),
         http_port: args.port.unwrap_or(file.server.port),
+        admin_bind: args
+            .admin_bind
+            .clone()
+            .unwrap_or_else(|| file.server.admin_bind.clone()),
+        admin_port: args.admin_port.unwrap_or(file.server.admin_port),
+        no_admin: args.no_admin,
+        tcp_port: args.tcp_port.or(file.server.tcp_port),
+        tcp_only: args.tcp_only || file.server.tcp_only,
         token,
         admin_keys: args
             .admin_keys
@@ -409,6 +443,13 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
             attach_max_secs: args.poll_attach_max.unwrap_or(file.poll.attach_max_secs),
             ..file.poll.clone()
         },
+        transfer: config::TransferSection {
+            s3_endpoint: args
+                .s3_endpoint
+                .clone()
+                .or_else(|| file.transfer.s3_endpoint.clone()),
+            ..file.transfer.clone()
+        },
         ui_token,
         ui_bind: args.ui_bind.clone().unwrap_or_else(|| file.ui.bind.clone()),
         ui_port: args.ui_port.unwrap_or(file.ui.port),
@@ -454,6 +495,35 @@ fn looks_loopback(bind: &str) -> bool {
     bind.parse().map(access::is_loopback).unwrap_or(false)
 }
 
+/// Bind the admin listener on a port that is not already used by another
+/// listener. On Windows a loopback bind can silently share a port with a
+/// 0.0.0.0 bind, so a successful bind alone is not proof of a free port.
+async fn bind_admin(
+    bind: &str,
+    wanted: u16,
+    explicit: bool,
+    used: &[u16],
+) -> std::io::Result<tokio::net::TcpListener> {
+    if explicit || wanted != 0 {
+        let listener = tokio::net::TcpListener::bind((bind, wanted)).await?;
+        if !used.contains(&wanted) {
+            return Ok(listener);
+        }
+        if explicit {
+            return Ok(listener);
+        }
+        drop(listener);
+    }
+    for _ in 0..64 {
+        let listener = tokio::net::TcpListener::bind((bind, 0)).await?;
+        let port = listener.local_addr()?.port();
+        if !used.contains(&port) {
+            return Ok(listener);
+        }
+    }
+    Err(std::io::Error::other("no free admin port"))
+}
+
 fn derived(base: u16, offset: u16, requested: u16) -> u16 {
     if requested != 0 {
         requested
@@ -463,6 +533,7 @@ fn derived(base: u16, offset: u16, requested: u16) -> u16 {
         0
     }
 }
+
 
 pub async fn run(args: ServeArgs) {
     let settings = match resolve(&args) {
@@ -503,7 +574,9 @@ pub async fn run(args: ServeArgs) {
         &settings.campaign,
     ));
     println!("noise public key: {}", state.noise_keys.public_hex());
+    state.load_devices();
     *state.poll.lock().expect("poll settings") = settings.poll.clone();
+    *state.transfer.lock().expect("transfer settings") = settings.transfer.clone();
     state
         .registry
         .set_offline_after(settings.poll.offline_after_ms());
@@ -583,32 +656,69 @@ pub async fn run(args: ServeArgs) {
     tracing::info!(bind = %settings.http_bind, port, "http/websocket listener up");
 
     let mut dns_bound: Option<u16> = None;
-    match crate::dns::start(state.clone(), &settings.dns_bind, settings.dns_port).await {
-        Ok(port) => {
-            dns_bound = Some(port);
-            println!("dns listening on {port}");
-            tracing::info!(bind = %settings.dns_bind, port, "dns tunnel listener up");
-        }
-        Err(error) => {
-            eprintln!(
-                "dns bind on {}:{}: {error} (dns disabled)",
-                settings.dns_bind, settings.dns_port
-            );
+    if settings.tcp_only {
+        println!("tcp-only: dns tunnel disabled");
+        tracing::info!("dns tunnel disabled by --tcp-only");
+    } else {
+        match crate::dns::start(state.clone(), &settings.dns_bind, settings.dns_port).await {
+            Ok(port) => {
+                dns_bound = Some(port);
+                println!("dns listening on {port}");
+                tracing::info!(bind = %settings.dns_bind, port, "dns tunnel listener up");
+            }
+            Err(error) => {
+                eprintln!(
+                    "dns bind on {}:{}: {error} (dns disabled)",
+                    settings.dns_bind, settings.dns_port
+                );
+            }
         }
     }
 
     let mut beacon_bound: Option<u16> = None;
-    match crate::beacon::start(state.clone(), &settings.dns_bind, settings.beacon_port).await {
-        Ok(port) => {
-            beacon_bound = Some(port);
-            println!("beacon listening on {port}");
-            tracing::info!(bind = %settings.dns_bind, port, "beacon listener up");
+    if settings.tcp_only {
+        println!("tcp-only: beacon disabled");
+        tracing::info!("beacon disabled by --tcp-only");
+    } else {
+        match crate::beacon::start(state.clone(), &settings.dns_bind, settings.beacon_port).await {
+            Ok(port) => {
+                beacon_bound = Some(port);
+                println!("beacon listening on {port}");
+                tracing::info!(bind = %settings.dns_bind, port, "beacon listener up");
+            }
+            Err(error) => {
+                eprintln!(
+                    "beacon bind on {}:{}: {error} (beacons disabled)",
+                    settings.dns_bind, settings.beacon_port
+                );
+            }
         }
-        Err(error) => {
-            eprintln!(
-                "beacon bind on {}:{}: {error} (beacons disabled)",
-                settings.dns_bind, settings.beacon_port
-            );
+    }
+
+    let mut tcp_bound: Option<u16> = None;
+    if let Some(requested) = settings.tcp_port {
+        let bind_port = if requested != 0 {
+            requested
+        } else if settings.http_port != 0 && port != 0 {
+            derived(port, 4, 0)
+        } else {
+            // An ephemeral main port means a derived port would collide with
+            // whatever the OS hands out next; ask for an ephemeral one too.
+            0
+        };
+        let explicit = requested != 0;
+        match crate::tcp::start(state.clone(), &settings.http_bind, bind_port, explicit).await {
+            Ok(bound) => {
+                tcp_bound = Some(bound);
+                println!("tcp listening on {bound}");
+                tracing::info!(bind = %settings.http_bind, port = bound, "raw tcp agent listener up");
+            }
+            Err(error) => {
+                eprintln!(
+                    "tcp bind on {}:{bind_port}: {error} (tcp transport disabled)",
+                    settings.http_bind
+                );
+            }
         }
     }
 
@@ -659,6 +769,8 @@ pub async fn run(args: ServeArgs) {
     };
     let gateway_config = crate::gateway::GatewayConfig {
         http_port: port,
+        tcp_port: tcp_bound,
+        tcp_only: settings.tcp_only,
         dns_port: dns_bound,
         beacon_port: beacon_bound,
         mail: mail_spec,
@@ -697,6 +809,65 @@ pub async fn run(args: ServeArgs) {
         }
     }
 
+    if !settings.no_admin {
+        let admin_port = if settings.admin_port != 0 {
+            settings.admin_port
+        } else if settings.http_port != 0 && port != 0 {
+            derived(port, 3, 0)
+        } else {
+            0
+        };
+        let explicit = settings.admin_port != 0;
+        let mut used = vec![port, settings.ui_port];
+        if let Some(gateway) = gateway_bound {
+            used.push(gateway);
+        }
+        if let Some(tcp) = tcp_bound {
+            used.push(tcp);
+        }
+        if let Some(dns) = dns_bound {
+            used.push(dns);
+        }
+        if let Some(beacon) = beacon_bound {
+            used.push(beacon);
+        }
+        let admin_listener =
+            bind_admin(&settings.admin_bind, admin_port, explicit, &used).await;
+        match admin_listener {
+            Ok(admin_listener) => {
+                let bound = admin_listener.local_addr().expect("admin addr").port();
+                println!("admin listening on {bound}");
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let _ = axum::serve(
+                        admin_listener,
+                        admin_app(state)
+                            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                    )
+                    .await;
+                });
+                if looks_loopback(&settings.admin_bind) {
+                    tracing::info!(port = bound, "admin channel up (loopback only)");
+                    println!(
+                        "admin kanali: ws://127.0.0.1:{bound}/admin (uzaktan: ssh -L {bound}:127.0.0.1:{bound} <kullanici>@<sunucu>)"
+                    );
+                } else {
+                    tracing::warn!(bind = %settings.admin_bind, port = bound, "admin channel exposed on the network");
+                    println!(
+                        "uyari: admin kanali {}:{} uzerinde acik",
+                        settings.admin_bind, bound
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "admin bind on {}:{admin_port}: {error} (admin channel disabled)",
+                    settings.admin_bind
+                );
+            }
+        }
+    }
+
     let mut ui_bound: Option<u16> = None;
     if settings.ui_token.is_some() {
         let ui_port = if settings.ui_port != 0 {
@@ -722,8 +893,8 @@ pub async fn run(args: ServeArgs) {
                 });
                 let loopback_only = looks_loopback(&settings.ui_bind);
                 if loopback_only {
-                    tracing::info!(port = bound, "web ui and rest api up (loopback only)");
-                    println!("web ui: http://127.0.0.1:{bound}/api/ui");
+                    tracing::info!(port = bound, "rest api up (loopback only)");
+                    println!("rest api: http://127.0.0.1:{bound}/api/health");
                     println!(
                         "uzaktan erisim: ssh -L {bound}:127.0.0.1:{bound} <kullanici>@<sunucu>"
                     );
@@ -819,6 +990,9 @@ pub async fn run(args: ServeArgs) {
         }
         if let Some(ui) = ui_bound {
             ports.push(PortRule::tcp(ui));
+        }
+        if let Some(tcp) = tcp_bound {
+            ports.push(PortRule::tcp(tcp));
         }
         if let Some(dns) = dns_bound {
             ports.push(PortRule::udp(dns));

@@ -29,9 +29,21 @@ impl PtyShell {
             })
             .map_err(to_io)?;
 
-        let mut command = CommandBuilder::new("powershell.exe");
-        command.arg("-NoLogo");
-        command.arg("-NoProfile");
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = CommandBuilder::new("powershell.exe");
+            command.arg("-NoLogo");
+            command.arg("-NoProfile");
+            command
+        };
+        #[cfg(not(windows))]
+        let command = {
+            let program = std::env::var("SHELL")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "/bin/sh".to_string());
+            CommandBuilder::new(program)
+        };
         let child = pair.slave.spawn_command(command).map_err(to_io)?;
         drop(pair.slave);
 

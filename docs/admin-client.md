@@ -6,7 +6,19 @@ sunucuya bağlanır; erişim yalnızca **SSH anahtarı** ile onaylanır.
 ## Model
 
 ```
-nyx-admin ──WS /admin (SSH key challenge-response)──► nyx-server ◄──WS/HTTP── nyx-agent
+nyx-admin ──WS /admin (SSH key challenge-response)──► nyx-server (ayrı admin portu) ◄──WS/HTTP── nyx-agent
+```
+
+Admin kanalı agent portunda **değildir**: `--admin-bind` (varsayılan
+`127.0.0.1`) ve `--admin-port` (varsayılan `port+3`, yani `8083`) ile açılan
+ayrı bir dinleyicidir. `--no-admin` ile tamamen kapatılabilir. Varsayılan
+loopback bind dışarıya kapalıdır; uzaktan erişim SSH tüneli ya da ayrı bir
+Cloudflare Access korumalı hostname ile yapılır.
+
+```bash
+# yerel/SSH tüneli üzerinden
+nyx-admin --server ws://127.0.0.1:8083 --identity ~/.ssh/nyx_admin
+# ssh -L 8083:127.0.0.1:8083 kullanici@sunucu
 ```
 
 - Agent'lar paylaşılan token ile bağlanır (değişmedi).

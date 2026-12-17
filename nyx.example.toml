@@ -2,9 +2,20 @@
 # Komut satırı argümanları bu dosyayı ezer.
 
 [server]
-# Ajanların (ws/poll) ve admin kanalının bağlandığı adres.
+# Ajanların (ws/poll) bağlandığı adres. Admin kanalı burada DEĞİL, ayrı
+# dinleyicide (aşağıda admin_bind/admin_port).
 bind = "0.0.0.0"
 port = 8080
+# Admin kanalı (nyx-admin / operatör WS). Varsayılan loopback; dışarı açmayın.
+# Uzaktan erişim: ssh -L 8083:127.0.0.1:8083 kullanici@sunucu
+admin_bind = "127.0.0.1"
+# admin_port verilmezse port + 3
+# admin_port = 8083
+# Ham TCP agent dinleyicisi; verilmezse açılmaz. 0 = boş port.
+# tcp_port = 8084
+# UDP dinleyicilerini (DNS tüneli + beacon) kapat, her şey TCP üzerinden aksın
+# (Cloudflare Tunnel gibi yalnızca TCP taşıyan tüneller için).
+# tcp_only = false
 # Provisioning gateway.
 gateway_bind = "0.0.0.0"
 # gateway_port verilmezse port + 1
@@ -35,9 +46,10 @@ dns_suffix = "nyxt"                    # DNS tunel son eki; kampanya basina degi
 beacon_port = 0
 # session_ttl_secs = 43200   # 12 saat; her check-in'de yenilenir
 # enroll_ttl_secs = 3600     # enrollment token ömrü
-# Provisioning kaydı olmayan agent'lara verilecek varsayılan taşıma.
-# Varsayılan: poll (WS yalnızca --transport ws veya operatör attach'i ile).
-default_transport = "poll"
+# Provisioning kaydı olmayan (ilk kurulum) agent'lara verilecek varsayılan
+# taşıma. tcp_port aşağıda ayarlıysa tcp seçilir (NYX binary protokolüyle,
+# o zaten her taşımada varsayılan); tcp_port boşsa otomatik poll'a düşer.
+default_transport = "tcp"
 
 [poll]
 # Agent'ların poll periyodu (sn) ve periyot içindeki zaman dilimi sayısı.
@@ -54,6 +66,25 @@ max_rps = 5000
 # Operatörün açtığı canlı WS oturumunun boşta ve mutlak ömrü (sn).
 attach_ttl_secs = 300
 attach_max_secs = 7200
+
+[transfer]
+# Playbook'lardaki `copy` görevi dosyayı buradan hedefe gönderir.
+# sftp: cihaz'ın (agentless/SSH) zaten açık olan bağlantısı üzerinden
+#       direkt gönderir — ek kurulum gerekmez, ama sadece cihazlar için
+#       çalışır (agent'larda SSH sunucusu yok).
+sftp = true
+# s3: SeaweedFS, MinIO, AWS S3 vb. herhangi bir S3-uyumlu bucket.
+# Server dosyayı buraya yükler, imzalı bir URL üretir, hedef de bunu
+# `curl`/`Invoke-WebRequest` ile indirir — agent'a yeni kod eklemez.
+# Agent hedeflere copy sadece bu yolla çalışır. İkisi de açık bırakılabilir;
+# bir cihaz için sftp varsa o öncelikli olur.
+# s3_endpoint = "http://seaweedfs.local:8333"
+# s3_bucket = "nyx-transfer"
+# s3_access_key = "..."
+# s3_secret_key = "..."
+# s3_region = "us-east-1"
+# s3_presign_ttl_secs = 300
+# s3_path_style = true
 
 [ui]
 # Operatör arayüzü AYRI bir dinleyicidir ve varsayılan olarak sadece

@@ -98,6 +98,11 @@ fn route_frame(state: &AppState, agent: &str, value: &Value) {
         Some("ack") => {
             state.ack_message(agent, value);
         }
+        Some(nyx_protocol::msg::LOG) => {
+            let level = value.get("level").and_then(Value::as_str).unwrap_or("info");
+            let message = value.get("message").and_then(Value::as_str).unwrap_or("");
+            state.registry.push_agent_log(agent, level, message);
+        }
         _ => {
             crate::downloads::route_frame(state, agent, value);
         }

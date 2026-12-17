@@ -6,16 +6,22 @@ pub mod api;
 pub mod attach;
 pub mod beacon;
 pub mod config;
+pub mod crypto;
+pub mod devices;
 pub mod dns;
 pub mod downloads;
 pub mod gateway;
+pub mod link;
 pub mod logging;
 pub mod mail;
 pub mod mesh;
+pub mod playbook;
 pub mod pollplan;
 pub mod provision;
 pub mod run;
 pub mod stage;
+pub mod tcp;
+pub mod transfer;
 pub mod ws;
 
 pub use nyx_identity as session;
@@ -95,6 +101,32 @@ pub struct AppState {
     pub http_port: AtomicU16,
     pub attaches: Mutex<HashMap<String, attach::Entry>>,
     pub uninstalling: Mutex<HashSet<String>>,
+    pub device_key: [u8; 32],
+    pub device_store: Arc<devices::DeviceStore>,
+    pub playbook_runs: Mutex<HashMap<u64, Arc<playbook::RunState>>>,
+    pub next_run_id: AtomicU64,
+    pub transfer: Mutex<crate::config::TransferSection>,
+    /// Per-agent "latest access unit" channel for the screen-view relay.
+    /// A `tokio::sync::watch` channel is most-recent-wins by construction:
+    /// if the agent pushes AUs faster than a viewer's forwarder drains the
+    /// channel, the forwarder's next `changed().await` simply sees the
+    /// newest one — older AUs are dropped. Dropping a non-key AU is only
+    /// safe to *decode* starting from the next IDR, so the admin.rs
+    /// forwarder additionally tracks in-flight writer bytes and, once a
+    /// drop happens, discards everything up to the next `key` AU instead
+    /// of forwarding a broken inter-frame chain. See `admin.rs`.
+    pub screen_channels: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Arc<ScreenAu>>>>>,
+    /// In-progress access unit being reassembled from `screen-frame` parts,
+    /// per agent, before it is handed to `screen_channels`.
+    pub screen_accum: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+/// One relayed access unit plus whether it is safe to resume decoding from
+/// (contains an IDR slice).
+#[derive(Default)]
+pub struct ScreenAu {
+    pub key: bool,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -138,6 +170,20 @@ impl AppState {
             .load_or_create()
             .unwrap_or_else(|error| panic!("noise key: {error}"));
         let db_path_for_broker = db_path.clone();
+        let stem = db_path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("nyx")
+            .to_string();
+        let mut devices_db_path = db_path.clone();
+        devices_db_path.set_file_name(format!("{stem}-devices.db"));
+        let mut device_key_path = db_path.clone();
+        device_key_path.set_file_name(format!("{stem}-device.key"));
+        let device_key = crypto::DeviceKey::new(device_key_path)
+            .load_or_create()
+            .unwrap_or_else(|error| panic!("device key: {error}"));
+        let device_store = devices::DeviceStore::open(&devices_db_path)
+            .unwrap_or_else(|error| panic!("devices db: {error}"));
         Self {
             registry: Arc::new(Registry::new()),
             token,
@@ -173,6 +219,61 @@ impl AppState {
             http_port: AtomicU16::new(0),
             attaches: Mutex::new(HashMap::new()),
             uninstalling: Mutex::new(HashSet::new()),
+            device_key,
+            device_store: Arc::new(device_store),
+            playbook_runs: Mutex::new(HashMap::new()),
+            next_run_id: AtomicU64::new(0),
+            transfer: Mutex::new(crate::config::TransferSection::default()),
+            screen_channels: Mutex::new(HashMap::new()),
+            screen_accum: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Reassemble one `screen-frame` part. When `last` completes the
+    /// access unit, hand it to every subscribed viewer's queue. Each viewer
+    /// has its own unbounded queue so no inter-frame AU is ever skipped
+    /// silently (a watch channel would overwrite pending AUs and break the
+    /// decoder's reference chain); the forwarder in admin.rs bounds memory
+    /// by draining eagerly and, on overflow, resynchronising on a keyframe.
+    pub fn push_screen_part(&self, agent: &str, last: bool, key: bool, bytes: Vec<u8>) {
+        let mut accum = self.screen_accum.lock().expect("screen accum");
+        let buf = accum.entry(agent.to_string()).or_default();
+        buf.extend_from_slice(&bytes);
+        if !last {
+            return;
+        }
+        let au_bytes = std::mem::take(buf);
+        drop(accum);
+        let mut channels = self.screen_channels.lock().expect("screen channels");
+        let listeners = channels.entry(agent.to_string()).or_default();
+        let au = Arc::new(ScreenAu { key, bytes: au_bytes });
+        listeners.retain(|tx| tx.send(au.clone()).is_ok());
+    }
+
+    /// Subscribe a viewer to an agent's screen stream; receives every access
+    /// unit in order from now on.
+    pub fn screen_subscribe(&self, agent: &str) -> mpsc::UnboundedReceiver<Arc<ScreenAu>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut channels = self.screen_channels.lock().expect("screen channels");
+        channels.entry(agent.to_string()).or_default().push(tx);
+        rx
+    }
+
+    /// Load devices persisted by a previous run into the live registry, with
+    /// their status reset to `unknown` until the next check.
+    pub fn load_devices(&self) {
+        for stored in self.device_store.list() {
+            self.registry.upsert_device(nyx_registry::Device {
+                id: stored.id,
+                host: stored.host,
+                port: stored.port,
+                user: stored.user,
+                method: stored.method,
+                tags: stored.tags,
+                status: nyx_registry::DeviceStatus::Unknown,
+                last_error: None,
+                last_checked: 0,
+            });
         }
     }
 
@@ -339,6 +440,15 @@ impl AppState {
         );
     }
 
+    /// Deliver a message (e.g. `admin-screen-monitors-result`) to every
+    /// connected admin socket.
+    pub fn broadcast_to_admins(&self, value: Value) {
+        let admins = self.pty_admins.lock().expect("pty admins");
+        for entry in admins.values() {
+            let _ = entry.events.send(value.clone());
+        }
+    }
+
     pub fn set_session_mode(&self, agent: &str, transport: &str, pty: bool) {
         let mut admins = self.pty_admins.lock().expect("pty admins");
         for entry in admins.values_mut() {
@@ -474,6 +584,60 @@ struct PollQuery {
     agent: Option<String>,
 }
 
+/// Build the origin an agent used to reach us. Behind a tunnel or proxy the
+/// socket peer is the local proxy, so prefer the Host header (and its
+/// forwarded scheme) when it names a non-loopback address. Returns either
+/// `scheme://host` (proxy/tunnel) or the plain peer IP (direct).
+pub fn agent_origin(peer: std::net::IpAddr, headers: &HeaderMap) -> String {
+    let host = headers
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .and_then(|value| {
+            let name = value
+                .rsplit_once(':')
+                .map(|(name, _)| name)
+                .unwrap_or(value.as_str())
+                .trim_matches(['[', ']'])
+                .to_string();
+            if name.is_empty() || name.eq_ignore_ascii_case("localhost") {
+                return None;
+            }
+            match name.parse::<std::net::IpAddr>() {
+                Ok(ip) if access::is_loopback(ip) => None,
+                _ => Some(name),
+            }
+        });
+    let Some(host) = host else {
+        return peer.to_string();
+    };
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| value == "https" || value == "http")
+        .unwrap_or_else(|| "http".to_string());
+    format!("{scheme}://{host}")
+}
+
+/// Record the origin an agent used to reach us; reconfigure/attach frames
+/// hand this back so the agent can reconnect through the same path.
+pub fn record_agent_endpoint(
+    state: &AppState,
+    agent: &str,
+    peer: std::net::IpAddr,
+    headers: &HeaderMap,
+) {
+    let origin = agent_origin(peer, headers);
+    state
+        .agent_ips
+        .lock()
+        .expect("agent ips")
+        .insert(agent.to_string(), origin);
+}
+
 async fn poll(
     State(state): State<Arc<AppState>>,
     Query(query): Query<PollQuery>,
@@ -485,11 +649,28 @@ async fn poll(
         return bad_request("agent-required");
     };
     let settings = state.poll.lock().expect("poll settings").clone();
-    state
-        .agent_ips
-        .lock()
-        .expect("agent ips")
-        .insert(agent.clone(), peer.ip().to_string());
+    record_agent_endpoint(&state, &agent, peer.ip(), &headers);
+    // A poll with no body from an agent the server has never seen (usual
+    // after a server restart, since the registry lives in memory) means the
+    // agent thinks it is already registered. Tell it to send hello again
+    // instead of answering as if it were known.
+    if body.is_empty() && state.registry.get_agent(&agent).is_none() {
+        if header_is_nyx(&headers, ACCEPT) {
+            let packet = nyx_protocol::nyx::Packet::from_value(&json!({
+                "type": "hello-required",
+            }));
+            return (
+                [(CONTENT_TYPE, NYX_MIME)],
+                nyx_protocol::nyx::encode_bundle(&[packet]),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "hello-required" })),
+        )
+            .into_response();
+    }
     if !body.is_empty() && state.registry.get_agent(&agent).is_none() {
         let hello = if header_is_nyx(&headers, CONTENT_TYPE) {
             nyx_protocol::nyx::decode_bundle(&body)
@@ -713,6 +894,13 @@ fn process_result(state: &Arc<AppState>, agent: &str, value: &Value) -> Response
         return ok();
     }
 
+    if value.get("type").and_then(Value::as_str) == Some(nyx_protocol::msg::LOG) {
+        let level = value.get("level").and_then(Value::as_str).unwrap_or("info");
+        let message = value.get("message").and_then(Value::as_str).unwrap_or("");
+        state.registry.push_agent_log(agent, level, message);
+        return ok();
+    }
+
     if value.get("kind").and_then(Value::as_str) == Some("pty-out") {
         let Some(data) = value.get("data").and_then(Value::as_str) else {
             return bad_request("data-required");
@@ -823,8 +1011,11 @@ async fn not_found() -> Response {
 async fn ws_upgrade(
     ws: axum::extract::WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Response {
-    ws.on_upgrade(move |socket| ws::handle_socket(socket, state))
+    let origin = agent_origin(peer.ip(), &headers);
+    ws.on_upgrade(move |socket| ws::handle_socket(socket, state, origin))
 }
 
 fn forbidden(reason: &str) -> Response {
@@ -883,7 +1074,6 @@ pub fn app(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/", get(ws_upgrade))
-        .route("/admin", get(admin::upgrade))
         .route("/stage/{token}", get(crate::stage::download))
         .merge(protected)
         .fallback(not_found)
@@ -891,16 +1081,18 @@ pub fn app(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+pub fn admin_app(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(admin::upgrade))
+        .route("/admin", get(admin::upgrade))
+        .route("/health", get(health))
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(state.clone(), network_guard))
+        .with_state(state)
+}
+
 pub fn api_app(state: Arc<AppState>) -> Router {
     Router::new()
-        .route(
-            "/",
-            axum::routing::get(|| async { axum::response::Redirect::permanent("/api/ui") }),
-        )
-        .route(
-            "/ui",
-            axum::routing::get(|| async { axum::response::Redirect::permanent("/api/ui") }),
-        )
         .nest("/api", api::router())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), ui_guard))

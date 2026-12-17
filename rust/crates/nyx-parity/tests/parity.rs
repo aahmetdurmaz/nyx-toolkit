@@ -193,6 +193,20 @@ fn start_environment(name: &str, force_poll: bool, token: &str) -> Env {
     };
 
     let url = format!("ws://127.0.0.1:{port}");
+    let admin_url = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = server.text();
+            if let Some(rest) = text.split("admin listening on ").nth(1) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(admin) = digits.parse::<u16>() {
+                    break format!("ws://127.0.0.1:{admin}");
+                }
+            }
+            assert!(Instant::now() < deadline, "admin did not start: {text:?}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
     let mut agent_cmd = bin_command("agent");
     agent_cmd.args(["--server", &url, "--token", token, "--id", "a1"]);
     if force_poll {
@@ -204,7 +218,7 @@ fn start_environment(name: &str, force_poll: bool, token: &str) -> Env {
         let mut command = bin_command("admin");
         command.args([
             "--server",
-            &url,
+            &admin_url,
             "--identity",
             private_path.to_str().expect("utf8 path"),
         ]);
@@ -422,12 +436,25 @@ fn unauthorized_key_is_rejected() {
             std::thread::sleep(Duration::from_millis(25));
         }
     };
-    let url = format!("ws://127.0.0.1:{port}");
+    let admin_url = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = server.text();
+            if let Some(rest) = text.split("admin listening on ").nth(1) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(admin) = digits.parse::<u16>() {
+                    break format!("ws://127.0.0.1:{admin}");
+                }
+            }
+            assert!(Instant::now() < deadline, "admin did not start: {text:?}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
     let mut rogue = Proc::spawn({
         let mut command = bin_command("admin");
         command.args([
             "--server",
-            &url,
+            &admin_url,
             "--identity",
             rogue_private.to_str().expect("utf8 path"),
         ]);

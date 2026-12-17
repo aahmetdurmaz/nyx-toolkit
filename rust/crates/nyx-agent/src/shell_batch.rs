@@ -45,8 +45,7 @@ impl BatchShell {
     }
 
     async fn start(&mut self) -> std::io::Result<()> {
-        let mut child = Command::new("powershell.exe")
-            .args(["-NoLogo", "-NoProfile", "-Command", "-"])
+        let mut child = shell_command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -57,12 +56,15 @@ impl BatchShell {
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(read_into(stdout, tx.clone()));
         tokio::spawn(read_into(stderr, tx));
-        stdin
-            .write_all(
-                b"[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8\n",
-            )
-            .await?;
-        stdin.flush().await?;
+        #[cfg(windows)]
+        {
+            stdin
+                .write_all(
+                    b"[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8\n",
+                )
+                .await?;
+            stdin.flush().await?;
+        }
         self.child = Some(child);
         self.stdin = Some(stdin);
         self.rx = Some(rx);
@@ -98,7 +100,7 @@ impl BatchShell {
         while rx.try_recv().is_ok() {}
         {
             let stdin = self.stdin.as_mut().expect("stdin");
-            let script = format!("{cmd}\nWrite-Output \"{marker} $LASTEXITCODE\"\n");
+            let script = command_script(cmd, &marker);
             if stdin.write_all(script.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
                 self.reset().await;
                 return BatchResult {
@@ -144,6 +146,34 @@ impl BatchShell {
 impl Default for BatchShell {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn shell_command() -> Command {
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoLogo", "-NoProfile", "-Command", "-"]);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let program = std::env::var("NYX_SHELL")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        Command::new(program)
+    }
+}
+
+fn command_script(cmd: &str, marker: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!("{cmd}\nWrite-Output \"{marker} $LASTEXITCODE\"\n")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("{cmd}\nprintf '{marker} %s\\n' \"$?\"\n")
     }
 }
 

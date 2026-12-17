@@ -82,6 +82,12 @@ fn route_frame(state: &AppState, mailboxes: &Mailboxes, value: &Value) {
     let Some(agent) = value.get("agent").and_then(Value::as_str) else {
         return;
     };
+    if kind == nyx_protocol::msg::LOG {
+        let level = value.get("level").and_then(Value::as_str).unwrap_or("info");
+        let message = value.get("message").and_then(Value::as_str).unwrap_or("");
+        state.registry.push_agent_log(agent, level, message);
+        return;
+    }
     if kind == nyx_protocol::msg::DONE {
         let Some(task) = value.get("task").and_then(Value::as_u64) else {
             return;

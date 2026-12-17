@@ -13,6 +13,7 @@ pub const OFFLINE_MS: u64 = 45_000;
 pub enum Transport {
     Unknown,
     Ws,
+    Tcp,
     Poll,
     Dns,
     Mail,
@@ -26,6 +27,7 @@ impl Transport {
         } else {
             match lower.as_str() {
                 "ws" | "websocket" => Transport::Ws,
+                "tcp" | "raw-tcp" => Transport::Tcp,
                 "poll" | "http" | "pull" | "http-poll" => Transport::Poll,
                 "dns" | "udp" => Transport::Dns,
                 _ => Transport::Unknown,
@@ -37,11 +39,46 @@ impl Transport {
         match self {
             Transport::Unknown => "unknown",
             Transport::Ws => "ws",
+            Transport::Tcp => "tcp",
             Transport::Poll => "poll",
             Transport::Dns => "dns",
             Transport::Mail => "mail",
         }
     }
+}
+
+/// Connectivity state of an agentless device, as last checked by the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceStatus {
+    Unknown,
+    Connectable,
+    Unreachable,
+}
+
+impl DeviceStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceStatus::Unknown => "unknown",
+            DeviceStatus::Connectable => "connectable",
+            DeviceStatus::Unreachable => "unreachable",
+        }
+    }
+}
+
+/// A host the server reaches without a nyx-agent installed on it (SSH today).
+/// Lives alongside `Agent` in the fleet: the UI and the playbook engine
+/// address both kinds by id and tag.
+#[derive(Debug, Clone)]
+pub struct Device {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub method: String,
+    pub tags: Vec<String>,
+    pub status: DeviceStatus,
+    pub last_error: Option<String>,
+    pub last_checked: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +129,17 @@ pub struct Agent {
     pub connected: bool,
 }
 
+/// One info-level (or louder) log line reported by an agent, kept in a
+/// small ring buffer so the UI can show "what is this agent doing".
+#[derive(Debug, Clone)]
+pub struct LogLine {
+    pub ts: u64,
+    pub level: String,
+    pub message: String,
+}
+
+pub const MAX_AGENT_LOG_LINES: usize = 500;
+
 #[derive(Debug, Clone)]
 pub struct Task {
     pub id: u64,
@@ -139,6 +187,9 @@ impl Work {
 struct Inner {
     agents: HashMap<String, Agent>,
     order: Vec<String>,
+    devices: HashMap<String, Device>,
+    device_order: Vec<String>,
+    agent_logs: HashMap<String, VecDeque<LogLine>>,
     tasks: HashMap<u64, Task>,
     queues: HashMap<String, VecDeque<u64>>,
     pty_in: HashMap<String, Vec<String>>,
@@ -157,6 +208,9 @@ pub struct Registry {
     inner: Mutex<Inner>,
     now: Now,
     work_tx: broadcast::Sender<String>,
+    /// Fires whenever the agent list changes (join/leave/tags/beacon) so admin
+    /// views can refresh without polling.
+    change_tx: broadcast::Sender<()>,
 }
 
 fn system_now() -> u64 {
@@ -173,6 +227,7 @@ impl Registry {
 
     pub fn with_clock(now: Now) -> Self {
         let (work_tx, _) = broadcast::channel(1024);
+        let (change_tx, _) = broadcast::channel(64);
         Self {
             inner: Mutex::new(Inner {
                 offline_after: OFFLINE_MS,
@@ -180,6 +235,7 @@ impl Registry {
             }),
             now,
             work_tx,
+            change_tx,
         }
     }
 
@@ -212,6 +268,15 @@ impl Registry {
             poll::next_ms(plan, self.now(), interval_ms, min_next_ms),
             plan.section,
         )
+    }
+
+    /// Subscribe to agent-list change notifications (for admin UIs).
+    pub fn subscribe_changes(&self) -> broadcast::Receiver<()> {
+        self.change_tx.subscribe()
+    }
+
+    fn notify_change(&self) {
+        let _ = self.change_tx.send(());
     }
 
     pub fn subscribe_work(&self) -> broadcast::Receiver<String> {
@@ -251,6 +316,8 @@ impl Registry {
             inner.order.push(stored.id.clone());
         }
         inner.agents.insert(stored.id.clone(), stored.clone());
+        drop(inner);
+        self.notify_change();
         stored
     }
 
@@ -276,10 +343,14 @@ impl Registry {
     }
 
     pub fn set_transport(&self, agent_id: &str, transport: Transport) -> Option<Agent> {
-        let mut inner = self.lock();
-        let agent = inner.agents.get_mut(agent_id)?;
-        agent.transport = transport;
-        Some(agent.clone())
+        let cloned = {
+            let mut inner = self.lock();
+            let agent = inner.agents.get_mut(agent_id)?;
+            agent.transport = transport;
+            agent.clone()
+        };
+        self.notify_change();
+        Some(cloned)
     }
 
     pub fn touch_beacon(&self, agent_id: &str) -> Option<Agent> {
@@ -302,9 +373,18 @@ impl Registry {
     }
 
     pub fn set_connected(&self, agent_id: &str, connected: bool) {
-        let mut inner = self.lock();
-        if let Some(agent) = inner.agents.get_mut(agent_id) {
-            agent.connected = connected;
+        let changed = {
+            let mut inner = self.lock();
+            match inner.agents.get_mut(agent_id) {
+                Some(agent) if agent.connected != connected => {
+                    agent.connected = connected;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.notify_change();
         }
     }
 
@@ -318,14 +398,20 @@ impl Registry {
         inner.pty_in.remove(agent_id);
         inner.control.remove(agent_id);
         inner.waiters.remove(agent_id);
+        drop(inner);
+        self.notify_change();
         true
     }
 
     pub fn set_tags(&self, agent_id: &str, tags: Vec<String>) -> Option<Agent> {
-        let mut inner = self.lock();
-        let agent = inner.agents.get_mut(agent_id)?;
-        agent.tags = tags;
-        Some(agent.clone())
+        let cloned = {
+            let mut inner = self.lock();
+            let agent = inner.agents.get_mut(agent_id)?;
+            agent.tags = tags;
+            agent.clone()
+        };
+        self.notify_change();
+        Some(cloned)
     }
 
     pub fn is_agent_offline(&self, agent_id: &str) -> bool {
@@ -337,7 +423,7 @@ impl Registry {
                 let threshold = inner.offline_after.max(OFFLINE_MS);
                 let stale = now.saturating_sub(agent.last_seen) > threshold;
                 match agent.transport {
-                    Transport::Ws => {
+                    Transport::Ws | Transport::Tcp => {
                         let beaconed = agent.last_beacon > 0
                             && now.saturating_sub(agent.last_beacon) <= threshold;
                         (!agent.connected && !beaconed) || stale
@@ -346,6 +432,78 @@ impl Registry {
                 }
             }
         }
+    }
+
+    // -- Agentless devices ------------------------------------------------
+
+    pub fn upsert_device(&self, device: Device) -> Device {
+        let mut inner = self.lock();
+        if !inner.devices.contains_key(&device.id) {
+            inner.device_order.push(device.id.clone());
+        }
+        inner.devices.insert(device.id.clone(), device.clone());
+        device
+    }
+
+    pub fn get_device(&self, id: &str) -> Option<Device> {
+        self.lock().devices.get(id).cloned()
+    }
+
+    pub fn list_devices(&self) -> Vec<Device> {
+        let inner = self.lock();
+        inner
+            .device_order
+            .iter()
+            .filter_map(|id| inner.devices.get(id).cloned())
+            .collect()
+    }
+
+    pub fn set_device_status(
+        &self,
+        id: &str,
+        status: DeviceStatus,
+        error: Option<String>,
+    ) -> Option<Device> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let device = inner.devices.get_mut(id)?;
+        device.status = status;
+        device.last_error = error;
+        device.last_checked = now;
+        Some(device.clone())
+    }
+
+    pub fn remove_device(&self, id: &str) -> bool {
+        let mut inner = self.lock();
+        if inner.devices.remove(id).is_none() {
+            return false;
+        }
+        inner.device_order.retain(|existing| existing != id);
+        true
+    }
+
+    // -- Agent logs ---------------------------------------------------------
+
+    pub fn push_agent_log(&self, agent_id: &str, level: &str, message: &str) {
+        let now = self.now();
+        let mut inner = self.lock();
+        let lines = inner.agent_logs.entry(agent_id.to_string()).or_default();
+        lines.push_back(LogLine {
+            ts: now,
+            level: level.to_string(),
+            message: message.to_string(),
+        });
+        while lines.len() > MAX_AGENT_LOG_LINES {
+            lines.pop_front();
+        }
+    }
+
+    pub fn agent_logs(&self, agent_id: &str) -> Vec<LogLine> {
+        self.lock()
+            .agent_logs
+            .get(agent_id)
+            .map(|lines| lines.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn create_task(
@@ -716,6 +874,57 @@ mod tests {
         registry.push_task("a1", task.id);
         let work = waiter.await.unwrap();
         assert_eq!(work.tasks, vec![task.id]);
+    }
+
+    fn device(id: &str) -> Device {
+        Device {
+            id: id.to_string(),
+            host: "10.0.0.9".into(),
+            port: 22,
+            user: "pi".into(),
+            method: "ssh".into(),
+            tags: Vec::new(),
+            status: DeviceStatus::Unknown,
+            last_error: None,
+            last_checked: 0,
+        }
+    }
+
+    #[test]
+    fn device_status_round_trips_through_upsert_and_set_status() {
+        let registry = Registry::new();
+        registry.upsert_device(device("pi-1"));
+        assert_eq!(registry.list_devices().len(), 1);
+        registry.set_device_status("pi-1", DeviceStatus::Connectable, None);
+        let stored = registry.get_device("pi-1").expect("device");
+        assert_eq!(stored.status, DeviceStatus::Connectable);
+        assert!(stored.last_error.is_none());
+
+        registry.set_device_status("pi-1", DeviceStatus::Unreachable, Some("timeout".into()));
+        let stored = registry.get_device("pi-1").expect("device");
+        assert_eq!(stored.status, DeviceStatus::Unreachable);
+        assert_eq!(stored.last_error.as_deref(), Some("timeout"));
+    }
+
+    #[test]
+    fn remove_device_drops_it_from_the_list() {
+        let registry = Registry::new();
+        registry.upsert_device(device("pi-1"));
+        assert!(registry.remove_device("pi-1"));
+        assert!(registry.list_devices().is_empty());
+        assert!(!registry.remove_device("pi-1"));
+    }
+
+    #[test]
+    fn agent_log_ring_buffer_caps_at_max_lines() {
+        let registry = Registry::new();
+        for n in 0..(MAX_AGENT_LOG_LINES + 10) {
+            registry.push_agent_log("a1", "info", &format!("line {n}"));
+        }
+        let lines = registry.agent_logs("a1");
+        assert_eq!(lines.len(), MAX_AGENT_LOG_LINES);
+        assert_eq!(lines.first().unwrap().message, "line 10");
+        assert_eq!(lines.last().unwrap().message, format!("line {}", MAX_AGENT_LOG_LINES + 9));
     }
 
     #[tokio::test]

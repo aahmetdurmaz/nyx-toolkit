@@ -18,6 +18,10 @@ nyx-broker = { path = "../nyx-broker" }
 nyx-identity = { path = "../nyx-identity" }
 nyx-noise = { path = "../nyx-noise" }
 nyx-transport = { path = "../nyx-transport" }
+nyx-connect = { path = "../nyx-connect" }
+nyx-playbook = { path = "../nyx-playbook" }
+aes-gcm = "0.10"
+tokio-stream = { version = "0.1", features = ["sync"] }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 futures-util = "0.3"
@@ -32,3 +36,5 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "ansi", "env-filter"] }
 tracing-appender = "0.2"
+rusty-s3 = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

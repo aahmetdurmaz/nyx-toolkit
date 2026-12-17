@@ -8,7 +8,8 @@ taşımalar, beacon, mesh, fileless ve sorun giderme.
 ## 1. Gereksinimler ve derleme
 
 - Rust stable (`x86_64-pc-windows-msvc` veya Linux), Windows 10/11 / Linux.
-- UI için modern tarayıcı; uzaktan erişim için SSH.
+- Sağlık kontrolü / API için curl; uzaktan erişim için SSH.
+- Podman + cloudflared stack: `scripts/stack.ps1` (Windows) / `scripts/stack.sh` (Linux/macOS).
 - Windows in-memory loader için MSVC C++ araçları (Visual Studio Build Tools).
 
 ```powershell
@@ -21,7 +22,7 @@ taşımalar, beacon, mesh, fileless ve sorun giderme.
 ./build.sh --test
 ```
 
-Çıktılar: `rust/target/release/{nyx-server,nyx-agent,nyx-admin}.exe`.
+Çıktılar: `rust/target/release/{nyx-server,nyx-agent,nyx-admin,nyx-tui,nyx-view}.exe`.
 
 Windows loader ayrıca derlenir:
 
@@ -44,17 +45,20 @@ Başlatma koşulları:
 - `[server] token` **zorunlu** (ya da `--token` / `NYX_TOKEN`); yoksa sunucu çıkar.
 - `admin_keys` dosyası **var olmalı** (boş olabilir; içindeki anahtarlar yalnızca
   `nyx-admin` içindir). Yoksa sunucu çıkar.
-- `[ui] token` boşsa web UI/REST API kapalıdır; agent kanalları çalışmaya devam
+- `[ui] token` boşsa REST API kapalıdır; agent kanalları çalışmaya devam
   eder.
 
 ### `[server]`
 
 | Alan | Varsayılan | Açıklama |
 |---|---|---|
-| `bind` / `port` | `0.0.0.0` / `8080` | Agent WS/poll ve admin kanalı. |
+| `bind` / `port` | `0.0.0.0` / `8080` | Agent WS/poll (admin bu portta değil). |
+| `admin_bind` / `admin_port` | `127.0.0.1` / `port+3` | Admin WS kanalı; varsayılan loopback. `--no-admin` ile kapatılır. |
+| `tcp_port` | — | Ham TCP agent dinleyicisi; verilmezse açılmaz. `0` = boş port. |
+| `tcp_only` | `false` | UDP dinleyicilerini (DNS + beacon) kapatır; her şey TCP. |
 | `gateway_bind` / `gateway_port` | `0.0.0.0` / `port+1` | Provisioning gateway (Noise XK). |
 | `dns_bind` / `dns_port` | `0.0.0.0` / `5353` | DNS TXT tüneli (UDP). `0` = boş port. |
-| `default_transport` | `ws` | Provisioning kaydı olmayan agent'a verilen taşıma. |
+| `default_transport` | `poll` | Provisioning kaydı olmayan agent'a verilen taşıma. |
 | `token` | — | Agent'ların paylaştığı bearer token. **Zorunlu.** |
 | `admin_keys` | `authorized_keys` | `nyx-admin` için ed25519 açık anahtar dosyası. |
 | `db` | `nyx.db` | SQLite provisioning kayıtları. |
@@ -141,12 +145,14 @@ Portlar (varsayılan):
 
 | Port | Ne |
 |---|---|
-| 8080 TCP | Agent WS + HTTP long-poll + admin kanalı |
+| 8080 TCP | Agent WS + HTTP long-poll |
 | 8081 TCP | Provisioning gateway (Noise XK) |
 | 8082 TCP | UI + REST API (loopback) |
-| 5353 UDP | DNS tüneli |
+| 8083 TCP | Admin kanalı (loopback) |
+| 8084 TCP | Ham TCP agent dinleyicisi (yalnızca `tcp_port` verilince) |
+| 5353 UDP | DNS tüneli (`--tcp-only` ile kapanır) |
 | 8090 TCP | Mesh bağlantıları |
-| rastgele UDP | Offline beacon |
+| rastgele UDP | Offline beacon (`--tcp-only` ile kapanır) |
 
 ---
 
@@ -158,12 +164,19 @@ UI **varsayılan olarak yalnızca 127.0.0.1** dinler. Uzaktan:
 ssh -L 8082:127.0.0.1:8082 kullanici@sunucu
 ```
 
-Tarayıcı: `http://127.0.0.1:8082/api/ui`
+Web tabanlı UI kaldırıldı. Etkileşimli yönetim için **`nyx-tui`** kullan:
+
+```bash
+nyx-tui --server ws://127.0.0.1:8080     # aynı /admin kanalı, SSH anahtarıyla auth
+```
+
+Kısayollar: `↑/↓` veya `j/k` gez, `Space` seç (çoklu), `c` seçili agent(lar)a komut gönder,
+`/` arama (vim tarzı filtre), `t` tag filtresi, `r` yenile, `?` yardım, `q` çık.
+Headless mod: `nyx-tui --once` agent listesini JSON olarak basar.
+Script/otomasyon için tek-atım JSON CLI'ı `nyx-admin --json ...` aynen kullanılabilir.
+Sağlık kontrolü: `curl http://127.0.0.1:8082/api/health`
 
 - Operatör token'ı `[ui] token` (veya `--ui-token`).
-- Token tarayıcıda saklanır; **Forget token** ile temizlenir.
-- UI başlıca görünümler: **Agents, Mesh, Topics, Downloads, Provisioning, Settings**.
-- Agent detayında: komut çalıştırma, canlı terminal (PTY), tag, beacon, uninstall.
 
 Dış ağa açmak isterseniz (önerilmez):
 
@@ -410,7 +423,7 @@ peers = ["10.0.0.1:8090"]
 |---|---|
 | `token required` | `[server] token` dolu mu? |
 | `admin keys: ... does not exist` | `admin_keys` dosyasını oluştur (boş dosya yeterli). |
-| UI 401/boş | `[ui] token` dolu mu? Tarayıcıda **Forget token** sonrası tekrar gir. |
+| API 401 | `[ui] token` dolu mu? Authorization: Bearer başlığı doğru mu? |
 | UI'ya uzaktan erişilmiyor | `[ui] bind=127.0.0.1`; SSH tüneli kullan. |
 | Agent enroll olmuyor | `noise public key` ile `NYX_SERVER_PUBKEY` aynı mı? `campaign` aynı mı? Token süresi/tek kullanım? |
 | `noise rejected: handshake` | Yanlış pubkey veya campaign; eski token. |

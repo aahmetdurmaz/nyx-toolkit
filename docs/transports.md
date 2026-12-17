@@ -10,12 +10,14 @@ ve parçalayıcı tüm taşımalarda ortaktır.
 |---|---|---|---|
 | `http-poll` | HTTP poll | **varsayılan** | sunucu tempolu `nextMs`; `/poll` + `/result` |
 | `ws` | WebSocket push | çalışıyor | operatör talebiyle (attach) veya `--transport ws` |
+| `tcp` | Ham TCP + Noise | çalışıyor | tek soket, PTY + dosya + görev; `--tcp-port` ile açılır |
 | `dns` | UDP + TXT | çalışıyor | görev/sonuç; PTY yok |
 | `smtp-imap` | SMTP gönder + IMAP oku | çalışıyor | posta kutusu tabanlı |
 | `smtp-pop` | SMTP gönder + POP3 oku | çalışıyor | posta kutusu tabanlı |
 
-Admin kanalı (`/admin`) ayrı bir WS kanalıdır; bu tablo agent↔server
-taşımaları içindir.
+Admin kanalı ayrı bir WS kanalıdır (`--admin-bind`/`--admin-port`, varsayılan
+`127.0.0.1:8083`, yolu `/admin`); agent portunda artık yoktur. Bu tablo
+agent↔server taşımaları içindir.
 
 ## Seçim
 
@@ -36,6 +38,9 @@ nyx-agent.exe --server http://10.0.0.5:8080 --token <t> --id a1
 
 # Elle WS (kalıcı push isteyen az sayıda agent için)
 nyx-agent.exe --server ws://10.0.0.5:8080 --token <t> --id a1 --transport ws
+
+# Elle TCP (sunucuda --tcp-port açık olmalı; port verilmezse port+4)
+nyx-agent.exe --server 10.0.0.5:8084 --token <t> --id a1 --transport tcp
 
 # Elle DNS
 nyx-agent.exe --server ws://10.0.0.5:8080 --token <t> --id a1 `
@@ -63,6 +68,32 @@ nyx-agent.exe --server ws://10.0.0.5:8080 --token <t> --id a1 --transport mail `
 - Provision kaydı `poll` olan bir agent WS hello'su atarsa (attach bittikten ya
   da sunucu çöktükten sonra kalan soket), sunucu onu reconfigure ile poll'a
   geri gönderir.
+
+## TCP (ham, Noise)
+
+- Sunucu `--tcp-port <port>` verilince (ya da `[server] tcp_port = <port>`) ham
+  TCP dinleyicisi açar. Port verilmezse hiç açılmaz; `0` = boş port.
+- Agent `--transport tcp --server host:port` ile bağlanır. Bağlantı Noise XK
+  el sıkışmasıyla kurulur (gateway ile aynı desen, sunucunun Noise anahtarıyla
+  pinlenir) ve tüm çerçeveler tek soket üzerinden şifreli akar.
+- Kareler `[kind u8][body]` olarak şifrelenir: `0` metin, `1` Nyx binary bundle,
+  `2` ping, `3` pong, `4` kapat. WebSocket'teki tüm yetenekler (PTY, dosya
+  indirme, reconfigure) vardır.
+- Agent `--gateway` ile provision edilirse `tcpServer` alanı config'e gelir ve
+  `transport = "tcp"` seçilebilir.
+- Cloudflare Tunnel gibi yalnızca HTTP/WS taşıyan tüneller bu ham TCP'yi taşımaz;
+  tünelden geçecekseniz `--tcp-only` + poll/ws kullanın.
+
+## `--tcp-only`
+
+Tüm UDP dinleyicilerini kapatır (DNS tüneli ve beacon) ve agent config'den
+UDP endpoint'lerini çıkarır (`dnsServer: null`, `beacon.server: null`).
+Sunucuda tek bir UDP soketi bile açılmaz; her şey TCP üzerinden (HTTP poll,
+WS veya ham TCP) akar. Cloudflare Tunnel gibi yalnızca TCP tünelleri için:
+
+```powershell
+nyx-server.exe --config nyx.toml --tcp-only
+```
 
 ## HTTP poll (varsayılan, pull)
 

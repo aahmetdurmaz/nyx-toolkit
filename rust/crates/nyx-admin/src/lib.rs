@@ -95,6 +95,13 @@ pub enum Parsed {
         remove: bool,
     },
     Subscriptions(String),
+    Devices,
+    DeviceAdd(String),
+    DeviceTest(String),
+    DeviceRm(String),
+    PlaybookRun(String),
+    PlaybookStatus(u64),
+    AgentLogs(String),
     Directive {
         name: String,
         args: Vec<String>,
@@ -214,6 +221,15 @@ pub fn parse_command(line: &str) -> Parsed {
         },
         "subs" if rest.len() == 1 => Parsed::Subscriptions(rest[0].clone()),
         "config" if rest.len() == 1 => Parsed::Config(rest[0].clone()),
+        "devices" => Parsed::Devices,
+        "device-add" if rest.len() == 1 => Parsed::DeviceAdd(rest[0].clone()),
+        "device-test" if rest.len() == 1 => Parsed::DeviceTest(rest[0].clone()),
+        "device-rm" if rest.len() == 1 => Parsed::DeviceRm(rest[0].clone()),
+        "playbook" if rest.len() == 1 => Parsed::PlaybookRun(rest[0].clone()),
+        "playbook-status" if rest.len() == 1 => {
+            Parsed::PlaybookStatus(rest[0].parse().unwrap_or(0))
+        }
+        "agent-logs" if rest.len() == 1 => Parsed::AgentLogs(rest[0].clone()),
         _ => Parsed::Unknown(trimmed.to_string()),
     }
 }
@@ -254,7 +270,7 @@ fn leave_session_screen(is_tty: bool) {
     }
 }
 
-const ADMIN_COMMANDS: [&str; 20] = [
+const ADMIN_COMMANDS: [&str; 27] = [
     "list",
     "use",
     "run",
@@ -271,6 +287,13 @@ const ADMIN_COMMANDS: [&str; 20] = [
     "revoke",
     "uninstall",
     "config",
+    "devices",
+    "device-add",
+    "device-test",
+    "device-rm",
+    "playbook",
+    "playbook-status",
+    "agent-logs",
     "clear",
     "help",
     "exit",
@@ -566,6 +589,8 @@ fn show_help() {
           provision <n|id|all> <ws|poll|dns|mail-imap|mail-pop> | provisioning | config <n|id>
           enroll [ttl_secs] [uses] | sessions | revoke <n|id> | uninstall <n|id>\n\
           pub <topic> <cmd|json> | topics | history <topic> [n] | sub <n|id> <topic> | unsub <n|id> <topic> | subs <n|id>\n\
+          devices | device-add <json> | device-test <id> | device-rm <id>\n\
+          playbook <file.yaml> | playbook-status <run-id> | agent-logs <n|id>\n\
 directives: .help .exit .reset <n>\n",
     );
 }
@@ -886,7 +911,11 @@ async fn run_once(args: &AdminArgs, command: &[String]) -> i32 {
 fn is_destructive(parsed: &Parsed) -> bool {
     matches!(
         parsed,
-        Parsed::Uninstall(_) | Parsed::Revoke(_) | Parsed::Provision { .. } | Parsed::Enroll { .. }
+        Parsed::Uninstall(_)
+            | Parsed::Revoke(_)
+            | Parsed::Provision { .. }
+            | Parsed::Enroll { .. }
+            | Parsed::DeviceRm(_)
     )
 }
 
@@ -901,6 +930,7 @@ fn needs_agents(parsed: &Parsed) -> bool {
             | Parsed::Provision { .. }
             | Parsed::Subscribe { .. }
             | Parsed::Subscriptions(_)
+            | Parsed::AgentLogs(_)
     )
 }
 
@@ -1072,6 +1102,46 @@ fn frame_for(
             }),
             "admin-subscriptions-result",
         ),
+        Parsed::Devices => (
+            json!({ "type": "admin-devices", "request": request }),
+            "admin-devices-result",
+        ),
+        Parsed::DeviceAdd(spec) => {
+            let device: Value = serde_json::from_str(spec)
+                .map_err(|error| CliError::new("bad-json", format!("device spec: {error}"), 2))?;
+            (
+                json!({ "type": "admin-device-add", "device": device, "request": request }),
+                "admin-device-add-result",
+            )
+        }
+        Parsed::DeviceTest(id) => (
+            json!({ "type": "admin-device-test", "device": id, "request": request }),
+            "admin-device-test-result",
+        ),
+        Parsed::DeviceRm(id) => (
+            json!({ "type": "admin-device-rm", "device": id, "request": request }),
+            "admin-device-rm-result",
+        ),
+        Parsed::PlaybookRun(path) => {
+            let yaml = std::fs::read_to_string(path)
+                .map_err(|error| CliError::new("read-failed", format!("{path}: {error}"), 2))?;
+            (
+                json!({ "type": "admin-playbook-run", "yaml": yaml, "request": request }),
+                "admin-playbook-run-result",
+            )
+        }
+        Parsed::PlaybookStatus(run_id) => (
+            json!({ "type": "admin-playbook-status", "run": run_id, "request": request }),
+            "admin-playbook-status-result",
+        ),
+        Parsed::AgentLogs(target) => (
+            json!({
+                "type": "admin-agent-logs",
+                "agent": resolve_target(agents, target)?,
+                "request": request,
+            }),
+            "admin-agent-logs-result",
+        ),
         Parsed::Use(_) => {
             return Err(CliError::new(
                 "interactive-only",
@@ -1194,6 +1264,13 @@ fn summarize(parsed: &Parsed) -> &'static str {
         Parsed::Subscribe { remove: true, .. } => "unsub",
         Parsed::Subscriptions(_) => "subs",
         Parsed::Config(_) => "config",
+        Parsed::Devices => "devices",
+        Parsed::DeviceAdd(_) => "device-add",
+        Parsed::DeviceTest(_) => "device-test",
+        Parsed::DeviceRm(_) => "device-rm",
+        Parsed::PlaybookRun(_) => "playbook",
+        Parsed::PlaybookStatus(_) => "playbook-status",
+        Parsed::AgentLogs(_) => "agent-logs",
         Parsed::Directive { .. } => "directive",
         Parsed::Unknown(_) => "unknown",
     }
@@ -1722,6 +1799,63 @@ pub async fn run(args: AdminArgs) {
                         print_downloads(&item.into_iter().collect::<Vec<Value>>());
                         prompt(is_tty);
                     }
+                    Some("admin-devices-result") => {
+                        let devices = value.get("devices").cloned().unwrap_or(Value::Null);
+                        write_out(
+                            format!(
+                                "{}\n",
+                                serde_json::to_string_pretty(&devices).unwrap_or_default()
+                            )
+                            .as_bytes(),
+                        );
+                        prompt(is_tty);
+                    }
+                    Some(
+                        "admin-device-add-result" | "admin-device-test-result",
+                    ) => {
+                        let device = value.get("device").cloned().unwrap_or(Value::Null);
+                        write_out(
+                            format!(
+                                "{}\n",
+                                serde_json::to_string_pretty(&device).unwrap_or_default()
+                            )
+                            .as_bytes(),
+                        );
+                        prompt(is_tty);
+                    }
+                    Some("admin-device-rm-result") => {
+                        let device = value.get("device").and_then(Value::as_str).unwrap_or("");
+                        write_out(format!("removed {device}\n").as_bytes());
+                        prompt(is_tty);
+                    }
+                    Some(
+                        "admin-playbook-run-result" | "admin-playbook-status-result",
+                    ) => {
+                        let run = value.get("run").cloned().unwrap_or(Value::Null);
+                        write_out(
+                            format!(
+                                "{}\n",
+                                serde_json::to_string_pretty(&run).unwrap_or_default()
+                            )
+                            .as_bytes(),
+                        );
+                        prompt(is_tty);
+                    }
+                    Some("admin-agent-logs-result") => {
+                        let agent = value.get("agent").and_then(Value::as_str).unwrap_or("");
+                        let lines = value
+                            .get("lines")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        write_out(format!("-- {agent} logs --\n").as_bytes());
+                        for line in &lines {
+                            let level = line.get("level").and_then(Value::as_str).unwrap_or("info");
+                            let message = line.get("message").and_then(Value::as_str).unwrap_or("");
+                            write_out(format!("[{level}] {message}\n").as_bytes());
+                        }
+                        prompt(is_tty);
+                    }
                     Some("admin-error") => {
                         let error = value.get("error").and_then(Value::as_str).unwrap_or("error");
                         write_out(format!("error: {error}\n").as_bytes());
@@ -2073,6 +2207,60 @@ async fn handle_line(
             let _ = send_frame(
                 sink,
                 json!({ "type": "admin-download-status", "id": id, "request": request }),
+            )
+            .await;
+        }
+        Parsed::Devices => {
+            let _ = send_frame(sink, json!({ "type": "admin-devices", "request": request })).await;
+        }
+        Parsed::DeviceAdd(spec) => match serde_json::from_str::<Value>(&spec) {
+            Ok(device) => {
+                let _ = send_frame(
+                    sink,
+                    json!({ "type": "admin-device-add", "device": device, "request": request }),
+                )
+                .await;
+            }
+            Err(error) => write_out(format!("bad device json: {error}\n").as_bytes()),
+        },
+        Parsed::DeviceTest(id) => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-device-test", "device": id, "request": request }),
+            )
+            .await;
+        }
+        Parsed::DeviceRm(id) => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-device-rm", "device": id, "request": request }),
+            )
+            .await;
+        }
+        Parsed::PlaybookRun(path) => match std::fs::read_to_string(&path) {
+            Ok(yaml) => {
+                let _ = send_frame(
+                    sink,
+                    json!({ "type": "admin-playbook-run", "yaml": yaml, "request": request }),
+                )
+                .await;
+            }
+            Err(error) => write_out(format!("{path}: {error}\n").as_bytes()),
+        },
+        Parsed::PlaybookStatus(run_id) => {
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-playbook-status", "run": run_id, "request": request }),
+            )
+            .await;
+        }
+        Parsed::AgentLogs(target) => {
+            let agent = resolve_agent(agents, &target)
+                .map(|agent| agent.id)
+                .unwrap_or(target);
+            let _ = send_frame(
+                sink,
+                json!({ "type": "admin-agent-logs", "agent": agent, "request": request }),
             )
             .await;
         }

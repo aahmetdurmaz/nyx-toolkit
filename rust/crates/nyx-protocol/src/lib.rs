@@ -26,6 +26,19 @@ pub mod msg {
     pub const ACK: &str = "ack";
     pub const UNINSTALL: &str = "uninstall";
     pub const BEACON: &str = "beacon";
+    pub const LOG: &str = "log";
+
+    /// Remote screen view/control (see `docs/screen-protocol.md` if present,
+    /// otherwise the doc comment on `crate::screen`): the viewer asks the
+    /// agent to start/stop capturing its desktop, the agent streams back
+    /// Annex-B H.264 access units in order as `SCREEN_FRAME` chunks, and the
+    /// viewer sends mouse/keyboard events back as `INPUT_EVENT`.
+    pub const SCREEN_START: &str = "screen-start";
+    pub const SCREEN_STOP: &str = "screen-stop";
+    /// Agent -> server reply listing capturable displays (`monitors`: [{index,name,width,height,primary}]).
+    pub const SCREEN_MONITORS: &str = "screen-monitors";
+    pub const SCREEN_FRAME: &str = "screen-frame";
+    pub const INPUT_EVENT: &str = "input-event";
 
     pub const ALL: &[&str] = &[
         HELLO,
@@ -49,6 +62,12 @@ pub mod msg {
         ACK,
         UNINSTALL,
         BEACON,
+        LOG,
+        SCREEN_START,
+        SCREEN_STOP,
+        SCREEN_MONITORS,
+        SCREEN_FRAME,
+        INPUT_EVENT,
     ];
 }
 
@@ -168,6 +187,23 @@ pub fn validate(value: &Value) -> Result<(), ValidationError> {
             }
             if !is_non_empty_str(object.get("path")) {
                 return Err(ValidationError("path-required"));
+            }
+        }
+        msg::SCREEN_FRAME => {
+            if !object.get("seq").is_some_and(is_integer) {
+                return Err(ValidationError("seq-required"));
+            }
+            if !object
+                .get("data")
+                .and_then(Value::as_str)
+                .is_some_and(is_base64)
+            {
+                return Err(ValidationError("data-required"));
+            }
+        }
+        msg::INPUT_EVENT => {
+            if !is_non_empty_str(object.get("kind")) {
+                return Err(ValidationError("kind-required"));
             }
         }
         _ => {}
@@ -375,6 +411,8 @@ mod tests {
             msg::PONG,
             msg::PTY_CLOSE,
             msg::PTY_OPEN,
+            msg::SCREEN_START,
+            msg::SCREEN_STOP,
         ] {
             assert!(validate(&json!({ "type": kind })).is_ok(), "{kind}");
         }
@@ -403,6 +441,32 @@ mod tests {
             "data": b64_encode(b"hi"),
         }))
         .is_ok());
+    }
+
+    #[test]
+    fn screen_frame_requires_seq_and_data() {
+        assert_eq!(
+            validate(&json!({ "type": msg::SCREEN_FRAME, "seq": 1 }))
+                .unwrap_err()
+                .0,
+            "data-required"
+        );
+        assert!(validate(&json!({
+            "type": msg::SCREEN_FRAME,
+            "seq": 1,
+            "key": true,
+            "data": b64_encode(b"nal-unit"),
+        }))
+        .is_ok());
+    }
+
+    #[test]
+    fn input_event_requires_kind() {
+        assert_eq!(
+            validate(&json!({ "type": msg::INPUT_EVENT })).unwrap_err().0,
+            "kind-required"
+        );
+        assert!(validate(&json!({ "type": msg::INPUT_EVENT, "kind": "mouse-move" })).is_ok());
     }
 
     #[test]

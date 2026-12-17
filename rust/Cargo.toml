@@ -1,3 +1,3 @@
 [workspace]
 resolver = "2"
-members = ["crates/nyx-loadtool", "crates/nyx-protocol", "crates/nyx-registry", "crates/nyx-server", "crates/nyx-agent", "crates/nyx-admin", "crates/nyx-transport", "crates/nyx-dns", "crates/nyx-parity", "crates/nyx-download", "crates/nyx-mail", "crates/nyx-broker", "crates/nyx-noise", "crates/nyx-identity", "crates/nyx-agent-dll"]
+members = ["crates/nyx-loadtool", "crates/nyx-protocol", "crates/nyx-registry", "crates/nyx-server", "crates/nyx-agent", "crates/nyx-admin", "crates/nyx-transport", "crates/nyx-dns", "crates/nyx-parity", "crates/nyx-download", "crates/nyx-mail", "crates/nyx-broker", "crates/nyx-noise", "crates/nyx-identity", "crates/nyx-agent-dll", "crates/nyx-connect", "crates/nyx-playbook", "crates/nyx-view", "crates/nyx-tui"]

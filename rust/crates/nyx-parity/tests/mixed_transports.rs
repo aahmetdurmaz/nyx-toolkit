@@ -188,30 +188,32 @@ fn one_server_serves_every_transport() {
         command
     });
 
-    let (ws_port, gateway_port, pubkey) = {
+    let (ws_port, admin_port, gateway_port, pubkey) = {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let text = server.text();
-            if let (Some(ws), Some(_dns), Some(gateway), Some(key)) = (
+            if let (Some(ws), Some(admin), Some(_dns), Some(gateway), Some(key)) = (
                 port_after(&text, "listening on "),
+                port_after(&text, "admin listening on "),
                 port_after(&text, "dns listening on "),
                 port_after(&text, "gateway listening on "),
                 noise_pubkey(&text),
             ) {
-                break (ws, gateway, key);
+                break (ws, admin, gateway, key);
             }
             assert!(Instant::now() < deadline, "server did not start: {text:?}");
             std::thread::sleep(Duration::from_millis(25));
         }
     };
     let ws_url = format!("ws://127.0.0.1:{ws_port}");
+    let admin_url = format!("ws://127.0.0.1:{admin_port}");
     let gateway = format!("127.0.0.1:{gateway_port}");
 
     let mut admin = Proc::spawn({
         let mut command = bin_command("admin");
         command.args([
             "--server",
-            &ws_url,
+            &admin_url,
             "--identity",
             key_path.to_str().expect("utf8"),
         ]);

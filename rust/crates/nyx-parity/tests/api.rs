@@ -375,12 +375,8 @@ fn rest_api_drives_an_agent_end_to_end() {
     let (_, body) = http(ui_port, "GET", "/api/provisioning", Some("uisecret"), None);
     checks.push(("provisioning-listed", body.contains("\"a1\"")));
 
-    let (status, body) = http(ui_port, "GET", "/api/ui", None, None);
-    let declared = content_length(ui_port, "/api/ui").unwrap_or(0);
-    checks.push((
-        "ui-served",
-        status == 200 && body.contains("nyx console") && declared > 8000,
-    ));
+    let (status, _body) = http(ui_port, "GET", "/api/ui", None, None);
+    checks.push(("web-ui-removed", status == 404));
 
     agent.kill();
     server.kill();
