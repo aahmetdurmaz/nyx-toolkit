@@ -52,6 +52,11 @@ struct Args {
     /// List the agent's displays and exit.
     #[arg(long)]
     list_monitors: bool,
+    /// Capture/encode backend on the agent: `x264` (default, ~58 fps, ~56%
+    /// CPU), `native` (DXGI duplication + hardware MFT, ~4% CPU, ~18 fps),
+    /// `amf`, `qsv` or `auto`.
+    #[arg(long)]
+    encoder: Option<String>,
     /// Try GPU decoding first (d3d11va), falling back to software if it
     /// fails to start. Off by default: on this ffmpeg build hardware decode
     /// plus hwdownload measured slower than software decode.
@@ -61,6 +66,12 @@ struct Args {
     /// exercise the input path end to end.
     #[arg(long, num_args = 2, value_names = ["X", "Y"])]
     probe_input: Option<Vec<f64>>,
+    /// Headless mode: type this text into the agent (after `--probe-input`).
+    #[arg(long)]
+    probe_text: Option<String>,
+    /// Headless mode: click at the normalized position (0..1) after moving.
+    #[arg(long)]
+    probe_click: bool,
 }
 
 fn default_identity() -> Option<PathBuf> {
@@ -183,13 +194,16 @@ async fn connect(
     public: &str,
     agent: &str,
     monitor: u64,
+    encoder: Option<&str>,
 ) -> Result<(Sink, futures_util::stream::SplitStream<Socket>), String> {
     let (mut sink, stream) = authenticate(server, signing, public).await?;
-    sink.send(Message::Text(
-        json!({ "type": "admin-screen-attach", "agent": agent, "monitor": monitor }).to_string().into(),
-    ))
-    .await
-    .map_err(|error| error.to_string())?;
+    let mut attach = json!({ "type": "admin-screen-attach", "agent": agent, "monitor": monitor });
+    if let Some(encoder) = encoder {
+        attach["encoder"] = json!(encoder);
+    }
+    sink.send(Message::Text(attach.to_string().into()))
+        .await
+        .map_err(|error| error.to_string())?;
     Ok((sink, stream))
 }
 
@@ -199,9 +213,11 @@ async fn list_monitors(
     public: String,
 ) -> Result<(), String> {
     let (mut sink, mut stream) = authenticate(&args.server, &signing, &public).await?;
-    sink.send(Message::Text(
-        json!({ "type": "admin-screen-monitors", "agent": args.agent, "request": 1 }).to_string().into(),
-    ))
+    let mut monitors_req = json!({ "type": "admin-screen-monitors", "agent": args.agent, "request": 1 });
+    if let Some(encoder) = &args.encoder {
+        monitors_req["encoder"] = json!(encoder);
+    }
+    sink.send(Message::Text(monitors_req.to_string().into()))
     .await
     .map_err(|error| error.to_string())?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -244,7 +260,7 @@ async fn headless(
     public: String,
     seconds: u64,
 ) -> Result<(), String> {
-    let (mut sink, mut stream) = connect(&args.server, &signing, &public, &args.agent, args.monitor).await?;
+    let (mut sink, mut stream) = connect(&args.server, &signing, &public, &args.agent, args.monitor, args.encoder.as_deref()).await?;
     if let Some(xy) = &args.probe_input {
         let x = (xy.first().copied().unwrap_or(0.5).clamp(0.0, 1.0) * 65535.0) as u32;
         let y = (xy.get(1).copied().unwrap_or(0.5).clamp(0.0, 1.0) * 65535.0) as u32;
@@ -254,6 +270,27 @@ async fn headless(
             ))
             .await;
         eprintln!("nyx-view: probe mouse-move -> {x},{y}");
+        if args.probe_click {
+            for down in [true, false] {
+                let _ = sink
+                    .send(Message::Text(
+                        json!({ "type": "admin-screen-input", "kind": "mouse-button", "button": 0, "down": down })
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            eprintln!("nyx-view: probe click");
+        }
+        if let Some(text) = &args.probe_text {
+            let _ = sink
+                .send(Message::Text(
+                    json!({ "type": "admin-screen-input", "kind": "key", "text": text }).to_string().into(),
+                ))
+                .await;
+            eprintln!("nyx-view: probe text {text:?}");
+        }
     }
     let mut file = std::fs::File::create(&args.out)
         .map_err(|error| format!("{}: {error}", args.out.display()))?;
@@ -349,6 +386,7 @@ fn windowed(args: Args, signing: ed25519_dalek::SigningKey, public: String) -> R
     let server = args.server.clone();
     let agent = args.agent.clone();
     let monitor = args.monitor;
+    let encoder = args.encoder.clone();
     let (attached_tx, attached_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
     // Network + decoder thread.
@@ -358,7 +396,7 @@ fn windowed(args: Args, signing: ed25519_dalek::SigningKey, public: String) -> R
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio");
             let result = rt.block_on(async {
-                let (mut sink, mut stream) = connect(&server, &signing, &public, &agent, monitor).await?;
+                let (mut sink, mut stream) = connect(&server, &signing, &public, &agent, monitor, encoder.as_deref()).await?;
                 let _ = attached_tx.send(Ok(()));
                 shared.set_status(format!("connected: {agent}"));
 

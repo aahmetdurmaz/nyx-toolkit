@@ -479,7 +479,7 @@ fn handle_incoming(app: &mut App, msg: Incoming) {
             } else {
                 agent
             };
-            app.screen = Screen::Monitors { agent, monitors };
+            app.screen = Screen::Monitors { agent, monitors, encoder: String::new() };
         }
         Incoming::Action(text) => {
             app.status = text;
@@ -519,9 +519,27 @@ async fn handle_key(
             app.screen = Screen::Main;
             return Ok(());
         }
-        Screen::Monitors { agent, monitors } => {
+        Screen::Monitors { agent, monitors, encoder } => {
             let agent = agent.clone();
             let monitors = monitors.clone();
+            let current_encoder = encoder.clone();
+            // `e` cycles the capture encoder: x264 (ffmpeg, ~58 fps, ~56% CPU)
+            // vs native (DXGI + hardware MFT, ~4% CPU, ~18 fps).
+            if key.code == KeyCode::Char('e') {
+                let next = match current_encoder.as_str() {
+                    "native" => "x264",
+                    _ => "native",
+                };
+                request_id_inc(request_id);
+                let _ = send(
+                    sink,
+                    &json!({ "type": "admin-screen-monitors", "agent": agent, "request": *request_id, "encoder": next }),
+                )
+                .await;
+                app.screen = Screen::Monitors { agent, monitors: Vec::new(), encoder: next.to_string() };
+                app.status = format!("encoder: {next}");
+                return Ok(());
+            }
             // which monitor indices to open: one digit, or `a` for all
             let selected: Vec<u64> = match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => Vec::new(),
@@ -550,11 +568,12 @@ async fn handle_key(
                     .unwrap_or_else(|| std::path::PathBuf::from(name));
                 let mut opened = 0;
                 for monitor in &selected {
-                    if std::process::Command::new(&view)
-                        .args(["--server", &server, "--agent", &agent, "--monitor", &monitor.to_string()])
-                        .spawn()
-                        .is_ok()
-                    {
+                    let mut cmd = std::process::Command::new(&view);
+                    cmd.args(["--server", &server, "--agent", &agent, "--monitor", &monitor.to_string()]);
+                    if !current_encoder.is_empty() {
+                        cmd.args(["--encoder", &current_encoder]);
+                    }
+                    if cmd.spawn().is_ok() {
                         opened += 1;
                     }
                 }
@@ -697,12 +716,13 @@ async fn handle_key(
             if let Some(agent) = app.current_agent() {
                 let agent = agent.id.clone();
                 request_id_inc(request_id);
-                let _ = send(
-                    sink,
-                    &json!({ "type": "admin-screen-monitors", "agent": agent, "request": *request_id }),
-                )
-                .await;
-                app.screen = Screen::Monitors { agent, monitors: Vec::new() };
+                let encoder = app.screen_encoder.clone();
+                let mut req = json!({ "type": "admin-screen-monitors", "agent": agent, "request": *request_id });
+                if !encoder.is_empty() {
+                    req["encoder"] = json!(encoder);
+                }
+                let _ = send(sink, &req).await;
+                app.screen = Screen::Monitors { agent, monitors: Vec::new(), encoder };
                 app.status = "asking agent for displays…".into();
             }
         }

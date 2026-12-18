@@ -25,6 +25,9 @@ pub mod mail_client;
 pub mod outbox;
 pub mod rotation;
 pub mod screen;
+mod input_linux;
+#[cfg(target_os = "windows")]
+mod screen_win;
 pub mod selfdestruct;
 pub mod session;
 pub mod shell_batch;
@@ -107,9 +110,9 @@ pub(crate) enum Event {
     Control(Value),
     Reconfigure(Value),
     Message(Value),
-    ScreenStart(u64),
+    ScreenStart { monitor: u64, encoder: Option<String> },
     ScreenStop,
-    ScreenMonitors(u64),
+    ScreenMonitors { request: u64, encoder: Option<String> },
     ScreenInput(Value),
 }
 
@@ -362,11 +365,13 @@ pub(crate) fn route_incoming(rt: &Arc<Runtime>, value: &Value) {
         }
         Some(msg::SCREEN_START) => {
             let monitor = value.get("monitor").and_then(Value::as_u64).unwrap_or(0);
-            let _ = rt.events.send(Event::ScreenStart(monitor));
+            let encoder = value.get("encoder").and_then(Value::as_str).map(str::to_string);
+            let _ = rt.events.send(Event::ScreenStart { monitor, encoder });
         }
         Some(msg::SCREEN_MONITORS) => {
             let request = value.get("request").and_then(Value::as_u64).unwrap_or(0);
-            let _ = rt.events.send(Event::ScreenMonitors(request));
+            let encoder = value.get("encoder").and_then(Value::as_str).map(str::to_string);
+            let _ = rt.events.send(Event::ScreenMonitors { request, encoder });
         }
         Some(msg::SCREEN_STOP) => {
             let _ = rt.events.send(Event::ScreenStop);
@@ -1681,17 +1686,17 @@ pub async fn run(args: AgentArgs) {
                     Event::Message(value) => {
                         tokio::spawn(handle_message(rt.clone(), value));
                     }
-                    Event::ScreenStart(monitor) => {
+                    Event::ScreenStart { monitor, encoder } => {
                         tokio::spawn({
                             let rt = rt.clone();
-                            async move { screen::start(&rt, monitor).await }
+                            async move { screen::start(&rt, monitor, encoder).await }
                         });
                     }
-                    Event::ScreenMonitors(request) => {
+                    Event::ScreenMonitors { request, encoder } => {
                         tokio::spawn({
                             let rt = rt.clone();
                             async move {
-                                let monitors = screen::probe_monitors().await;
+                                let monitors = screen::probe_monitors(encoder.as_deref()).await;
                                 if let Some(tx) = rt.out.lock().expect("out mutex").clone() {
                                     let _ = tx.send(json!({
                                         "type": msg::SCREEN_MONITORS,

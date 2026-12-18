@@ -263,9 +263,10 @@ fn draw_playbook(frame: &mut Frame, app: &App) {
 }
 
 fn draw_monitors(frame: &mut Frame, app: &App) {
-    let Screen::Monitors { agent, monitors } = &app.screen else { return };
+    let Screen::Monitors { agent, monitors, encoder } = &app.screen else { return };
+    let encoder_label = if encoder.is_empty() { "x264 (ffmpeg, fast)" } else { encoder.as_str() };
     let mut lines = vec![Line::from(Span::styled(
-        format!(" pick a display of {agent} to view: 1-9 one, a all, Esc cancels "),
+        format!(" pick a display of {agent} to view: 1-9 one, a all, e encoder [{encoder_label}], Esc cancels "),
         Style::default().fg(ACCENT),
     ))];
     for (i, m) in monitors.iter().enumerate() {
@@ -444,6 +445,7 @@ mod tests {
                 crate::app::MonitorRow { index: 0, name: "display 0".into(), width: 1920, height: 1080, primary: true },
                 crate::app::MonitorRow { index: 1, name: "display 1".into(), width: 1080, height: 1920, primary: false },
             ],
+            encoder: "native".into(),
         };
         let out = render(&mut app, 90, 20);
         assert!(out.contains("display 0"));

@@ -45,13 +45,26 @@ const MAX_CHUNK: usize = 16 * 1024;
 pub struct ScreenSession {
     child: Option<Child>,
     monitor: u64,
+    /// Encoder choice this session was started with (so a different choice
+    /// in a new `screen-start` restarts capture).
+    encoder: String,
     stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
-fn spawn_capture_command(monitor: u64) -> std::io::Result<Child> {
-    let _ = monitor;
+fn spawn_capture_command(monitor: u64, requested: Option<&str>) -> std::io::Result<Child> {
+    let _ = (monitor, requested);
     #[cfg(target_os = "linux")]
     {
+        // fps: NYX_SCREEN_FPS (5..=60, default 12). Measured on a Pi 5
+        // (720p headless): 12 fps = 62% of one core, 30 fps = 74%, 60 fps
+        // = 101% for libx264 ultrafast via wf-recorder.
+        let fps: u32 = std::env::var("NYX_SCREEN_FPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|f: &u32| (5..=60).contains(f))
+            .unwrap_or(12);
+        let gop = (fps * 2).to_string();
+        let x264_params = format!("x264-params=aud=1:bframes=0:keyint={gop}");
         Command::new("wf-recorder")
             .args([
                 "-f",
@@ -61,7 +74,7 @@ fn spawn_capture_command(monitor: u64) -> std::io::Result<Child> {
                 "-c",
                 "libx264",
                 "-r",
-                "12",
+                &fps.to_string(),
                 // Force a constant frame rate instead of only encoding on
                 // compositor damage. A real display is damage-driven by
                 // default (cheap, and enough for v1 when the Pi's own UI
@@ -75,7 +88,7 @@ fn spawn_capture_command(monitor: u64) -> std::io::Result<Child> {
                 "-p",
                 "tune=zerolatency",
                 "-p",
-                "x264-params=aud=1:bframes=0:keyint=48",
+                &x264_params,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -116,7 +129,12 @@ fn spawn_capture_command(monitor: u64) -> std::io::Result<Child> {
         let x264 = vec!["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-bf", "0", "-g", &gop, "-x264-params", "aud=1"];
         // `x264` (default: measured fastest, ~58 fps vs 28 with AMF under
         // motion), `auto` (first working AMF/QSV, else x264), `amf`, `qsv`.
-        let preference = std::env::var("NYX_SCREEN_ENCODER").unwrap_or_else(|_| "x264".into());
+        // The server may pick per request (`screen-start.encoder`); the
+        // NYX_SCREEN_ENCODER env var is the fallback.
+        let preference = requested
+            .map(str::to_string)
+            .or_else(|| std::env::var("NYX_SCREEN_ENCODER").ok())
+            .unwrap_or_else(|| "x264".into());
         let encoder = match preference.to_ascii_lowercase().as_str() {
             "amf" if probe_encoder(&filter, &amf) => amf,
             "qsv" if probe_encoder(&filter, &qsv) => qsv,
@@ -182,11 +200,12 @@ fn probe_encoder(filter: &str, encoder: &[&str]) -> bool {
 
 /// Start capturing if not already running (idempotent: a second
 /// `screen-start` while a session is live is a no-op).
-pub(crate) async fn start(rt: &Arc<Runtime>, monitor: u64) {
+pub(crate) async fn start(rt: &Arc<Runtime>, monitor: u64, requested: Option<String>) {
+    let requested = requested.as_deref();
     {
         let guard = rt.screen.lock().await;
         if let Some(session) = guard.as_ref() {
-            if session.monitor == monitor {
+            if session.monitor == monitor && session.encoder == requested.unwrap_or("default") {
                 tracing::debug!("screen-start ignored: a session is already running");
                 return;
             }
@@ -194,15 +213,16 @@ pub(crate) async fn start(rt: &Arc<Runtime>, monitor: u64) {
     }
     stop(rt).await;
 
-    // Native path (kessel-video: Windows Graphics Capture + MediaFoundation
-    // hardware H.264) is opt-in via NYX_SCREEN_ENCODER=native. Measured
-    // ~16% of a core vs ~56% for ffmpeg ddagrab+x264, but WGC only emits
-    // frames on content changes (cursor movement alone does not trigger a
-    // frame), so the ffmpeg path remains the default for fluid pointer
-    // motion.
+    // Native path (DXGI duplication + hardware MediaFoundation H.264) is
+    // selected per request with `screen-start.encoder = "native"` (or the
+    // NYX_SCREEN_ENCODER=native env fallback). It uses ~4% of a core vs
+    // ~56% for ffmpeg ddagrab+x264, at ~18 fps (DXGI desktop update pacing)
+    // versus ~58 fps; ffmpeg stays the default for fluid pointer motion.
     #[cfg(target_os = "windows")]
     {
-        let choice = std::env::var("NYX_SCREEN_ENCODER")
+        let choice = requested
+            .map(str::to_string)
+            .or_else(|| std::env::var("NYX_SCREEN_ENCODER").ok())
             .unwrap_or_default()
             .to_ascii_lowercase();
         if choice == "native" {
@@ -210,6 +230,7 @@ pub(crate) async fn start(rt: &Arc<Runtime>, monitor: u64) {
             *rt.screen.lock().await = Some(ScreenSession {
                 child: None,
                 monitor,
+                encoder: "native".into(),
                 stop: Some(stop.clone()),
             });
             tracing::info!(monitor, "native screen capture starting (WGC + MediaFoundation)");
@@ -219,7 +240,7 @@ pub(crate) async fn start(rt: &Arc<Runtime>, monitor: u64) {
         }
     }
 
-    let mut child = match spawn_capture_command(monitor) {
+    let mut child = match spawn_capture_command(monitor, requested) {
         Ok(child) => child,
         Err(error) => {
             tracing::warn!(error = %error, "screen capture failed to start");
@@ -230,7 +251,12 @@ pub(crate) async fn start(rt: &Arc<Runtime>, monitor: u64) {
         tracing::warn!("screen capture process has no stdout pipe");
         return;
     };
-    *rt.screen.lock().await = Some(ScreenSession { child: Some(child), monitor, stop: None });
+    *rt.screen.lock().await = Some(ScreenSession {
+        child: Some(child),
+        monitor,
+        encoder: requested.unwrap_or("x264").to_string(),
+        stop: None,
+    });
     tracing::info!("screen capture started");
     let rt2 = rt.clone();
     tokio::spawn(async move { read_loop(rt2, stdout).await });
@@ -248,75 +274,13 @@ pub(crate) async fn stop(rt: &Arc<Runtime>) {
     }
 }
 
-/// Native capture + encode loop (Windows): win-native-media WGC screen
-/// capture -> GPU D3D11 texture -> MediaFoundation H.264 encoder -> Annex-B
-/// access units, forwarded straight to the viewer path.
 #[cfg(target_os = "windows")]
 fn native_loop(rt: Arc<Runtime>, monitor: u64, stop: Arc<std::sync::atomic::AtomicBool>) {
-    use win_native_media::capture::{self, CaptureConfig};
-    use win_native_media::encoder::mf_h264::MfH264Encoder;
-    use win_native_media::{CaptureTarget, VideoConfig};
-    let run = || -> Result<(), String> {
-        let (session, rx) = capture::start(
-            CaptureConfig { target: CaptureTarget::Monitor(monitor as usize), capture_cursor: true },
-            4,
-        )
-        .map_err(|e| format!("capture start: {e:?}"))?;
-        let fps: u32 = std::env::var("NYX_SCREEN_FPS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(60);
-        let bitrate: u32 = std::env::var("NYX_SCREEN_BITRATE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8_000_000);
-        let cfg = VideoConfig {
-            width: 1920,
-            height: 1080,
-            fps,
-            bitrate,
-            keyframe_interval: fps * 2,
-        };
-        let hw = std::env::var("NYX_SCREEN_HW_ENC").map(|v| v == "1").unwrap_or(false);
-        let mut encoder = MfH264Encoder::new_with(session.device(), cfg, hw)
-            .map_err(|e| format!("encoder: {e:?}"))?;
-        tracing::info!(fps, bitrate, hw, "native screen capture started (WGC + MF H.264)");
-        let mut au_seq = 0u64;
-        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-            let frame = match rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                Ok(frame) => frame,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => break,
-            };
-            let mut out = Vec::new();
-            match encoder.encode(&frame.texture, frame.timestamp, &mut out) {
-                Ok(()) => {}
-                Err(error) => {
-                    tracing::warn!(%error, "native encoder encode failed");
-                    break;
-                }
-            }
-            for sample in out {
-                au_seq += 1;
-                send_au_raw(&rt, au_seq, sample.is_keyframe, &sample.data);
-            }
-        }
-        drop(session);
-        Ok(())
-    };
-    if let Err(error) = run() {
-        tracing::warn!(%error, "native screen capture failed; falling back to ffmpeg");
-    }
-    if let Ok(mut guard) = rt.screen.try_lock() {
-        if guard.as_ref().map(|s| s.monitor) == Some(monitor) {
-            *guard = None;
-        }
-    }
-    tracing::info!("native screen capture exited");
+    crate::screen_win::native_loop(rt, monitor, stop);
 }
 
 /// Send one already-complete Annex-B access unit (native path).
-fn send_au_raw(rt: &Runtime, seq: u64, key: bool, au: &[u8]) {
+pub(crate) fn send_au_raw(rt: &Runtime, seq: u64, key: bool, au: &[u8]) {
     if au.is_empty() {
         return;
     }
@@ -593,7 +557,16 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+mod platform {
+    pub fn mouse_move(x: u32, y: u32) { crate::input_linux::mouse_move(x, y) }
+    pub fn mouse_button(button: u8, down: bool) { crate::input_linux::mouse_button(button, down) }
+    pub fn mouse_wheel(dx: i32, dy: i32) { crate::input_linux::mouse_wheel(dx, dy) }
+    pub fn key(code: u16, down: bool) { crate::input_linux::key(code, down) }
+    pub fn text(text: &str) { crate::input_linux::text(text) }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 mod platform {
     pub fn mouse_move(_x: u32, _y: u32) {}
     pub fn mouse_button(_button: u8, _down: bool) {}
@@ -606,9 +579,16 @@ mod platform {
 /// Probe which displays can be captured. Windows: try `ddagrab` output
 /// indices 0..8 with a single frame and report the ones that work, with
 /// their resolution parsed from ffmpeg's log. Other platforms: one entry.
-pub(crate) async fn probe_monitors() -> Vec<Value> {
+pub(crate) async fn probe_monitors(encoder: Option<&str>) -> Vec<Value> {
     #[cfg(target_os = "windows")]
     {
+        let native = encoder
+            .map(|v| v.eq_ignore_ascii_case("native"))
+            .or_else(|| std::env::var("NYX_SCREEN_ENCODER").ok().map(|v| v.eq_ignore_ascii_case("native")))
+            .unwrap_or(false);
+        if native {
+            return crate::screen_win::probe_monitors();
+        }
         let mut found = Vec::new();
         for index in 0..8u64 {
             let output = Command::new("ffmpeg")

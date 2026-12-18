@@ -28,7 +28,7 @@ pub enum Screen {
     /// playbook run snapshot (`p`).
     Playbook { text: String },
     /// monitor picker for `s`: choose which display to view.
-    Monitors { agent: String, monitors: Vec<MonitorRow> },
+    Monitors { agent: String, monitors: Vec<MonitorRow>, encoder: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -89,6 +89,8 @@ pub struct App {
     pub quit: bool,
     pub screen: Screen,
     pub attach_pending: Option<String>,
+    /// Encoder chosen in the screen picker (empty = agent default).
+    pub screen_encoder: String,
 }
 
 pub fn banner() -> Vec<&'static str> {
@@ -127,6 +129,7 @@ impl App {
             quit: false,
             screen: Screen::Main,
             attach_pending: None,
+            screen_encoder: String::new(),
         }
     }
 

@@ -1158,11 +1158,11 @@ async fn handle_request(
             *screen_task = Some(handle);
             *screen_agent = Some(agent.clone());
             let monitor = value.get("monitor").and_then(Value::as_u64).unwrap_or(0);
-            let started = state.is_connected(&agent)
-                && state.send_to_agent(
-                    &agent,
-                    &json!({ "type": nyx_protocol::msg::SCREEN_START, "monitor": monitor }),
-                );
+            let mut start = json!({ "type": nyx_protocol::msg::SCREEN_START, "monitor": monitor });
+            if let Some(encoder) = value.get("encoder").and_then(Value::as_str) {
+                start["encoder"] = json!(encoder);
+            }
+            let started = state.is_connected(&agent) && state.send_to_agent(&agent, &start);
             let _ = &started;
             send(
                 out,
@@ -1182,10 +1182,11 @@ async fn handle_request(
             };
             if state.is_connected(agent) {
                 let request = value.get("request").cloned().unwrap_or(Value::Null);
-                state.send_to_agent(
-                    agent,
-                    &json!({ "type": nyx_protocol::msg::SCREEN_MONITORS, "request": request }),
-                );
+                let mut frame = json!({ "type": nyx_protocol::msg::SCREEN_MONITORS, "request": request });
+                if let Some(encoder) = value.get("encoder").and_then(Value::as_str) {
+                    frame["encoder"] = json!(encoder);
+                }
+                state.send_to_agent(agent, &frame);
             }
             true
         }
