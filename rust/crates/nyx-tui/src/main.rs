@@ -196,7 +196,20 @@ async fn main() {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ListResult {
+    #[serde(default)]
+    agents: Vec<AgentRow>,
+}
+
 fn parse_incoming(text: &str) -> Option<Incoming> {
+    // The agent list can be ~1 MB with 10k agents and arrives repeatedly;
+    // deserialize it in one pass instead of building a Value tree first.
+    if text.starts_with("{\"type\":\"admin-list-result\"") {
+        if let Ok(list) = serde_json::from_str::<ListResult>(text) {
+            return Some(Incoming::Agents(list.agents));
+        }
+    }
     let value: Value = serde_json::from_str(text).ok()?;
     let msg = match value.get("type").and_then(Value::as_str)? {
         "admin-list-result" => {

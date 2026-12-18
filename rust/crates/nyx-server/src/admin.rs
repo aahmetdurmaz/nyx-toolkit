@@ -17,6 +17,9 @@ use crate::admin_auth::{new_nonce, AuthorizedKeys};
 use crate::AppState;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Quiet window used to merge agent-list change notifications before pushing
+/// the (potentially multi-megabyte) fleet list to an admin client.
+const FLEET_COALESCE: Duration = Duration::from_millis(400);
 
 pub async fn upgrade(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
     let keys = state.admin_keys.clone();
@@ -126,6 +129,34 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
                         break;
                     }
                     continue;
+                }
+                // Coalesce bursts: a fleet connecting or flapping fires one
+                // change per agent, and with 10k agents each list is >1 MB.
+                // Wait for a quiet window (bounded, so continuous churn still
+                // refreshes) and send the latest list once.
+                let quiet = sleep(FLEET_COALESCE);
+                tokio::pin!(quiet);
+                let max_wait = sleep(FLEET_COALESCE * 4);
+                tokio::pin!(max_wait);
+                let mut closed = false;
+                loop {
+                    tokio::select! {
+                        _ = &mut quiet => break,
+                        _ = &mut max_wait => break,
+                        more = changes.recv() => {
+                            match more {
+                                Ok(()) => quiet.as_mut().reset(tokio::time::Instant::now() + FLEET_COALESCE),
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if closed {
+                    break;
                 }
                 let agents: Vec<Value> = state
                     .registry

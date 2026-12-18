@@ -136,9 +136,11 @@ impl App {
     pub fn set_agents(&mut self, mut agents: Vec<AgentRow>) {
         agents.sort_by(|a, b| a.id.cmp(&b.id));
         self.agents = agents;
-        // drop selections that no longer exist
-        let ids: Vec<&str> = self.agents.iter().map(|a| a.id.as_str()).collect();
-        self.selected.retain(|id| ids.contains(&id.as_str()));
+        // drop selections that no longer exist (HashSet: retain against a Vec
+        // is O(n*m), which is seconds of UI stall for 10k agents when all are
+        // selected and a fresh list arrives)
+        let ids: std::collections::HashSet<&str> = self.agents.iter().map(|a| a.id.as_str()).collect();
+        self.selected.retain(|id| ids.contains(id.as_str()));
         self.recompute_visible();
     }
 
