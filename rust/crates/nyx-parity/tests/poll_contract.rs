@@ -1,4 +1,3 @@
-
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -95,7 +94,8 @@ fn start_server() -> (Proc, u16, u16) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("nyx-poll-contract-{}-{stamp}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("nyx-poll-contract-{}-{stamp}", std::process::id()));
     fs::create_dir_all(&dir).expect("tmp");
     let keys_path = dir.join("authorized_keys");
     let mut rng = rand_core::OsRng;

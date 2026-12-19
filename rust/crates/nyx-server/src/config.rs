@@ -1,4 +1,3 @@
-
 use std::path::Path;
 
 use serde::Deserialize;
@@ -17,13 +16,6 @@ pub struct FileConfig {
     pub transfer: TransferSection,
 }
 
-/// Where `copy` playbook tasks push their file. Both backends can be on at
-/// once: `sftp` needs no extra config and covers agentless (device)
-/// targets directly over the existing SSH connection; `s3` (any
-/// S3-compatible bucket — SeaweedFS, MinIO, AWS S3, ...) is the only one
-/// that reaches agent targets too, since the agent then just downloads the
-/// file itself with a plain HTTP GET (no new agent code, no SDK on its
-/// side). A device prefers `sftp` when both are configured.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TransferSection {
@@ -34,9 +26,6 @@ pub struct TransferSection {
     pub s3_secret_key: Option<String>,
     pub s3_region: String,
     pub s3_presign_ttl_secs: u64,
-    /// SeaweedFS and most self-hosted S3 gateways want path-style URLs
-    /// (`endpoint/bucket/key`) rather than AWS's virtual-hosted style
-    /// (`bucket.endpoint/key`).
     pub s3_path_style: bool,
 }
 
@@ -56,7 +45,6 @@ impl Default for TransferSection {
 }
 
 impl TransferSection {
-    /// `Some` only once every field S3 needs is actually filled in.
     pub fn s3_config(&self) -> Option<S3Config> {
         Some(S3Config {
             endpoint: self.s3_endpoint.clone()?,
@@ -173,10 +161,6 @@ impl Default for Server {
             gateway_port: None,
             dns_bind: "0.0.0.0".to_string(),
             dns_port: 5353,
-            // tcp (carrying the NYX binary protocol) is the preferred
-            // default for a fresh install; `build_config` quietly falls
-            // back to poll on its own if tcp_port is never configured, so
-            // this is safe even when the admin never sets one.
             default_transport: "tcp".to_string(),
             db: "nyx.db".to_string(),
             downloads_dir: "downloads".to_string(),
@@ -299,7 +283,6 @@ mod tests {
             "#,
         )
         .expect("parse");
-        // secret_key missing: still not configured.
         assert!(config.transfer.s3_config().is_none());
     }
 

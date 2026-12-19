@@ -1,4 +1,3 @@
-
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -7,8 +6,8 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use nyx_download::DownloadParams;
 use futures_util::{SinkExt, StreamExt};
+use nyx_download::DownloadParams;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -225,8 +224,6 @@ async fn batch_summary(
     Json(json!({ "batch": batch_id, "rows": rows })).into_response()
 }
 
-// -- Agentless devices --------------------------------------------------
-
 pub(crate) fn device_value(device: &nyx_registry::Device) -> Value {
     json!({
         "id": device.id,
@@ -259,9 +256,13 @@ impl From<AuthRequest> for nyx_connect::Auth {
     fn from(value: AuthRequest) -> Self {
         match value {
             AuthRequest::Password { password } => nyx_connect::Auth::Password { password },
-            AuthRequest::PrivateKey { key_pem, passphrase } => {
-                nyx_connect::Auth::PrivateKey { key_pem, passphrase }
-            }
+            AuthRequest::PrivateKey {
+                key_pem,
+                passphrase,
+            } => nyx_connect::Auth::PrivateKey {
+                key_pem,
+                passphrase,
+            },
         }
     }
 }
@@ -288,9 +289,6 @@ pub(crate) struct AddDeviceRequest {
     auth: AuthRequest,
 }
 
-/// Add (or replace) an agentless device and immediately try to connect to
-/// it, so the caller learns right away whether it is reachable. Shared by
-/// the REST endpoint and the admin-channel command.
 pub(crate) async fn add_device_internal(
     state: &Arc<AppState>,
     request: AddDeviceRequest,
@@ -336,9 +334,11 @@ pub(crate) async fn add_device_internal(
     };
     let connector = nyx_connect::connector(method, target);
     let device = match connector.check().await {
-        Ok(()) => state
-            .registry
-            .set_device_status(&request.id, nyx_registry::DeviceStatus::Connectable, None),
+        Ok(()) => state.registry.set_device_status(
+            &request.id,
+            nyx_registry::DeviceStatus::Connectable,
+            None,
+        ),
         Err(error) => state.registry.set_device_status(
             &request.id,
             nyx_registry::DeviceStatus::Unreachable,
@@ -348,8 +348,6 @@ pub(crate) async fn add_device_internal(
     Ok(device_value(&device.expect("just upserted")))
 }
 
-/// Add (or replace) an agentless device and immediately try to connect to
-/// it, so the caller learns right away whether it is reachable.
 async fn add_device(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -377,9 +375,6 @@ async fn list_devices(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     Json(json!({ "devices": items })).into_response()
 }
 
-/// Re-check connectivity for a device already on file, using its stored
-/// (encrypted) credentials. Shared by the REST endpoint and the admin-channel
-/// command.
 pub(crate) async fn test_device_internal(
     state: &Arc<AppState>,
     device_id: &str,
@@ -393,18 +388,20 @@ pub(crate) async fn test_device_internal(
     let method = nyx_connect::Method::parse(&stored.method).unwrap_or(nyx_connect::Method::Ssh);
     let connector = nyx_connect::connector(method, target);
     let device = match connector.check().await {
-        Ok(()) => {
-            state
-                .registry
-                .set_device_status(device_id, nyx_registry::DeviceStatus::Connectable, None)
-        }
+        Ok(()) => state.registry.set_device_status(
+            device_id,
+            nyx_registry::DeviceStatus::Connectable,
+            None,
+        ),
         Err(error) => state.registry.set_device_status(
             device_id,
             nyx_registry::DeviceStatus::Unreachable,
             Some(error),
         ),
     };
-    device.map(|device| device_value(&device)).ok_or_else(|| "no such device".to_string())
+    device
+        .map(|device| device_value(&device))
+        .ok_or_else(|| "no such device".to_string())
 }
 
 async fn test_device(
@@ -434,8 +431,6 @@ async fn remove_device(
     Json(json!({ "removed": device_id })).into_response()
 }
 
-// -- Agent logs -----------------------------------------------------------
-
 async fn agent_logs(
     State(state): State<Arc<AppState>>,
     Path(agent_id): Path<String>,
@@ -452,8 +447,6 @@ async fn agent_logs(
         .collect();
     Json(json!({ "agent": agent_id, "lines": lines })).into_response()
 }
-
-// -- Playbooks --------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct RunPlaybookRequest {
@@ -488,8 +481,6 @@ async fn playbook_run(
     }
 }
 
-/// Live status for a playbook run as Server-Sent Events: one JSON snapshot
-/// right away, then one more every time a cell changes.
 async fn playbook_stream(
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<u64>,
@@ -628,9 +619,6 @@ async fn reconfigure(
                 .get(&agent_id)
                 .map(|row| row.transport)
                 .unwrap_or_else(|| request.transport.clone());
-            // The server may have fallen back to a transport it actually
-            // serves (e.g. dns/tcp in --tcp-only or without a listener); keep
-            // the visible transport in sync with what was really saved.
             state
                 .registry
                 .set_transport(&agent_id, nyx_registry::Transport::parse(&transport));
@@ -1033,8 +1021,6 @@ async fn set_protocol(
         return bad_request(&error);
     }
     let previous = state.provision.get(&agent_id).and_then(|row| row.config);
-    // Keep the agent on whatever transport it is using right now; only the
-    // wire protocol changes.
     let transport = state
         .provision
         .get(&agent_id)

@@ -1,4 +1,3 @@
-
 use std::path::Path;
 
 use tracing_appender::non_blocking::WorkerGuard;

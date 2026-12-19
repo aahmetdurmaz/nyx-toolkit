@@ -1,9 +1,3 @@
-//! Playbook execution engine: resolves a playbook's hosts against the live
-//! fleet (agents and agentless devices alike), then runs each task on every
-//! targeted host — agents through the existing task queue, devices through
-//! `nyx-connect` — tracking live, per-cell status the UI/CLI can poll or
-//! subscribe to.
-
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -145,9 +139,6 @@ fn resolve_hosts(state: &AppState, wanted: &[String]) -> Vec<String> {
     hosts
 }
 
-/// Parse `yaml_text`, resolve its hosts, and start running it in the
-/// background. Returns the run handle immediately; its cells start out
-/// `pending` and fill in as tasks execute.
 pub fn start(state: &Arc<AppState>, yaml_text: &str) -> Result<Arc<RunState>, String> {
     let playbook = nyx_playbook::parse(yaml_text)?;
     let hosts = resolve_hosts(state, &playbook.hosts);
@@ -156,7 +147,11 @@ pub fn start(state: &Arc<AppState>, yaml_text: &str) -> Result<Arc<RunState>, St
     }
 
     let id = state.next_run_id.fetch_add(1, Ordering::SeqCst) + 1;
-    let task_names: Vec<String> = playbook.tasks.iter().map(|task| task.name.clone()).collect();
+    let task_names: Vec<String> = playbook
+        .tasks
+        .iter()
+        .map(|task| task.name.clone())
+        .collect();
     let mut cells = Vec::with_capacity(task_names.len() * hosts.len());
     for (task_index, task_name) in task_names.iter().enumerate() {
         for host in &hosts {
@@ -195,7 +190,12 @@ pub fn start(state: &Arc<AppState>, yaml_text: &str) -> Result<Arc<RunState>, St
 }
 
 pub fn get(state: &AppState, id: u64) -> Option<Arc<RunState>> {
-    state.playbook_runs.lock().expect("playbook runs").get(&id).cloned()
+    state
+        .playbook_runs
+        .lock()
+        .expect("playbook runs")
+        .get(&id)
+        .cloned()
 }
 
 async fn execute(state: Arc<AppState>, playbook: Playbook, hosts: Vec<String>, run: Arc<RunState>) {
@@ -238,10 +238,10 @@ async fn run_task_on_host(
     }
 }
 
-/// Build the SSH connector for an on-file device, from its stored
-/// (encrypted) credentials. Shared by `run_on_device` and the `sftp` copy
-/// path below.
-fn device_connector(state: &AppState, host: &str) -> Result<Box<dyn nyx_connect::Connector>, String> {
+fn device_connector(
+    state: &AppState,
+    host: &str,
+) -> Result<Box<dyn nyx_connect::Connector>, String> {
     let stored = state
         .device_store
         .get(host)
@@ -251,13 +251,6 @@ fn device_connector(state: &AppState, host: &str) -> Result<Box<dyn nyx_connect:
     Ok(nyx_connect::connector(method, target))
 }
 
-/// `copy` is the one module that doesn't become a single command: it needs
-/// an actual file-transfer channel. A device prefers `sftp`, straight over
-/// its existing SSH connection and needing no extra config; everything
-/// else (including every agent target, which has no SSH server to speak
-/// of) goes through the configured S3-compatible bucket — the file is
-/// staged there once, and the target just runs a plain HTTP download
-/// against the presigned URL over the command channel it already has.
 async fn run_copy(
     state: &Arc<AppState>,
     run: &Arc<RunState>,
@@ -286,12 +279,24 @@ async fn run_copy(
         let data = match tokio::fs::read(src).await {
             Ok(data) => data,
             Err(error) => {
-                run.finish(task_index, host, CellState::Failed, &format!("read {src}: {error}"), None);
+                run.finish(
+                    task_index,
+                    host,
+                    CellState::Failed,
+                    &format!("read {src}: {error}"),
+                    None,
+                );
                 return;
             }
         };
         match connector.upload(&data, dest).await {
-            Ok(()) => run.finish(task_index, host, CellState::Ok, "uploaded via sftp", Some(0)),
+            Ok(()) => run.finish(
+                task_index,
+                host,
+                CellState::Ok,
+                "uploaded via sftp",
+                Some(0),
+            ),
             Err(error) => run.finish(task_index, host, CellState::Failed, &error, None),
         }
         return;
@@ -310,7 +315,13 @@ async fn run_copy(
     let data = match tokio::fs::read(src).await {
         Ok(data) => data,
         Err(error) => {
-            run.finish(task_index, host, CellState::Failed, &format!("read {src}: {error}"), None);
+            run.finish(
+                task_index,
+                host,
+                CellState::Failed,
+                &format!("read {src}: {error}"),
+                None,
+            );
             return;
         }
     };
@@ -350,9 +361,6 @@ async fn run_on_agent(
     module: &Module,
     agent: &nyx_registry::Agent,
 ) {
-    // `copy` never reaches here directly — `run_task_on_host` intercepts it
-    // in `run_copy` and, when a command is needed at all, hands this
-    // function a synthetic `Shell`/`Powershell` download instead.
     let command = if agent.os.eq_ignore_ascii_case("windows") {
         module.to_windows_command()
     } else {
@@ -420,7 +428,6 @@ async fn run_on_device(
     host: &str,
     module: &Module,
 ) {
-    // `copy` never reaches here directly — see the note in `run_on_agent`.
     let command = match module.to_posix_command() {
         Ok(command) => command,
         Err(error) => {
@@ -510,8 +517,14 @@ mod tests {
         state.registry.upsert_agent(agent("a1", &["lab"]));
         state.registry.upsert_agent(agent("a2", &["lab"]));
         state.registry.upsert_agent(agent("a3", &[]));
-        let hosts = resolve_hosts(&state, &["tag:lab".to_string(), "a1".to_string(), "a3".to_string()]);
-        assert_eq!(hosts, vec!["a1".to_string(), "a2".to_string(), "a3".to_string()]);
+        let hosts = resolve_hosts(
+            &state,
+            &["tag:lab".to_string(), "a1".to_string(), "a3".to_string()],
+        );
+        assert_eq!(
+            hosts,
+            vec!["a1".to_string(), "a2".to_string(), "a3".to_string()]
+        );
     }
 
     fn device(id: &str) -> nyx_registry::Device {
@@ -548,7 +561,15 @@ mod tests {
             done: AtomicBool::new(false),
             events: broadcast::channel(8).0,
         });
-        run_copy(&state, &run, 0, "a1", "C:\\does\\not\\matter.txt", "/tmp/out").await;
+        run_copy(
+            &state,
+            &run,
+            0,
+            "a1",
+            "C:\\does\\not\\matter.txt",
+            "/tmp/out",
+        )
+        .await;
         let snapshot = run.snapshot();
         assert_eq!(snapshot["cells"][0]["state"], "failed");
         assert!(snapshot["cells"][0]["output"]
@@ -560,9 +581,6 @@ mod tests {
     #[tokio::test]
     async fn copy_to_a_device_with_sftp_but_no_stored_credentials_fails() {
         let state = test_state("copy-device-no-creds");
-        // Registered in the live registry (e.g. loaded on startup) but never
-        // `put` into the device store — device_connector must report that
-        // cleanly rather than panic.
         state.registry.upsert_device(device("pi-1"));
         let run = Arc::new(RunState {
             id: 1,
@@ -580,7 +598,15 @@ mod tests {
             done: AtomicBool::new(false),
             events: broadcast::channel(8).0,
         });
-        run_copy(&state, &run, 0, "pi-1", "C:\\does\\not\\matter.txt", "/tmp/out").await;
+        run_copy(
+            &state,
+            &run,
+            0,
+            "pi-1",
+            "C:\\does\\not\\matter.txt",
+            "/tmp/out",
+        )
+        .await;
         let snapshot = run.snapshot();
         assert_eq!(snapshot["cells"][0]["state"], "failed");
         assert_eq!(snapshot["cells"][0]["output"], "device not found");
@@ -607,7 +633,15 @@ mod tests {
             done: AtomicBool::new(false),
             events: broadcast::channel(8).0,
         });
-        run_copy(&state, &run, 0, "pi-1", "C:\\does\\not\\matter.txt", "/tmp/out").await;
+        run_copy(
+            &state,
+            &run,
+            0,
+            "pi-1",
+            "C:\\does\\not\\matter.txt",
+            "/tmp/out",
+        )
+        .await;
         let snapshot = run.snapshot();
         assert_eq!(snapshot["cells"][0]["state"], "failed");
         assert!(snapshot["cells"][0]["output"]
@@ -623,8 +657,6 @@ mod tests {
         let yaml = "hosts: [a1]\ntasks:\n  - shell: \"echo hi\"\n";
         let run = start(&state, yaml).expect("start");
 
-        // Wait for the task to land on the agent's queue, then simulate it
-        // finishing, the way `process_result` would on a real report.
         let task_id = loop {
             if let Some(task_id) = state.registry.collect_work("a1").tasks.first().copied() {
                 break task_id;
@@ -653,9 +685,6 @@ mod tests {
     async fn an_unknown_host_fails_without_hanging() {
         let state = test_state("unknown-host");
         state.registry.upsert_agent(agent("a1", &[]));
-        // resolve_hosts only matches live agents/devices/tags, so a literal
-        // host id that matches nothing never reaches run_task_on_host via
-        // start(); exercise that path directly instead.
         let run = Arc::new(RunState {
             id: 1,
             name: "t".into(),
@@ -681,7 +710,10 @@ mod tests {
     #[test]
     fn start_rejects_a_playbook_whose_tag_matches_nothing() {
         let state = test_state("no-match");
-        match start(&state, "hosts: [\"tag:ghost\"]\ntasks:\n  - shell: echo hi\n") {
+        match start(
+            &state,
+            "hosts: [\"tag:ghost\"]\ntasks:\n  - shell: echo hi\n",
+        ) {
             Err(error) => assert!(error.contains("no hosts matched")),
             Ok(_) => panic!("expected an error"),
         }

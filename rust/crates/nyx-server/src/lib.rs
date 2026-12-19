@@ -1,4 +1,3 @@
-
 pub mod access;
 pub mod admin;
 pub mod admin_auth;
@@ -106,23 +105,10 @@ pub struct AppState {
     pub playbook_runs: Mutex<HashMap<u64, Arc<playbook::RunState>>>,
     pub next_run_id: AtomicU64,
     pub transfer: Mutex<crate::config::TransferSection>,
-    /// Per-agent "latest access unit" channel for the screen-view relay.
-    /// A `tokio::sync::watch` channel is most-recent-wins by construction:
-    /// if the agent pushes AUs faster than a viewer's forwarder drains the
-    /// channel, the forwarder's next `changed().await` simply sees the
-    /// newest one — older AUs are dropped. Dropping a non-key AU is only
-    /// safe to *decode* starting from the next IDR, so the admin.rs
-    /// forwarder additionally tracks in-flight writer bytes and, once a
-    /// drop happens, discards everything up to the next `key` AU instead
-    /// of forwarding a broken inter-frame chain. See `admin.rs`.
     pub screen_channels: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Arc<ScreenAu>>>>>,
-    /// In-progress access unit being reassembled from `screen-frame` parts,
-    /// per agent, before it is handed to `screen_channels`.
     pub screen_accum: Mutex<HashMap<String, Vec<u8>>>,
 }
 
-/// One relayed access unit plus whether it is safe to resume decoding from
-/// (contains an IDR slice).
 #[derive(Default)]
 pub struct ScreenAu {
     pub key: bool,
@@ -229,12 +215,6 @@ impl AppState {
         }
     }
 
-    /// Reassemble one `screen-frame` part. When `last` completes the
-    /// access unit, hand it to every subscribed viewer's queue. Each viewer
-    /// has its own unbounded queue so no inter-frame AU is ever skipped
-    /// silently (a watch channel would overwrite pending AUs and break the
-    /// decoder's reference chain); the forwarder in admin.rs bounds memory
-    /// by draining eagerly and, on overflow, resynchronising on a keyframe.
     pub fn push_screen_part(&self, agent: &str, last: bool, key: bool, bytes: Vec<u8>) {
         let mut accum = self.screen_accum.lock().expect("screen accum");
         let buf = accum.entry(agent.to_string()).or_default();
@@ -246,12 +226,13 @@ impl AppState {
         drop(accum);
         let mut channels = self.screen_channels.lock().expect("screen channels");
         let listeners = channels.entry(agent.to_string()).or_default();
-        let au = Arc::new(ScreenAu { key, bytes: au_bytes });
+        let au = Arc::new(ScreenAu {
+            key,
+            bytes: au_bytes,
+        });
         listeners.retain(|tx| tx.send(au.clone()).is_ok());
     }
 
-    /// Subscribe a viewer to an agent's screen stream; receives every access
-    /// unit in order from now on.
     pub fn screen_subscribe(&self, agent: &str) -> mpsc::UnboundedReceiver<Arc<ScreenAu>> {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut channels = self.screen_channels.lock().expect("screen channels");
@@ -259,8 +240,6 @@ impl AppState {
         rx
     }
 
-    /// Load devices persisted by a previous run into the live registry, with
-    /// their status reset to `unknown` until the next check.
     pub fn load_devices(&self) {
         for stored in self.device_store.list() {
             self.registry.upsert_device(nyx_registry::Device {
@@ -440,8 +419,6 @@ impl AppState {
         );
     }
 
-    /// Deliver a message (e.g. `admin-screen-monitors-result`) to every
-    /// connected admin socket.
     pub fn broadcast_to_admins(&self, value: Value) {
         let admins = self.pty_admins.lock().expect("pty admins");
         for entry in admins.values() {
@@ -584,10 +561,6 @@ struct PollQuery {
     agent: Option<String>,
 }
 
-/// Build the origin an agent used to reach us. Behind a tunnel or proxy the
-/// socket peer is the local proxy, so prefer the Host header (and its
-/// forwarded scheme) when it names a non-loopback address. Returns either
-/// `scheme://host` (proxy/tunnel) or the plain peer IP (direct).
 pub fn agent_origin(peer: std::net::IpAddr, headers: &HeaderMap) -> String {
     let host = headers
         .get("host")
@@ -622,8 +595,6 @@ pub fn agent_origin(peer: std::net::IpAddr, headers: &HeaderMap) -> String {
     format!("{scheme}://{host}")
 }
 
-/// Record the origin an agent used to reach us; reconfigure/attach frames
-/// hand this back so the agent can reconnect through the same path.
 pub fn record_agent_endpoint(
     state: &AppState,
     agent: &str,
@@ -650,10 +621,6 @@ async fn poll(
     };
     let settings = state.poll.lock().expect("poll settings").clone();
     record_agent_endpoint(&state, &agent, peer.ip(), &headers);
-    // A poll with no body from an agent the server has never seen (usual
-    // after a server restart, since the registry lives in memory) means the
-    // agent thinks it is already registered. Tell it to send hello again
-    // instead of answering as if it were known.
     if body.is_empty() && state.registry.get_agent(&agent).is_none() {
         if header_is_nyx(&headers, ACCEPT) {
             let packet = nyx_protocol::nyx::Packet::from_value(&json!({
@@ -675,7 +642,11 @@ async fn poll(
         let hello = if header_is_nyx(&headers, CONTENT_TYPE) {
             nyx_protocol::nyx::decode_bundle(&body)
                 .ok()
-                .and_then(|packets| packets.first().and_then(nyx_protocol::nyx::Packet::to_value))
+                .and_then(|packets| {
+                    packets
+                        .first()
+                        .and_then(nyx_protocol::nyx::Packet::to_value)
+                })
         } else {
             serde_json::from_slice::<Value>(&body).ok()
         };

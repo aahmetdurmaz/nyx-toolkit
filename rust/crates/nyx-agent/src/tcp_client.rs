@@ -70,10 +70,13 @@ async fn connect(
     let mut initiator = nyx_noise::Initiator::new(&identity.pinned, &identity.keys, &prologue)
         .map_err(|error| error.to_string())?;
     let first = initiator.write(&[]).map_err(|error| error.to_string())?;
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, nyx_noise::write_frame(&mut write_half, &first))
-        .await
-        .map_err(|_| "handshake timeout".to_string())?
-        .map_err(|error| error.to_string())?;
+    tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        nyx_noise::write_frame(&mut write_half, &first),
+    )
+    .await
+    .map_err(|_| "handshake timeout".to_string())?
+    .map_err(|error| error.to_string())?;
     let second = tokio::time::timeout(HANDSHAKE_TIMEOUT, nyx_noise::read_frame(&mut reader))
         .await
         .map_err(|_| "handshake timeout".to_string())?

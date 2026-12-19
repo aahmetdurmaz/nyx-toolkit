@@ -1,4 +1,3 @@
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -47,7 +46,6 @@ impl Transport {
     }
 }
 
-/// Connectivity state of an agentless device, as last checked by the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceStatus {
     Unknown,
@@ -65,9 +63,6 @@ impl DeviceStatus {
     }
 }
 
-/// A host the server reaches without a nyx-agent installed on it (SSH today).
-/// Lives alongside `Agent` in the fleet: the UI and the playbook engine
-/// address both kinds by id and tag.
 #[derive(Debug, Clone)]
 pub struct Device {
     pub id: String,
@@ -129,8 +124,6 @@ pub struct Agent {
     pub connected: bool,
 }
 
-/// One info-level (or louder) log line reported by an agent, kept in a
-/// small ring buffer so the UI can show "what is this agent doing".
 #[derive(Debug, Clone)]
 pub struct LogLine {
     pub ts: u64,
@@ -208,8 +201,6 @@ pub struct Registry {
     inner: Mutex<Inner>,
     now: Now,
     work_tx: broadcast::Sender<String>,
-    /// Fires whenever the agent list changes (join/leave/tags/beacon) so admin
-    /// views can refresh without polling.
     change_tx: broadcast::Sender<()>,
 }
 
@@ -270,7 +261,6 @@ impl Registry {
         )
     }
 
-    /// Subscribe to agent-list change notifications (for admin UIs).
     pub fn subscribe_changes(&self) -> broadcast::Receiver<()> {
         self.change_tx.subscribe()
     }
@@ -434,8 +424,6 @@ impl Registry {
         }
     }
 
-    // -- Agentless devices ------------------------------------------------
-
     pub fn upsert_device(&self, device: Device) -> Device {
         let mut inner = self.lock();
         if !inner.devices.contains_key(&device.id) {
@@ -481,8 +469,6 @@ impl Registry {
         inner.device_order.retain(|existing| existing != id);
         true
     }
-
-    // -- Agent logs ---------------------------------------------------------
 
     pub fn push_agent_log(&self, agent_id: &str, level: &str, message: &str) {
         let now = self.now();
@@ -924,7 +910,10 @@ mod tests {
         let lines = registry.agent_logs("a1");
         assert_eq!(lines.len(), MAX_AGENT_LOG_LINES);
         assert_eq!(lines.first().unwrap().message, "line 10");
-        assert_eq!(lines.last().unwrap().message, format!("line {}", MAX_AGENT_LOG_LINES + 9));
+        assert_eq!(
+            lines.last().unwrap().message,
+            format!("line {}", MAX_AGENT_LOG_LINES + 9)
+        );
     }
 
     #[tokio::test]

@@ -1,4 +1,3 @@
-
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -147,8 +146,11 @@ fn temp_dir(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_nanos())
         .unwrap_or(0);
-    let dir =
-        std::env::temp_dir().join(format!("nyx-parity-{}-{}-{stamp}", name, std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "nyx-parity-{}-{}-{stamp}",
+        name,
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).expect("temp dir");
     dir
 }

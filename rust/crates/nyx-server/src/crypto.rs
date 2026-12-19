@@ -1,12 +1,3 @@
-//! At-rest encryption for agentless device credentials.
-//!
-//! The server keeps a single random 256-bit key on disk (same pattern as
-//! `nyx_noise::FileKeyStore`: hex text, 0600 permissions on unix) and uses
-//! AES-256-GCM to seal each credential blob with a fresh random nonce. The
-//! key never leaves this process; it is not derived from anything else, so
-//! losing the key file means losing the stored credentials, not a security
-//! hole.
-
 use std::path::PathBuf;
 
 use aes_gcm::aead::{Aead, KeyInit};
@@ -81,7 +72,6 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-/// Seal `plaintext` with `key`, returning a base64 blob of `nonce || ciphertext`.
 pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<String, String> {
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     let mut nonce_bytes = [0u8; 12];
@@ -96,7 +86,6 @@ pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<String, String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(blob))
 }
 
-/// Reverse of [`seal`].
 pub fn open(key: &[u8; 32], blob: &str) -> Result<Vec<u8>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(blob)
@@ -111,7 +100,6 @@ pub fn open(key: &[u8; 32], blob: &str) -> Result<Vec<u8>, String> {
         .map_err(|_| "decrypt failed".to_string())
 }
 
-/// Convenience helpers for sealing/opening `nyx_connect::Auth` as JSON.
 pub fn seal_auth(key: &[u8; 32], auth: &nyx_connect::Auth) -> Result<String, String> {
     let json = serde_json::to_vec(auth).map_err(|error| error.to_string())?;
     seal(key, &json)

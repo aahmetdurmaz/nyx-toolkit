@@ -1,4 +1,3 @@
-
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
 
@@ -28,14 +27,8 @@ pub mod msg {
     pub const BEACON: &str = "beacon";
     pub const LOG: &str = "log";
 
-    /// Remote screen view/control (see `docs/screen-protocol.md` if present,
-    /// otherwise the doc comment on `crate::screen`): the viewer asks the
-    /// agent to start/stop capturing its desktop, the agent streams back
-    /// Annex-B H.264 access units in order as `SCREEN_FRAME` chunks, and the
-    /// viewer sends mouse/keyboard events back as `INPUT_EVENT`.
     pub const SCREEN_START: &str = "screen-start";
     pub const SCREEN_STOP: &str = "screen-stop";
-    /// Agent -> server reply listing capturable displays (`monitors`: [{index,name,width,height,primary}]).
     pub const SCREEN_MONITORS: &str = "screen-monitors";
     pub const SCREEN_FRAME: &str = "screen-frame";
     pub const INPUT_EVENT: &str = "input-event";
@@ -463,7 +456,9 @@ mod tests {
     #[test]
     fn input_event_requires_kind() {
         assert_eq!(
-            validate(&json!({ "type": msg::INPUT_EVENT })).unwrap_err().0,
+            validate(&json!({ "type": msg::INPUT_EVENT }))
+                .unwrap_err()
+                .0,
             "kind-required"
         );
         assert!(validate(&json!({ "type": msg::INPUT_EVENT, "kind": "mouse-move" })).is_ok());

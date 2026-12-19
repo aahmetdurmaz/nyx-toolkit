@@ -6,10 +6,10 @@ use std::time::Duration;
 use crate::outbox::{Outbox, SendFn};
 use crate::shell_batch::{BatchShell, BatchState};
 use crate::shell_pty::{DataCallback, PtyShell};
+use futures_util::{SinkExt, StreamExt};
 use nyx_noise::KeyStore;
 use nyx_protocol::nyx;
 use nyx_protocol::{b64_decode, b64_encode, msg};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
@@ -19,13 +19,13 @@ use tokio_tungstenite::tungstenite::Message;
 pub mod beacon;
 pub mod dns_client;
 pub mod download;
+mod input_linux;
 pub mod logging;
 pub mod machine;
 pub mod mail_client;
 pub mod outbox;
 pub mod rotation;
 pub mod screen;
-mod input_linux;
 #[cfg(target_os = "windows")]
 mod screen_win;
 pub mod selfdestruct;
@@ -36,27 +36,18 @@ pub mod tcp_client;
 
 #[derive(clap::Args)]
 pub struct AgentArgs {
-    /// Provisioning gateway, ör. 127.0.0.1:8081. Verilirse transport ve tüm
-    /// endpoint bilgileri sunucudan alınır; diğer endpoint argümanları gerekmez.
     #[arg(long, env = "NYX_GATEWAY")]
     gateway: Option<String>,
-    /// İlk kayıt için enrollment token (diske yazılmaz, sadece bu süreçte).
     #[arg(long, env = "NYX_ENROLL")]
     enroll: Option<String>,
-    /// Sunucunun verdiği id + session token'ın tutulduğu dosya.
     #[arg(long, default_value = "nyx-agent.state")]
     state: std::path::PathBuf,
-    /// Sunucunun Noise statik public key'i (hex). Build sirasinda
-    /// NYX_SERVER_PUBKEY ile de gomulebilir.
     #[arg(long, env = "NYX_SERVER_PUBKEY")]
     server_pubkey: Option<String>,
-    /// Agent'in kalici statik anahtar dosyasi.
     #[arg(long, default_value = "nyx-agent.key")]
     key: std::path::PathBuf,
-    /// Handshake prologue'una giren kampanya kimligi.
     #[arg(long, default_value = "default")]
     campaign: String,
-    /// ws://host:port — ws/http modunda gerekli, dns modunda gerekmez
     #[arg(long)]
     server: Option<String>,
     #[arg(long, env = "NYX_TOKEN")]
@@ -65,36 +56,24 @@ pub struct AgentArgs {
     id: Option<String>,
     #[arg(long, value_delimiter = ',')]
     tags: Vec<String>,
-    /// ws | http-poll | dns (boşsa --dns-server'a göre seçilir)
     #[arg(long, default_value = "")]
     transport: String,
-    /// DNS tunnel sunucusu, ör. 127.0.0.1:5353; verilirse transport dns olur
     #[arg(long)]
     dns_server: Option<String>,
-    /// Mail gönderimi (SMTP), ör. 127.0.0.1:25
     #[arg(long)]
     mail_smtp: Option<String>,
-    /// Mail okuma: imap://host:port veya pop://host:port
     #[arg(long)]
     mail_read: Option<String>,
     #[arg(long)]
     mail_user: Option<String>,
     #[arg(long)]
     mail_pass: Option<String>,
-    /// Agent'ın kendi posta adresi (sunucu buraya yanıt/komut yollar)
     #[arg(long)]
     mail_address: Option<String>,
-    /// Sunucunun posta adresi (agent buraya gönderir)
     #[arg(long)]
     mail_server_address: Option<String>,
-    /// Ephemeral install: başlatınca binary dosyasını diskten siler
-    /// (fileless bootstrap), VE süreç kendi isteğiyle sonlanırken (Ctrl+C,
-    /// "exit"/"quit") state ve key dosyalarını da siler — tek satırlık
-    /// kurulumdan sonra cihazda hiçbir dosya kalmasın diye. Sunucudan gelen
-    /// uninstall komutu bu bayraktan bağımsız olarak her zaman hepsini siler.
     #[arg(long)]
     self_delete: bool,
-    /// Kendi terminalinde ayrintili log goster (diske asla yazmaz).
     #[arg(long)]
     debug: bool,
 }
@@ -102,17 +81,29 @@ pub struct AgentArgs {
 pub(crate) enum Event {
     Up,
     Down,
-    Task { id: u64, cmd: String },
+    Task {
+        id: u64,
+        cmd: String,
+    },
     PtyIn(Vec<u8>),
-    Resize { cols: u16, rows: u16 },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
     PtyClose,
     PtyOpen,
     Control(Value),
     Reconfigure(Value),
     Message(Value),
-    ScreenStart { monitor: u64, encoder: Option<String> },
+    ScreenStart {
+        monitor: u64,
+        encoder: Option<String>,
+    },
     ScreenStop,
-    ScreenMonitors { request: u64, encoder: Option<String> },
+    ScreenMonitors {
+        request: u64,
+        encoder: Option<String>,
+    },
     ScreenInput(Value),
 }
 
@@ -134,17 +125,11 @@ pub(crate) struct Runtime {
     seen_messages: Mutex<HashSet<String>>,
     state_path: std::path::PathBuf,
     key_path: std::path::PathBuf,
-    /// Remove `state_path`/`key_path` and the running binary when this
-    /// process ends normally, not only on an explicit server uninstall.
-    /// Sourced from `--self-delete` — the flag the one-liner bootstrap
-    /// commands already pass for an ephemeral install.
     self_delete: bool,
     beacons: Mutex<Vec<beacon::Settings>>,
     node_plans: Mutex<Vec<NodePlan>>,
     current_node: Mutex<String>,
     mesh_credential: Mutex<Option<Value>>,
-    /// Use the binary Nyx wire protocol (default true). Flipped by a
-    /// `reconfigure` frame carrying `config.protocol = "nyx" | "json"`.
     nyx: Arc<AtomicBool>,
 }
 
@@ -166,11 +151,6 @@ impl NodePlan {
 }
 
 impl Runtime {
-    /// Remove every on-disk file this agent owns (state, key, its own
-    /// binary) and log what was removed. Called when `--self-delete` was
-    /// passed and the process is ending on its own (not just on an
-    /// explicit server uninstall, which always cleans up regardless of
-    /// that flag).
     fn remove_disk_files(&self) {
         tracing::info!(
             state = %self.state_path.display(),
@@ -204,8 +184,6 @@ pub(crate) fn nyx_enabled() -> bool {
     )
 }
 
-/// Wire protocol for this runtime: the server-pushed per-agent setting wins,
-/// otherwise the process-wide default (env override, nyx on).
 pub(crate) fn nyx_for(rt: &Runtime) -> bool {
     rt.nyx.load(Ordering::SeqCst)
 }
@@ -365,12 +343,18 @@ pub(crate) fn route_incoming(rt: &Arc<Runtime>, value: &Value) {
         }
         Some(msg::SCREEN_START) => {
             let monitor = value.get("monitor").and_then(Value::as_u64).unwrap_or(0);
-            let encoder = value.get("encoder").and_then(Value::as_str).map(str::to_string);
+            let encoder = value
+                .get("encoder")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let _ = rt.events.send(Event::ScreenStart { monitor, encoder });
         }
         Some(msg::SCREEN_MONITORS) => {
             let request = value.get("request").and_then(Value::as_u64).unwrap_or(0);
-            let encoder = value.get("encoder").and_then(Value::as_str).map(str::to_string);
+            let encoder = value
+                .get("encoder")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let _ = rt.events.send(Event::ScreenMonitors { request, encoder });
         }
         Some(msg::SCREEN_STOP) => {
@@ -398,8 +382,6 @@ pub(crate) fn route_incoming(rt: &Arc<Runtime>, value: &Value) {
             }
         }
         Some(msg::UNINSTALL) => {
-            // Explicit server uninstall always takes the binary with it,
-            // regardless of whether this launch passed --self-delete.
             tracing::info!("agent uninstalled by the server; removing all on-disk files");
             rt.remove_disk_files();
             std::process::exit(0);
@@ -478,10 +460,6 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
             })
         };
 
-        // The server keeps agents in memory only. Until it answers a poll the
-        // agent has not been registered since the last server restart, so the
-        // registration hello is re-sent on every unanswered poll; the first
-        // successful reply proves the server already knows us.
         let mut registered = false;
         let mut backoff = Duration::from_secs(1);
         while !rt.poll_cancel.load(Ordering::SeqCst) {
@@ -500,7 +478,10 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
             .header("X-Nyx-Agent", rt.agent_id.as_str())
             .bearer_auth(&rt.token);
             let response = request.send().await;
-            let reached = response.as_ref().map(|r| r.status().is_success()).unwrap_or(false);
+            let reached = response
+                .as_ref()
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
             if reached {
                 registered = true;
             }
@@ -576,8 +557,6 @@ fn start_poll(rt: Arc<Runtime>, http_url: String) -> JoinHandle<()> {
                     Err(_) => (None, false),
                 },
                 Err(_) => {
-                    // Unreachable (timeout / refused): the next poll must
-                    // carry the registration hello again.
                     registered = false;
                     (None, false)
                 }
@@ -796,10 +775,12 @@ struct Resolved {
     mail: Option<(nyx_mail::MailConfig, String, String)>,
 }
 
-/// Read `config.protocol`: `"json"` disables the binary Nyx framing for this
-/// agent, `"nyx"` (or absent) keeps it on.
 fn nyx_from_config(config: &Value) -> Option<bool> {
-    let value = config.get("protocol").and_then(Value::as_str)?.trim().to_ascii_lowercase();
+    let value = config
+        .get("protocol")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
     match value.as_str() {
         "json" => Some(false),
         "nyx" | "binary" => Some(true),
@@ -1047,8 +1028,8 @@ async fn try_provision(
             .await
             .map_err(|error| format!("gateway connect {gateway}: {error}"))?;
         let prologue = nyx_noise::prologue(campaign);
-        let mut initiator =
-            nyx_noise::Initiator::new(pinned, keys, &prologue).map_err(|error| error.to_string())?;
+        let mut initiator = nyx_noise::Initiator::new(pinned, keys, &prologue)
+            .map_err(|error| error.to_string())?;
         let first = initiator.write(&[]).map_err(|error| error.to_string())?;
         nyx_noise::write_frame(&mut stream, &first)
             .await

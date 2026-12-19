@@ -1,7 +1,3 @@
-//! SSH connector: runs commands on Linux/Unix hosts (Raspberry Pi and
-//! friends) that have no nyx-agent installed, using password or private-key
-//! auth.
-
 use std::sync::Arc;
 
 use russh::client::{self, Handle};
@@ -23,14 +19,19 @@ impl SshConnector {
         let addr = (self.target.host.as_str(), self.target.port);
         let mut session = client::connect(config, addr, ClientHandler)
             .await
-            .map_err(|error| format!("connect {}:{}: {error}", self.target.host, self.target.port))?;
+            .map_err(|error| {
+                format!("connect {}:{}: {error}", self.target.host, self.target.port)
+            })?;
 
         let authenticated = match &self.target.auth {
             Auth::Password { password } => session
                 .authenticate_password(&self.target.user, password)
                 .await
                 .map_err(|error| format!("auth: {error}"))?,
-            Auth::PrivateKey { key_pem, passphrase } => {
+            Auth::PrivateKey {
+                key_pem,
+                passphrase,
+            } => {
                 let key_pair = russh_keys::decode_secret_key(key_pem, passphrase.as_deref())
                     .map_err(|error| format!("private key: {error}"))?;
                 session
@@ -52,8 +53,6 @@ struct ClientHandler;
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
-    // First connection to a device: trust on first use. Host-key pinning is
-    // left for a follow-up once there is somewhere to store the fingerprint.
     async fn check_server_key(
         &mut self,
         _server_public_key: &russh_keys::key::PublicKey,
@@ -110,10 +109,6 @@ impl Connector for SshConnector {
                 ChannelMsg::ExitStatus { exit_status } => {
                     result.exit_code = Some(exit_status as i32);
                 }
-                // Servers commonly send EOF *before* the exit-status request
-                // (data, eof, exit-status, close): breaking on EOF would
-                // drop the exit code and read every successful command as
-                // failed. Only a real channel close ends the loop.
                 ChannelMsg::Close => break,
                 _ => {}
             }

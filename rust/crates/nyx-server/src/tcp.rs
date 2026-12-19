@@ -72,7 +72,9 @@ async fn handshake(
     state: &Arc<AppState>,
     stream: TcpStream,
 ) -> Result<(TcpSink, TcpSource), String> {
-    stream.set_nodelay(true).map_err(|error| error.to_string())?;
+    stream
+        .set_nodelay(true)
+        .map_err(|error| error.to_string())?;
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = tokio::io::BufReader::new(read_half);
 

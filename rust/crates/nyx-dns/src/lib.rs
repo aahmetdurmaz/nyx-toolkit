@@ -1,4 +1,3 @@
-
 use data_encoding::BASE32_NOPAD;
 
 pub const RECORD_TXT: u16 = 16;

@@ -1,4 +1,3 @@
-
 use std::process::Command;
 
 fn run(program: &str, args: &[&str]) -> Option<String> {

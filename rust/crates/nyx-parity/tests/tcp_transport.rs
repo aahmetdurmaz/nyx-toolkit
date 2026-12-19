@@ -264,7 +264,11 @@ fn tcp_transport_carries_tasks_and_results() {
         if admin.text().contains("a1") && admin.text().contains("tcp") {
             break;
         }
-        assert!(Instant::now() < deadline, "provisioning never listed: {}", admin.text());
+        assert!(
+            Instant::now() < deadline,
+            "provisioning never listed: {}",
+            admin.text()
+        );
     }
 
     let mut agent = Proc::spawn({
@@ -396,8 +400,14 @@ fn tcp_only_disables_udp_listeners_and_advertises_no_udp_endpoints() {
     );
 
     let text = server.text();
-    assert!(!text.contains("dns listening on"), "dns listener started: {text}");
-    assert!(!text.contains("beacon listening on"), "beacon listener started: {text}");
+    assert!(
+        !text.contains("dns listening on"),
+        "dns listener started: {text}"
+    );
+    assert!(
+        !text.contains("beacon listening on"),
+        "beacon listener started: {text}"
+    );
 
     admin.send("config a1");
     std::thread::sleep(Duration::from_millis(500));
@@ -405,7 +415,9 @@ fn tcp_only_disables_udp_listeners_and_advertises_no_udp_endpoints() {
     std::thread::sleep(Duration::from_millis(500));
     let config = admin.text();
     assert!(
-        !config.contains("dnsServer") || config.contains("\"dnsServer\": null") || !config.contains("127.0.0.1:"),
+        !config.contains("dnsServer")
+            || config.contains("\"dnsServer\": null")
+            || !config.contains("127.0.0.1:"),
         "udp endpoints leaked into config: {config}"
     );
 
@@ -447,7 +459,6 @@ fn admin_channel_is_not_on_the_agent_port() {
     let (agent_port, admin_port) = (ports[0], ports[1]);
     assert_ne!(agent_port, admin_port);
 
-    // The agent port must not expose the admin websocket anymore.
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", agent_port)).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -479,7 +490,11 @@ fn admin_channel_is_not_on_the_agent_port() {
         if admin.text().contains("id") || admin.text().contains("agent") {
             break;
         }
-        assert!(Instant::now() < deadline, "admin channel on its own port failed: {}", admin.text());
+        assert!(
+            Instant::now() < deadline,
+            "admin channel on its own port failed: {}",
+            admin.text()
+        );
     }
     admin.kill();
     server.kill();

@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-# nyx-server için çok aşamalı imaj. Bağlam: repo kökü (rust/ dahil).
 FROM docker.io/library/rust:1-bookworm AS build
 WORKDIR /src/rust
 COPY rust/Cargo.toml rust/Cargo.lock ./

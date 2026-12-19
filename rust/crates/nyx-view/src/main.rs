@@ -1,16 +1,3 @@
-//! nyx remote desktop viewer.
-//!
-//! Connects to the nyx-server admin WebSocket (same ed25519 SSH-key auth as
-//! `nyx-admin` / `nyx-tui`), attaches to one agent's screen stream, decodes
-//! the H.264 Annex-B access units with an `ffmpeg` child process and shows
-//! them in an egui window. Mouse, keyboard and clipboard-paste input is sent
-//! back to the agent as `admin-screen-input` events, which the server relays
-//! to the agent as `input-event`; the agent injects them with `SendInput`.
-//!
-//! Without `--seconds` it opens the window. With `--seconds N` it runs the
-//! old headless mode: collects N seconds of H.264 to `--out` and prints
-//! measured fps / bitrate (useful for benchmarks and smoke tests).
-
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -31,51 +18,36 @@ use tokio_tungstenite::tungstenite::Message;
 #[derive(Parser, Debug)]
 #[command(about = "nyx remote desktop viewer (window + input) — headless with --seconds")]
 struct Args {
-    /// Admin WebSocket base, e.g. ws://127.0.0.1:31340
     #[arg(long, default_value = "ws://127.0.0.1:31340")]
     server: String,
-    /// Agent id to attach to.
     #[arg(long)]
     agent: String,
-    /// Ed25519 OpenSSH private key authorized on the server's admin_keys.
     #[arg(long)]
     identity: Option<PathBuf>,
-    /// Headless mode: collect this many seconds, report stats and exit.
     #[arg(long)]
     seconds: Option<u64>,
-    /// Headless mode: where to write the raw Annex-B H.264 byte stream.
     #[arg(long, default_value = "nyx-view-capture.h264")]
     out: PathBuf,
-    /// Which display of the agent to view (0-based index, default 0).
     #[arg(long, default_value_t = 0)]
     monitor: u64,
-    /// List the agent's displays and exit.
     #[arg(long)]
     list_monitors: bool,
-    /// Capture/encode backend on the agent: `x264` (default, ~58 fps, ~56%
-    /// CPU), `native` (DXGI duplication + hardware MFT, ~4% CPU, ~18 fps),
-    /// `amf`, `qsv` or `auto`.
     #[arg(long)]
     encoder: Option<String>,
-    /// Try GPU decoding first (d3d11va), falling back to software if it
-    /// fails to start. Off by default: on this ffmpeg build hardware decode
-    /// plus hwdownload measured slower than software decode.
     #[arg(long)]
     hwdec: bool,
-    /// Headless mode: send one mouse-move to normalized fraction x,y (0..1) to
-    /// exercise the input path end to end.
     #[arg(long, num_args = 2, value_names = ["X", "Y"])]
     probe_input: Option<Vec<f64>>,
-    /// Headless mode: type this text into the agent (after `--probe-input`).
     #[arg(long)]
     probe_text: Option<String>,
-    /// Headless mode: click at the normalized position (0..1) after moving.
     #[arg(long)]
     probe_click: bool,
 }
 
 fn default_identity() -> Option<PathBuf> {
-    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok()?;
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
     Some(PathBuf::from(home).join(".ssh").join("id_ed25519"))
 }
 
@@ -90,14 +62,17 @@ fn signing_key(path: &std::path::Path) -> Result<(ed25519_dalek::SigningKey, Str
         _ => return Err("only ed25519 SSH keys are supported".into()),
     };
     let key = ed25519_dalek::SigningKey::from_bytes(&seed);
-    let public = private.public_key().to_openssh().map_err(|e| e.to_string())?;
+    let public = private
+        .public_key()
+        .to_openssh()
+        .map_err(|e| e.to_string())?;
     Ok((key, public))
 }
 
-type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 type Sink = futures_util::stream::SplitSink<Socket, Message>;
 
-/// Shared with the UI thread: latest decoded RGBA frame + its size.
 struct SharedFrame {
     frame: Mutex<Option<(usize, usize, Vec<egui::Color32>)>>,
     dirty: AtomicBool,
@@ -119,7 +94,11 @@ impl SharedFrame {
 
 fn main() {
     let args = Args::parse();
-    let identity = args.identity.clone().or_else(default_identity).unwrap_or_else(|| PathBuf::from("id_ed25519"));
+    let identity = args
+        .identity
+        .clone()
+        .or_else(default_identity)
+        .unwrap_or_else(|| PathBuf::from("id_ed25519"));
     let (signing, public) = match signing_key(&identity) {
         Ok(pair) => pair,
         Err(error) => {
@@ -154,16 +133,15 @@ fn main() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Connection: auth + attach, shared by both modes.
-// ---------------------------------------------------------------------------
-
 async fn authenticate(
     server: &str,
     signing: &ed25519_dalek::SigningKey,
     public: &str,
 ) -> Result<(Sink, futures_util::stream::SplitStream<Socket>), String> {
-    let url = format!("{}/admin", server.trim_end_matches('/').replace("http", "ws"));
+    let url = format!(
+        "{}/admin",
+        server.trim_end_matches('/').replace("http", "ws")
+    );
     let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
         .await
         .map_err(|error| format!("connect: {error}"))?;
@@ -177,7 +155,9 @@ async fn authenticate(
         .ok_or("challenge missing nonce")?;
     let signature = STANDARD.encode(ed25519_dalek::Signer::sign(signing, &nonce).to_bytes());
     sink.send(Message::Text(
-        json!({ "type": "admin-auth", "public_key": public, "signature": signature }).to_string().into(),
+        json!({ "type": "admin-auth", "public_key": public, "signature": signature })
+            .to_string()
+            .into(),
     ))
     .await
     .map_err(|error| error.to_string())?;
@@ -213,22 +193,33 @@ async fn list_monitors(
     public: String,
 ) -> Result<(), String> {
     let (mut sink, mut stream) = authenticate(&args.server, &signing, &public).await?;
-    let mut monitors_req = json!({ "type": "admin-screen-monitors", "agent": args.agent, "request": 1 });
+    let mut monitors_req =
+        json!({ "type": "admin-screen-monitors", "agent": args.agent, "request": 1 });
     if let Some(encoder) = &args.encoder {
         monitors_req["encoder"] = json!(encoder);
     }
     sink.send(Message::Text(monitors_req.to_string().into()))
-    .await
-    .map_err(|error| error.to_string())?;
+        .await
+        .map_err(|error| error.to_string())?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let next = tokio::time::timeout_at(deadline, stream.next())
             .await
             .map_err(|_| "timed out waiting for monitor list".to_string())?;
-        let Some(Ok(Message::Text(text))) = next else { break };
-        let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+        let Some(Ok(Message::Text(text))) = next else {
+            break;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
+            continue;
+        };
         if value.get("type").and_then(Value::as_str) == Some("admin-screen-monitors-result") {
-            println!("{}", serde_json::to_string_pretty(&value.get("monitors").cloned().unwrap_or(Value::Null)).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &value.get("monitors").cloned().unwrap_or(Value::Null)
+                )
+                .unwrap_or_default()
+            );
             return Ok(());
         }
     }
@@ -250,23 +241,29 @@ where
     serde_json::from_str::<Value>(text.as_str()).map_err(|error| error.to_string())
 }
 
-// ---------------------------------------------------------------------------
-// Headless stats mode (old behaviour)
-// ---------------------------------------------------------------------------
-
 async fn headless(
     args: Args,
     signing: ed25519_dalek::SigningKey,
     public: String,
     seconds: u64,
 ) -> Result<(), String> {
-    let (mut sink, mut stream) = connect(&args.server, &signing, &public, &args.agent, args.monitor, args.encoder.as_deref()).await?;
+    let (mut sink, mut stream) = connect(
+        &args.server,
+        &signing,
+        &public,
+        &args.agent,
+        args.monitor,
+        args.encoder.as_deref(),
+    )
+    .await?;
     if let Some(xy) = &args.probe_input {
         let x = (xy.first().copied().unwrap_or(0.5).clamp(0.0, 1.0) * 65535.0) as u32;
         let y = (xy.get(1).copied().unwrap_or(0.5).clamp(0.0, 1.0) * 65535.0) as u32;
         let _ = sink
             .send(Message::Text(
-                json!({ "type": "admin-screen-input", "kind": "mouse-move", "x": x, "y": y }).to_string().into(),
+                json!({ "type": "admin-screen-input", "kind": "mouse-move", "x": x, "y": y })
+                    .to_string()
+                    .into(),
             ))
             .await;
         eprintln!("nyx-view: probe mouse-move -> {x},{y}");
@@ -286,7 +283,9 @@ async fn headless(
         if let Some(text) = &args.probe_text {
             let _ = sink
                 .send(Message::Text(
-                    json!({ "type": "admin-screen-input", "kind": "key", "text": text }).to_string().into(),
+                    json!({ "type": "admin-screen-input", "kind": "key", "text": text })
+                        .to_string()
+                        .into(),
                 ))
                 .await;
             eprintln!("nyx-view: probe text {text:?}");
@@ -320,7 +319,10 @@ async fn headless(
             Message::Binary(bytes) => {
                 if first_frame_at.is_none() {
                     first_frame_at = Some(Instant::now());
-                    eprintln!("nyx-view: first access unit after {:.2}s", start.elapsed().as_secs_f64());
+                    eprintln!(
+                        "nyx-view: first access unit after {:.2}s",
+                        start.elapsed().as_secs_f64()
+                    );
                 }
                 aus += 1;
                 bytes_total += bytes.len() as u64;
@@ -342,16 +344,24 @@ async fn headless(
     println!("access units:     {aus} ({key_frames} key)");
     println!("bytes received:   {bytes_total}");
     println!("measured fps:     {:.2}", aus as f64 / elapsed);
-    println!("measured bitrate: {:.1} kbps", (bytes_total as f64 * 8.0 / 1000.0) / elapsed);
+    println!(
+        "measured bitrate: {:.1} kbps",
+        (bytes_total as f64 * 8.0 / 1000.0) / elapsed
+    );
     if let Some(first) = first_frame_at {
-        println!("attach -> first frame: {:.2}s", first.duration_since(start).as_secs_f64());
+        println!(
+            "attach -> first frame: {:.2}s",
+            first.duration_since(start).as_secs_f64()
+        );
     } else {
         println!("no access units received (agent likely never started capturing)");
     }
     println!("raw H.264 written to: {}", args.out.display());
 
     let _ = sink
-        .send(Message::Text(json!({ "type": "admin-screen-detach" }).to_string().into()))
+        .send(Message::Text(
+            json!({ "type": "admin-screen-detach" }).to_string().into(),
+        ))
         .await;
     Ok(())
 }
@@ -361,7 +371,12 @@ fn contains_idr(data: &[u8]) -> bool {
     while i + 3 < data.len() {
         let (nal_at, step) = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
             (i + 3, 3)
-        } else if i + 4 < data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+        } else if i + 4 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
             (i + 4, 4)
         } else {
             i += 1;
@@ -375,10 +390,6 @@ fn contains_idr(data: &[u8]) -> bool {
     false
 }
 
-// ---------------------------------------------------------------------------
-// Windowed mode
-// ---------------------------------------------------------------------------
-
 fn windowed(args: Args, signing: ed25519_dalek::SigningKey, public: String) -> Result<(), String> {
     let shared = Arc::new(SharedFrame::new());
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Value>();
@@ -389,7 +400,6 @@ fn windowed(args: Args, signing: ed25519_dalek::SigningKey, public: String) -> R
     let encoder = args.encoder.clone();
     let (attached_tx, attached_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
-    // Network + decoder thread.
     {
         let shared = shared.clone();
         let closed = closed.clone();
@@ -400,7 +410,6 @@ fn windowed(args: Args, signing: ed25519_dalek::SigningKey, public: String) -> R
                 let _ = attached_tx.send(Ok(()));
                 shared.set_status(format!("connected: {agent}"));
 
-                // Decoder subprocess: Annex-B H.264 on stdin -> RGBA frames on stdout.
                 let mut decoder_args: Vec<&str> = vec![
                     "-hide_banner",
                     "-loglevel", "info",
@@ -432,7 +441,6 @@ fn windowed(args: Args, signing: ed25519_dalek::SigningKey, public: String) -> R
                 let mut dec_out = decoder.stdout.take().expect("decoder stdout");
                 let dec_err = decoder.stderr.take().expect("decoder stderr");
 
-                // Parse the stream dimensions out of ffmpeg's stderr banner.
                 let size_arc: Arc<Mutex<Option<(usize, usize)>>> = Arc::new(Mutex::new(None));
                 {
                     let size_arc = size_arc.clone();
@@ -447,7 +455,6 @@ fn windowed(args: Args, signing: ed25519_dalek::SigningKey, public: String) -> R
                         }
                     });
                 }
-                // Frame reader: raw RGBA frames to the shared slot.
                 {
                     let shared = shared.clone();
                     let size_arc = size_arc.clone();
@@ -460,11 +467,6 @@ fn windowed(args: Args, signing: ed25519_dalek::SigningKey, public: String) -> R
                             }
                             continue;
                         };
-                        // Allocate as Color32 up front (4-byte aligned) and
-                        // read ffmpeg's RGBA bytes straight into it: ffmpeg
-                        // emits alpha=255, which is exactly egui's
-                        // premultiplied Color32 layout, so no per-pixel
-                        // conversion is needed later.
                         let mut buf = vec![egui::Color32::TRANSPARENT; w * h];
                         if dec_out.read_exact(bytemuck::cast_slice_mut(&mut buf)).is_err() {
                             break;
@@ -477,7 +479,6 @@ fn windowed(args: Args, signing: ed25519_dalek::SigningKey, public: String) -> R
                     });
                 }
 
-                // Main loop: pump video -> decoder, pump input -> server.
                 let mut frames = 0u64;
                 let mut bytes_total = 0u64;
                 let started = Instant::now();
@@ -530,7 +531,6 @@ fn windowed(args: Args, signing: ed25519_dalek::SigningKey, public: String) -> R
         });
     }
 
-    // Wait for the first connection attempt so auth errors surface before the window opens.
     match attached_rx.recv_timeout(Duration::from_secs(15)) {
         Ok(Ok(())) => {}
         Ok(Err(error)) => return Err(error),
@@ -541,7 +541,6 @@ fn windowed(args: Args, signing: ed25519_dalek::SigningKey, public: String) -> R
 }
 
 fn parse_h264_size(line: &str) -> Option<(usize, usize)> {
-    // e.g. "  Stream #0:0: Video: h264 (High), yuv420p(tv, bt709), 1280x720, 30 fps, ..."
     let line = line.split("Video:").nth(1)?;
     for token in line.split(|c: char| c == ',' || c == ' ') {
         let token = token.trim();
@@ -555,10 +554,6 @@ fn parse_h264_size(line: &str) -> Option<(usize, usize)> {
     }
     None
 }
-
-// ---------------------------------------------------------------------------
-// egui app: shows frames, captures mouse/keyboard, sends `admin-screen-input`
-// ---------------------------------------------------------------------------
 
 struct ViewerApp {
     shared: Arc<SharedFrame>,
@@ -596,12 +591,8 @@ fn run_egui(
         middle_down: false,
         right_down: false,
     };
-    eframe::run_native(
-        "nyx-view",
-        options,
-        Box::new(move |_cc| Ok(Box::new(app))),
-    )
-    .map_err(|error| format!("window: {error}"))
+    eframe::run_native("nyx-view", options, Box::new(move |_cc| Ok(Box::new(app))))
+        .map_err(|error| format!("window: {error}"))
 }
 
 impl ViewerApp {
@@ -622,16 +613,12 @@ impl ViewerApp {
 impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // Repaint when a new frame is due; sleep when idle.
         if self.closed.load(Ordering::Relaxed) || !self.shared.dirty.load(Ordering::Relaxed) {
             ctx.request_repaint_after(Duration::from_millis(40));
         } else {
             ctx.request_repaint();
         }
 
-        // --- draw the latest frame ---
-        // Only touch the big buffer when a new frame arrived since the last
-        // repaint; cloning 38 MB per repaint was the viewer's main CPU cost.
         let fresh = if self.shared.dirty.swap(false, Ordering::Relaxed) {
             self.shared.frame.lock().unwrap().take()
         } else {
@@ -647,17 +634,23 @@ impl eframe::App for ViewerApp {
             match &mut self.texture {
                 Some(tex) => tex.set(image, egui::TextureOptions::NEAREST),
                 None => {
-                    self.texture = Some(ctx.load_texture("screen", image, egui::TextureOptions::NEAREST));
+                    self.texture =
+                        Some(ctx.load_texture("screen", image, egui::TextureOptions::NEAREST));
                 }
             }
         }
         let shown_size = self.frame_size;
 
         let area = ui.available_rect_before_wrap();
-        let scale = (area.width() / shown_size.x).min(area.height() / shown_size.y).max(0.01);
+        let scale = (area.width() / shown_size.x)
+            .min(area.height() / shown_size.y)
+            .max(0.01);
         let size = shown_size * scale;
         let rect = egui::Rect::from_min_size(
-            egui::pos2(area.center().x - size.x / 2.0, area.center().y - size.y / 2.0),
+            egui::pos2(
+                area.center().x - size.x / 2.0,
+                area.center().y - size.y / 2.0,
+            ),
             size,
         );
         self.rect = rect;
@@ -672,7 +665,6 @@ impl eframe::App for ViewerApp {
             );
         }
 
-        // Status overlay (top-left).
         let status = self.shared.status.lock().unwrap().clone();
         painter.text(
             area.left_top() + egui::vec2(8.0, 8.0),
@@ -682,12 +674,15 @@ impl eframe::App for ViewerApp {
             egui::Color32::from_rgb(0, 229, 255),
         );
 
-        // --- input: mouse ---
         let response = ui.interact(rect, egui::Id::new("screen"), egui::Sense::click_and_drag());
         let _ = response;
         let pointer = ui.input(|i| i.pointer.latest_pos());
         if let Some(pos) = pointer {
-            if self.last_pointer.map(|p| p.distance(pos) > 0.3).unwrap_or(true) {
+            if self
+                .last_pointer
+                .map(|p| p.distance(pos) > 0.3)
+                .unwrap_or(true)
+            {
                 self.last_pointer = Some(pos);
                 if let Some((x, y)) = self.norm(pos) {
                     self.send(json!({ "type": "admin-screen-input", "kind": "mouse-move", "x": x, "y": y }));
@@ -695,7 +690,11 @@ impl eframe::App for ViewerApp {
             }
         }
         let (left, middle, right) = ui.input(|i| {
-            (i.pointer.primary_down(), i.pointer.middle_down(), i.pointer.secondary_down())
+            (
+                i.pointer.primary_down(),
+                i.pointer.middle_down(),
+                i.pointer.secondary_down(),
+            )
         });
         let norm_now = pointer.and_then(|p| self.norm(p));
         let states = [self.left_down, self.middle_down, self.right_down];
@@ -715,20 +714,33 @@ impl eframe::App for ViewerApp {
         }
         let (scroll_y, scroll_x) = ui.input(|i| (i.smooth_scroll_delta.y, i.smooth_scroll_delta.x));
         if scroll_y.abs() > 0.1 || scroll_x.abs() > 0.1 {
-            let dy = if scroll_y > 0.1 { 120 } else if scroll_y < -0.1 { -120 } else { 0 };
-            let dx = if scroll_x > 0.1 { 120 } else if scroll_x < -0.1 { -120 } else { 0 };
-            self.send(json!({ "type": "admin-screen-input", "kind": "mouse-wheel", "dy": dy, "dx": dx }));
+            let dy = if scroll_y > 0.1 {
+                120
+            } else if scroll_y < -0.1 {
+                -120
+            } else {
+                0
+            };
+            let dx = if scroll_x > 0.1 {
+                120
+            } else if scroll_x < -0.1 {
+                -120
+            } else {
+                0
+            };
+            self.send(
+                json!({ "type": "admin-screen-input", "kind": "mouse-wheel", "dy": dy, "dx": dx }),
+            );
         }
 
-        // --- input: keyboard ---
-        // Only handle key/paste events when the pointer is over our window content
-        // (egui already only delivers events to the focused window).
         let events = ui.input(|i| i.events.clone());
         for event in events {
             match event {
                 egui::Event::Text(text) => {
                     if !text.is_empty() {
-                        self.send(json!({ "type": "admin-screen-input", "kind": "key", "text": text }));
+                        self.send(
+                            json!({ "type": "admin-screen-input", "kind": "key", "text": text }),
+                        );
                     }
                 }
                 egui::Event::Key { key, pressed, .. } => {
@@ -738,7 +750,9 @@ impl eframe::App for ViewerApp {
                 }
                 egui::Event::Paste(text) => {
                     if !text.is_empty() {
-                        self.send(json!({ "type": "admin-screen-input", "kind": "key", "text": text }));
+                        self.send(
+                            json!({ "type": "admin-screen-input", "kind": "key", "text": text }),
+                        );
                     }
                 }
                 _ => {}
@@ -747,9 +761,6 @@ impl eframe::App for ViewerApp {
     }
 }
 
-/// Map egui keys that are *not* printable text (special keys, modifiers,
-/// function keys) to Windows virtual-key codes. Printable characters are
-/// delivered through `Event::Text` instead so they aren't typed twice.
 fn egui_key_to_vk(key: egui::Key) -> Option<u16> {
     use egui::Key::*;
     Some(match key {
@@ -768,11 +779,18 @@ fn egui_key_to_vk(key: egui::Key) -> Option<u16> {
         ArrowUp => 0x26,
         ArrowRight => 0x27,
         ArrowDown => 0x28,
-        F1 => 0x70, F2 => 0x71, F3 => 0x72, F4 => 0x73,
-        F5 => 0x74, F6 => 0x75, F7 => 0x76, F8 => 0x77,
-        F9 => 0x78, F10 => 0x79, F11 => 0x7A, F12 => 0x7B,
+        F1 => 0x70,
+        F2 => 0x71,
+        F3 => 0x72,
+        F4 => 0x73,
+        F5 => 0x74,
+        F6 => 0x75,
+        F7 => 0x76,
+        F8 => 0x77,
+        F9 => 0x78,
+        F10 => 0x79,
+        F11 => 0x7A,
+        F12 => 0x7B,
         _ => return None,
     })
 }
-
-

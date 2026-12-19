@@ -1,4 +1,3 @@
-
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -159,7 +158,10 @@ fn start_node(dir: &Path, keys: &Path, node: &str, secret: &str, peers: &[String
         "--db",
         dir.join(node).join("nyx.db").to_str().expect("utf8"),
         "--log-file",
-        dir.join(node).join("nyx-server.log").to_str().expect("utf8"),
+        dir.join(node)
+            .join("nyx-server.log")
+            .to_str()
+            .expect("utf8"),
         "--dns-port",
         "0",
         "--gateway-port",

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Tek komutla build: ./build.sh [--test]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

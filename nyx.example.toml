@@ -1,135 +1,49 @@
-# nyx-server yapılandırması.  Kopyala:  cp nyx.example.toml nyx.toml
-# Komut satırı argümanları bu dosyayı ezer.
-
 [server]
-# Ajanların (ws/poll) bağlandığı adres. Admin kanalı burada DEĞİL, ayrı
-# dinleyicide (aşağıda admin_bind/admin_port).
 bind = "0.0.0.0"
 port = 8080
-# Admin kanalı (nyx-admin / operatör WS). Varsayılan loopback; dışarı açmayın.
-# Uzaktan erişim: ssh -L 8083:127.0.0.1:8083 kullanici@sunucu
 admin_bind = "127.0.0.1"
-# admin_port verilmezse port + 3
-# admin_port = 8083
-# Ham TCP agent dinleyicisi; verilmezse açılmaz. 0 = boş port.
-# tcp_port = 8084
-# UDP dinleyicilerini (DNS tüneli + beacon) kapat, her şey TCP üzerinden aksın
-# (Cloudflare Tunnel gibi yalnızca TCP taşıyan tüneller için).
-# tcp_only = false
-# Provisioning gateway.
 gateway_bind = "0.0.0.0"
-# gateway_port verilmezse port + 1
-# dns_port = 5353
 dns_bind = "0.0.0.0"
 db = "nyx.db"
 downloads_dir = "downloads"
 log_file = "nyx-server.log"
-# "New agent" icin staging'de sunulacak agent ikilisi (bos = staging kapali)
 agent_binary = "rust/target/release/nyx-agent.exe"
 token = "degistir-beni"
-# Yol, bu dosyanin bulundugu klasore gore cozulur.
 admin_keys = "authorized_keys"
-# Ilk acilista gecerli bir enrollment token hazir olsun isterseniz:
-# enroll_token = "..."
 
-# Kayıt / oturum tokenları. Session token'lar moka'da (RAM, TTL'li) tutulur,
-# her yazma/iptal redb'ye de yansır ve açılışta redb'den geri yüklenir.
-# session_db dosyası verilmezse db ile aynı klasöre yazılır.
-# session_db = "nyx-sessions.redb"
-# identity_db = "nyx-identities.redb"   # agent_id -> Noise statik public key (TTL yok)
-# noise_key = "nyx-server.key"          # sunucunun Noise statik anahtari (yoksa uretilir)
-# campaign = "default"                 # handshake prologue'una girer; agent ile ayni olmali
-# public_host = "10.0.0.5"             # "New agent" komutunda gorunecek adres (bos = otomatik)
-dns_suffix = "nyxt"                    # DNS tunel son eki; kampanya basina degistirin
-# Kanal yokken gonderilen kucuk UDP health ping. 0 = bos port secilir;
-# agent portu provisioning'den ogrenir (5355 Windows'ta LLMNR ile dolu).
+dns_suffix = "nyxt"
 beacon_port = 0
-# session_ttl_secs = 43200   # 12 saat; her check-in'de yenilenir
-# enroll_ttl_secs = 3600     # enrollment token ömrü
-# Provisioning kaydı olmayan (ilk kurulum) agent'lara verilecek varsayılan
-# taşıma. tcp_port aşağıda ayarlıysa tcp seçilir (NYX binary protokolüyle,
-# o zaten her taşımada varsayılan); tcp_port boşsa otomatik poll'a düşer.
 default_transport = "tcp"
 
 [poll]
-# Agent'ların poll periyodu (sn) ve periyot içindeki zaman dilimi sayısı.
-# Sunucu her cevapta nextMs döndürür; agent'lar bu dilimlere dağıtılır.
 interval_secs = 5
 sections = 5
-# Kuyruk boşalırken hızlı tur aralığı ve dağıtım jitter'ı (ms).
 drain_ms = 750
 jitter_ms = 250
-# Aynı agent'tan iki poll arası asgari boşluk (eski agent koruması).
 min_next_ms = 200
-# Saniyelik poll üst sınırı; aşılırsa cevaplar 4 kata kadar uzatılır.
 max_rps = 5000
-# Operatörün açtığı canlı WS oturumunun boşta ve mutlak ömrü (sn).
 attach_ttl_secs = 300
 attach_max_secs = 7200
 
 [transfer]
-# Playbook'lardaki `copy` görevi dosyayı buradan hedefe gönderir.
-# sftp: cihaz'ın (agentless/SSH) zaten açık olan bağlantısı üzerinden
-#       direkt gönderir — ek kurulum gerekmez, ama sadece cihazlar için
-#       çalışır (agent'larda SSH sunucusu yok).
 sftp = true
-# s3: SeaweedFS, MinIO, AWS S3 vb. herhangi bir S3-uyumlu bucket.
-# Server dosyayı buraya yükler, imzalı bir URL üretir, hedef de bunu
-# `curl`/`Invoke-WebRequest` ile indirir — agent'a yeni kod eklemez.
-# Agent hedeflere copy sadece bu yolla çalışır. İkisi de açık bırakılabilir;
-# bir cihaz için sftp varsa o öncelikli olur.
-# s3_endpoint = "http://seaweedfs.local:8333"
-# s3_bucket = "nyx-transfer"
-# s3_access_key = "..."
-# s3_secret_key = "..."
-# s3_region = "us-east-1"
-# s3_presign_ttl_secs = 300
-# s3_path_style = true
 
 [ui]
-# Operatör arayüzü AYRI bir dinleyicidir ve varsayılan olarak sadece
-# loopback'tedir; uzaktan erişim ssh tüneli ile yapılır:
-#   ssh -L 8082:127.0.0.1:8082 kullanici@sunucu
 bind = "127.0.0.1"
-# port verilmezse port + 2
-# port = 8082
-# Ek olarak izin verilen kaynaklar; boş = bind adresinin izin verdiği herkes.
-# Dış ağa açacaksanız burayı da doldurun.
 allow = []
 token = "degistir-beni-ui"
 
 [mail]
-# Mail tasimasi kullanacaksaniz; CLI'daki --mail-* bayraklarinin karsiligi.
-# smtp = "127.0.0.1:25"
-# read = "imap://127.0.0.1:143"     # veya pop://127.0.0.1:110
-# user = "..."
-# pass = "..."
-# address = "server@nyx.local"
-# agent_imap = "imap://127.0.0.1:143"
-# agent_pop = "pop://127.0.0.1:110"
 
 [firewall]
-# off      : ağ katmanında filtre yok
-# native   : sunucu her bağlantıda kaynak IP'yi kendisi denetler
-# iptables : açılışta kural yazılır, çıkışta geri alınır (Linux)
 mode = "off"
 
-# Yalnızca bu kaynaklar geçebilir (tek IP veya CIDR).
 allow = ["127.0.0.1", "10.0.0.0/8"]
 
-# allow içinde olmasa bile loopback açık kalsın (ssh tüneli için gerekli).
 allow_loopback = true
 
-# iptables modunda korunacak portlar; boş = tüm dinleyiciler.
 ports = []
 
-# iptables zincir adı.
 chain = "NYX_SERVER"
 
 [mesh]
-# Mesh: ayni anahtari paylasan birden fazla nyx-server birbirini gorur;
-# her node'un UI'inda tum filo listelenir ve uzak ajana komut gonderilebilir.
-# node = "istanbul-1"          # varsayilan: hostname
-# secret = "..."               # tum node'larda ayni; bos = mesh kapali
-# listen_port = 8090           # 0 = bos port
-# peers = ["10.0.0.2:8090", "10.0.0.3:8090"]

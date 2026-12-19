@@ -1,4 +1,3 @@
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,24 +12,16 @@ use tokio::sync::mpsc;
     about = "Poll load generator for fleet-scale checks"
 )]
 struct Args {
-    /// Server base URL, e.g. http://127.0.0.1:8080
     #[arg(long)]
     url: String,
-    /// Fleet-wide bearer token (`nyx-server --token`).
     #[arg(long)]
     token: String,
-    /// Number of simulated agents.
     #[arg(long, default_value_t = 2_000)]
     agents: usize,
-    /// How long to run.
     #[arg(long, default_value_t = 15)]
     seconds: u64,
-    /// `on` sends the hello body on the first poll and follows nextMs;
-    /// `off` mimics an older agent: bodyless GETs that ignore nextMs.
     #[arg(long, default_value = "on")]
     hello: String,
-    /// Seconds ignored when judging the spread (first-contact registration
-    /// and the staggered start make the opening seconds noisy).
     #[arg(long, default_value_t = 10)]
     warmup: u64,
 }

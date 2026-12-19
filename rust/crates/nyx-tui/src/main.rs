@@ -1,8 +1,3 @@
-//! nyx-tui — interactive terminal console for a nyx server.
-//!
-//! Speaks the same `/admin` WebSocket protocol as `nyx-admin` (ed25519
-//! challenge/response auth over SSH keys), so the server needs no changes.
-
 mod app;
 mod ui;
 
@@ -14,7 +9,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use clap::Parser;
 use crossterm::event::{self, Event as CEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use crossterm::{cursor, execute};
 use ed25519_dalek::Signer;
 use futures_util::{SinkExt, StreamExt};
@@ -31,19 +28,18 @@ use app::{AgentRow, App, InputMode, MonitorRow, Screen};
 #[derive(Parser, Debug)]
 #[command(about = "nyx interactive terminal console")]
 struct Args {
-    /// Server admin WebSocket base, e.g. ws://127.0.0.1:8080
     #[arg(long, default_value = "ws://127.0.0.1:8080")]
     server: String,
-    /// OpenSSH private key (default: ~/.ssh/id_ed25519)
     #[arg(long)]
     identity: Option<PathBuf>,
-    /// Print the agent list once as JSON and exit (headless mode).
     #[arg(long)]
     once: bool,
 }
 
 fn default_identity() -> Option<PathBuf> {
-    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok()?;
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
     Some(PathBuf::from(home).join(".ssh").join("id_ed25519"))
 }
 
@@ -58,7 +54,10 @@ fn signing_key(path: &std::path::Path) -> Result<(ed25519_dalek::SigningKey, Str
         _ => return Err("only ed25519 keys are supported".into()),
     };
     let key = ed25519_dalek::SigningKey::from_bytes(&seed);
-    let public = private.public_key().to_openssh().map_err(|e| e.to_string())?;
+    let public = private
+        .public_key()
+        .to_openssh()
+        .map_err(|e| e.to_string())?;
     Ok((key, public))
 }
 
@@ -66,8 +65,14 @@ async fn connect_and_auth(
     server: &str,
     signing: &ed25519_dalek::SigningKey,
     public: &str,
-) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, String> {
-    let url = format!("{}/admin", server.trim_end_matches('/').replace("http", "ws"));
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    String,
+> {
+    let url = format!(
+        "{}/admin",
+        server.trim_end_matches('/').replace("http", "ws")
+    );
     let (mut socket, _) = tokio_tungstenite::connect_async(url.as_str())
         .await
         .map_err(|e| format!("connect: {e}"))?;
@@ -88,7 +93,9 @@ async fn connect_and_auth(
     let signature = STANDARD.encode(signing.sign(&nonce).to_bytes());
     socket
         .send(Message::Text(
-            json!({ "type": "admin-auth", "public_key": public, "signature": signature }).to_string().into(),
+            json!({ "type": "admin-auth", "public_key": public, "signature": signature })
+                .to_string()
+                .into(),
         ))
         .await
         .map_err(|e| e.to_string())?;
@@ -110,15 +117,37 @@ async fn connect_and_auth(
 #[derive(Debug)]
 enum Incoming {
     Agents(Vec<AgentRow>),
-    RunResult { task: u64, agent: String },
-    TaskResult { task: u64, state: String, exit_code: Option<i64>, output: String },
-    BatchResult { batch: Option<u64>, agents: u64 },
-    AttachResult { agent: String, ok: bool, mode: String, error: String },
+    RunResult {
+        task: u64,
+        agent: String,
+    },
+    TaskResult {
+        task: u64,
+        state: String,
+        exit_code: Option<i64>,
+        output: String,
+    },
+    BatchResult {
+        batch: Option<u64>,
+        agents: u64,
+    },
+    AttachResult {
+        agent: String,
+        ok: bool,
+        mode: String,
+        error: String,
+    },
     PtyOut(Vec<u8>),
     PtyClosed(String),
-    Logs { agent: String, lines: Vec<String> },
+    Logs {
+        agent: String,
+        lines: Vec<String>,
+    },
     Playbook(String),
-    Monitors { agent: String, monitors: Vec<MonitorRow> },
+    Monitors {
+        agent: String,
+        monitors: Vec<MonitorRow>,
+    },
     Action(String),
     Error(String),
     Closed,
@@ -153,7 +182,11 @@ fn spawn_input(tx: mpsc::UnboundedSender<Input>) {
 }
 
 async fn run_once(args: &Args) -> i32 {
-    let identity = args.identity.clone().or_else(default_identity).unwrap_or_else(|| PathBuf::from("id_ed25519"));
+    let identity = args
+        .identity
+        .clone()
+        .or_else(default_identity)
+        .unwrap_or_else(|| PathBuf::from("id_ed25519"));
     let (signing, public) = match signing_key(&identity) {
         Ok(pair) => pair,
         Err(error) => {
@@ -168,12 +201,24 @@ async fn run_once(args: &Args) -> i32 {
             return 1;
         }
     };
-    let _ = socket.send(Message::Text(json!({ "type": "admin-list", "request": 1 }).to_string().into())).await;
+    let _ = socket
+        .send(Message::Text(
+            json!({ "type": "admin-list", "request": 1 })
+                .to_string()
+                .into(),
+        ))
+        .await;
     while let Some(Ok(Message::Text(text))) = socket.next().await {
         if let Ok(value) = serde_json::from_str::<Value>(text.as_str()) {
             if value.get("type").and_then(Value::as_str) == Some("admin-list-result") {
-                let agents = value.get("agents").cloned().unwrap_or(Value::Array(Vec::new()));
-                println!("{}", serde_json::to_string(&agents).unwrap_or_else(|_| "[]".into()));
+                let agents = value
+                    .get("agents")
+                    .cloned()
+                    .unwrap_or(Value::Array(Vec::new()));
+                println!(
+                    "{}",
+                    serde_json::to_string(&agents).unwrap_or_else(|_| "[]".into())
+                );
                 return 0;
             }
         }
@@ -203,8 +248,6 @@ struct ListResult {
 }
 
 fn parse_incoming(text: &str) -> Option<Incoming> {
-    // The agent list can be ~1 MB with 10k agents and arrives repeatedly;
-    // deserialize it in one pass instead of building a Value tree first.
     if text.starts_with("{\"type\":\"admin-list-result\"") {
         if let Ok(list) = serde_json::from_str::<ListResult>(text) {
             return Some(Incoming::Agents(list.agents));
@@ -214,30 +257,57 @@ fn parse_incoming(text: &str) -> Option<Incoming> {
     let msg = match value.get("type").and_then(Value::as_str)? {
         "admin-list-result" => {
             let agents: Vec<AgentRow> = serde_json::from_value(
-                value.get("agents").cloned().unwrap_or(Value::Array(Vec::new())),
+                value
+                    .get("agents")
+                    .cloned()
+                    .unwrap_or(Value::Array(Vec::new())),
             )
             .unwrap_or_default();
             Incoming::Agents(agents)
         }
         "admin-run-result" => Incoming::RunResult {
             task: value.get("task").and_then(Value::as_u64).unwrap_or(0),
-            agent: value.get("agent").and_then(Value::as_str).unwrap_or("").to_string(),
+            agent: value
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         },
         "admin-task-result" => Incoming::TaskResult {
             task: value.get("task").and_then(Value::as_u64).unwrap_or(0),
-            state: value.get("state").and_then(Value::as_str).unwrap_or("").to_string(),
+            state: value
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             exit_code: value.get("exitCode").and_then(Value::as_i64),
-            output: value.get("output").and_then(Value::as_str).unwrap_or("").to_string(),
+            output: value
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         },
         "admin-batch-result" => Incoming::BatchResult {
             batch: value.get("batch").and_then(Value::as_u64),
             agents: value.get("agents").and_then(Value::as_u64).unwrap_or(0),
         },
         "admin-attach-result" => Incoming::AttachResult {
-            agent: value.get("agent").and_then(Value::as_str).unwrap_or("").to_string(),
+            agent: value
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             ok: value.get("ok").and_then(Value::as_bool).unwrap_or(false),
-            mode: value.get("mode").and_then(Value::as_str).unwrap_or("pty").to_string(),
-            error: value.get("error").and_then(Value::as_str).unwrap_or("").to_string(),
+            mode: value
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("pty")
+                .to_string(),
+            error: value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         },
         "admin-pty-out" => {
             let bytes = value
@@ -248,10 +318,18 @@ fn parse_incoming(text: &str) -> Option<Incoming> {
             Incoming::PtyOut(bytes)
         }
         "admin-pty-closed" => Incoming::PtyClosed(
-            value.get("agent").and_then(Value::as_str).unwrap_or("").to_string(),
+            value
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         ),
         "admin-agent-logs-result" => Incoming::Logs {
-            agent: value.get("agent").and_then(Value::as_str).unwrap_or("").to_string(),
+            agent: value
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             lines: value
                 .get("lines")
                 .and_then(Value::as_array)
@@ -271,23 +349,36 @@ fn parse_incoming(text: &str) -> Option<Incoming> {
         },
         "admin-screen-monitors-result" => {
             let monitors: Vec<MonitorRow> = serde_json::from_value(
-                value.get("monitors").cloned().unwrap_or(Value::Array(Vec::new())),
+                value
+                    .get("monitors")
+                    .cloned()
+                    .unwrap_or(Value::Array(Vec::new())),
             )
             .unwrap_or_default();
             Incoming::Monitors {
-                agent: value.get("agent").and_then(Value::as_str).unwrap_or("").to_string(),
+                agent: value
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 monitors,
             }
         }
         "admin-uninstall-result" => Incoming::Action(format!(
             "uninstalled {} (removed={})",
             value.get("agent").and_then(Value::as_str).unwrap_or("?"),
-            value.get("removed").and_then(Value::as_bool).unwrap_or(false)
+            value
+                .get("removed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
         )),
         "admin-revoke-result" => Incoming::Action(format!(
             "revoked {} (revoked={})",
             value.get("agent").and_then(Value::as_str).unwrap_or("?"),
-            value.get("revoked").and_then(Value::as_bool).unwrap_or(false)
+            value
+                .get("revoked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
         )),
         "admin-reset-result" => Incoming::Action(format!(
             "reset {} ok={}",
@@ -323,7 +414,11 @@ fn parse_incoming(text: &str) -> Option<Incoming> {
 }
 
 async fn run_tui(args: Args) -> Result<(), String> {
-    let identity = args.identity.clone().or_else(default_identity).unwrap_or_else(|| PathBuf::from("id_ed25519"));
+    let identity = args
+        .identity
+        .clone()
+        .or_else(default_identity)
+        .unwrap_or_else(|| PathBuf::from("id_ed25519"));
     let (signing, public) = signing_key(&identity)?;
     let socket = connect_and_auth(&args.server, &signing, &public).await?;
     let (mut sink, mut stream) = socket.split();
@@ -359,8 +454,11 @@ async fn run_tui(args: Args) -> Result<(), String> {
     app.splash_at = Some(std::time::Instant::now());
     let mut request_id: u64 = 1;
     app.status = "loading agents…".into();
-    // ask for the agent list right away; afterwards the server pushes changes
-    let _ = send(&mut sink, &json!({ "type": "admin-list", "request": request_id })).await;
+    let _ = send(
+        &mut sink,
+        &json!({ "type": "admin-list", "request": request_id }),
+    )
+    .await;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
 
     let result = async {
@@ -371,7 +469,6 @@ async fn run_tui(args: Args) -> Result<(), String> {
             }
             tokio::select! {
                 _ = tick.tick() => {
-                    // dismiss the splash after a short beat (or the user presses a key)
                     if app.show_splash {
                         if let Some(at) = app.splash_at {
                             if at.elapsed() >= std::time::Duration::from_millis(1600) {
@@ -379,7 +476,6 @@ async fn run_tui(args: Args) -> Result<(), String> {
                             }
                         }
                     }
-                    // poll pending tasks
                     for &(task, _, _) in app.pending.clone().iter() {
                         request_id += 1;
                         let frame = json!({ "type": "admin-task", "task": task, "request": request_id });
@@ -416,17 +512,23 @@ async fn run_tui(args: Args) -> Result<(), String> {
 
 async fn send(
     sink: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
         Message,
     >,
     frame: &Value,
 ) -> Result<(), ()> {
-    sink.send(Message::Text(frame.to_string().into())).await.map_err(|_| ())
+    sink.send(Message::Text(frame.to_string().into()))
+        .await
+        .map_err(|_| ())
 }
 
 async fn refresh_typed(
     sink: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
         Message,
     >,
     request_id: &mut u64,
@@ -434,7 +536,11 @@ async fn refresh_typed(
 ) -> Result<(), ()> {
     *request_id += 1;
     app.status = "refreshing…".into();
-    send(sink, &json!({ "type": "admin-list", "request": *request_id })).await
+    send(
+        sink,
+        &json!({ "type": "admin-list", "request": *request_id }),
+    )
+    .await
 }
 
 fn handle_incoming(app: &mut App, msg: Incoming) {
@@ -454,7 +560,12 @@ fn handle_incoming(app: &mut App, msg: Incoming) {
                 .unwrap_or_default();
             app.pending.push((task, agent, cmd));
         }
-        Incoming::TaskResult { task, state, exit_code, output } => {
+        Incoming::TaskResult {
+            task,
+            state,
+            exit_code,
+            output,
+        } => {
             if let Some(pos) = app.pending.iter().position(|(t, _, _)| *t == task) {
                 let (_, agent, cmd) = app.pending[pos].clone();
                 let terminal = matches!(state.as_str(), "done" | "error" | "timeout" | "unknown");
@@ -464,10 +575,19 @@ fn handle_incoming(app: &mut App, msg: Incoming) {
                 }
             }
         }
-        Incoming::AttachResult { agent, ok, mode, error } => {
+        Incoming::AttachResult {
+            agent,
+            ok,
+            mode,
+            error,
+        } => {
             app.attach_pending = None;
             if ok {
-                app.screen = Screen::Attach { agent: agent.clone(), mode: mode.clone(), text: String::new() };
+                app.screen = Screen::Attach {
+                    agent: agent.clone(),
+                    mode: mode.clone(),
+                    text: String::new(),
+                };
                 app.status = format!("attached to {agent} ({mode})");
             } else {
                 app.status = format!("attach to {agent} failed: {error}");
@@ -488,11 +608,17 @@ fn handle_incoming(app: &mut App, msg: Incoming) {
         }
         Incoming::Monitors { agent, monitors } => {
             let agent = if agent.is_empty() {
-                app.current_agent().map(|a| a.id.clone()).unwrap_or_default()
+                app.current_agent()
+                    .map(|a| a.id.clone())
+                    .unwrap_or_default()
             } else {
                 agent
             };
-            app.screen = Screen::Monitors { agent, monitors, encoder: String::new() };
+            app.screen = Screen::Monitors {
+                agent,
+                monitors,
+                encoder: String::new(),
+            };
         }
         Incoming::Action(text) => {
             app.status = text;
@@ -517,7 +643,9 @@ async fn handle_key(
     app: &mut App,
     key: KeyEvent,
     sink: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
         Message,
     >,
     request_id: &mut u64,
@@ -526,18 +654,19 @@ async fn handle_key(
         app.show_splash = false;
         return Ok(());
     }
-    // Modal screens (logs/playbook) close on any key; attach forwards keys.
     match &app.screen {
         Screen::Logs { .. } | Screen::Playbook { .. } => {
             app.screen = Screen::Main;
             return Ok(());
         }
-        Screen::Monitors { agent, monitors, encoder } => {
+        Screen::Monitors {
+            agent,
+            monitors,
+            encoder,
+        } => {
             let agent = agent.clone();
             let monitors = monitors.clone();
             let current_encoder = encoder.clone();
-            // `e` cycles the capture encoder: x264 (ffmpeg, ~58 fps, ~56% CPU)
-            // vs native (DXGI + hardware MFT, ~4% CPU, ~18 fps).
             if key.code == KeyCode::Char('e') {
                 let next = match current_encoder.as_str() {
                     "native" => "x264",
@@ -549,14 +678,19 @@ async fn handle_key(
                     &json!({ "type": "admin-screen-monitors", "agent": agent, "request": *request_id, "encoder": next }),
                 )
                 .await;
-                app.screen = Screen::Monitors { agent, monitors: Vec::new(), encoder: next.to_string() };
+                app.screen = Screen::Monitors {
+                    agent,
+                    monitors: Vec::new(),
+                    encoder: next.to_string(),
+                };
                 app.status = format!("encoder: {next}");
                 return Ok(());
             }
-            // which monitor indices to open: one digit, or `a` for all
             let selected: Vec<u64> = match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => Vec::new(),
-                KeyCode::Char('a') | KeyCode::Char('A') => monitors.iter().map(|m| m.index).collect(),
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    monitors.iter().map(|m| m.index).collect()
+                }
                 KeyCode::Char(ch) if ch.is_ascii_digit() && ch != '0' => {
                     let idx = ch as usize - '1' as usize;
                     monitors.get(idx).map(|m| vec![m.index]).unwrap_or_default()
@@ -569,20 +703,36 @@ async fn handle_key(
             app.screen = Screen::Main;
             if !selected.is_empty() {
                 let server = app_server().await;
-                let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
-                let name = if cfg!(windows) { "nyx-view.exe" } else { "nyx-view" };
-                // Prefer the release build (the debug one is ~8x slower for
-                // egui rendering); fall back to sibling, then PATH.
+                let exe_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+                let name = if cfg!(windows) {
+                    "nyx-view.exe"
+                } else {
+                    "nyx-view"
+                };
                 let view = exe_dir
                     .as_ref()
                     .and_then(|d| d.parent().map(|t| t.join("release").join(name)))
                     .filter(|p| p.exists())
-                    .or_else(|| exe_dir.as_ref().map(|d| d.join(name)).filter(|p| p.exists()))
+                    .or_else(|| {
+                        exe_dir
+                            .as_ref()
+                            .map(|d| d.join(name))
+                            .filter(|p| p.exists())
+                    })
                     .unwrap_or_else(|| std::path::PathBuf::from(name));
                 let mut opened = 0;
                 for monitor in &selected {
                     let mut cmd = std::process::Command::new(&view);
-                    cmd.args(["--server", &server, "--agent", &agent, "--monitor", &monitor.to_string()]);
+                    cmd.args([
+                        "--server",
+                        &server,
+                        "--agent",
+                        &agent,
+                        "--monitor",
+                        &monitor.to_string(),
+                    ]);
                     if !current_encoder.is_empty() {
                         cmd.args(["--encoder", &current_encoder]);
                     }
@@ -600,9 +750,11 @@ async fn handle_key(
         }
         Screen::Attach { agent, .. } => {
             let agent = agent.clone();
-            // Ctrl+] (0x1d) or Ctrl+C detaches
             if key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(key.code, KeyCode::Char(']') | KeyCode::Char('c') | KeyCode::Char('5'))
+                && matches!(
+                    key.code,
+                    KeyCode::Char(']') | KeyCode::Char('c') | KeyCode::Char('5')
+                )
             {
                 let _ = send(sink, &json!({ "type": "admin-detach" })).await;
                 app.screen = Screen::Main;
@@ -702,11 +854,13 @@ async fn handle_key(
                     &json!({ "type": "admin-agent-logs", "agent": agent, "request": *request_id }),
                 )
                 .await;
-                app.screen = Screen::Logs { agent, lines: vec!["loading…".into()] };
+                app.screen = Screen::Logs {
+                    agent,
+                    lines: vec!["loading…".into()],
+                };
             }
         }
         KeyCode::Char('p') => {
-            // minimal inline playbook: run `uptime` on targets
             let targets = app.target_ids();
             if targets.is_empty() {
                 app.status = "no agent selected for playbook".into();
@@ -722,7 +876,9 @@ async fn handle_key(
                     &json!({ "type": "admin-playbook-run", "yaml": yaml, "request": *request_id }),
                 )
                 .await;
-                app.screen = Screen::Playbook { text: "running…".into() };
+                app.screen = Screen::Playbook {
+                    text: "running…".into(),
+                };
             }
         }
         KeyCode::Char('s') => {
@@ -735,7 +891,11 @@ async fn handle_key(
                     req["encoder"] = json!(encoder);
                 }
                 let _ = send(sink, &req).await;
-                app.screen = Screen::Monitors { agent, monitors: Vec::new(), encoder };
+                app.screen = Screen::Monitors {
+                    agent,
+                    monitors: Vec::new(),
+                    encoder,
+                };
                 app.status = "asking agent for displays…".into();
             }
         }
@@ -780,12 +940,16 @@ async fn send_confirmed(
     app: &mut App,
     action: &str,
     sink: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
         Message,
     >,
     request_id: &mut u64,
 ) {
-    let Some(agent) = app.current_agent().map(|a| a.id.clone()) else { return };
+    let Some(agent) = app.current_agent().map(|a| a.id.clone()) else {
+        return;
+    };
     let kind = if action.starts_with("uninstall") {
         "admin-uninstall"
     } else if action.starts_with("revoke") {
@@ -814,7 +978,9 @@ async fn handle_prompt_key(
     app: &mut App,
     key: KeyEvent,
     sink: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
         Message,
     >,
     request_id: &mut u64,
@@ -827,7 +993,11 @@ async fn handle_prompt_key(
         match app.mode.clone() {
             InputMode::Search(_) => app.submit_search(),
             InputMode::TagFilter(text) => {
-                app.tag_filter = if text.trim().is_empty() { None } else { Some(text.trim().to_string()) };
+                app.tag_filter = if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(text.trim().to_string())
+                };
                 app.mode = InputMode::Normal;
                 app.recompute_visible();
             }
@@ -841,7 +1011,9 @@ async fn handle_prompt_key(
                             "cmd": cmd,
                             "request": *request_id,
                         });
-                        send(sink, &frame).await.map_err(|_| "connection lost".to_string())?;
+                        send(sink, &frame)
+                            .await
+                            .map_err(|_| "connection lost".to_string())?;
                         app.record_output(agent.clone(), cmd.clone(), String::new(), None, false);
                     }
                     app.status = format!("sent `{cmd}`");
@@ -853,16 +1025,13 @@ async fn handle_prompt_key(
     }
     let backspace = key.code == KeyCode::Backspace;
     match &mut app.mode {
-        InputMode::Search(text)
-        | InputMode::Command(text)
-        | InputMode::TagFilter(text) => {
+        InputMode::Search(text) | InputMode::Command(text) | InputMode::TagFilter(text) => {
             if backspace {
                 text.pop();
             } else if let KeyCode::Char(ch) = key.code {
                 text.push(ch);
             }
             if let InputMode::Search(text) = &app.mode {
-                // live preview: filter as the user types
                 let live = text.clone();
                 let mode = app.mode.clone();
                 app.mode = InputMode::Normal;

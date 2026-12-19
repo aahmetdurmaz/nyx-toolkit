@@ -1,27 +1,9 @@
-//! `copy` playbook tasks need a way to push a file onto a target. Two
-//! backends, either or both configurable at once (`[transfer]` in
-//! `nyx.toml`):
-//!
-//! - `sftp`: straight over the SSH connection a device already has. No
-//!   extra config, but only devices have that connection — agents don't
-//!   run an SSH server.
-//! - `s3`: any S3-compatible bucket (SeaweedFS, MinIO, AWS S3, ...). The
-//!   server uploads the file once and hands back a presigned GET URL; the
-//!   target then just runs `curl`/`Invoke-WebRequest` against it over the
-//!   command channel it already has. This is the only backend that reaches
-//!   agents, and it needs no new code or SDK on the agent side.
-//!
-//! `playbook.rs` picks between them per host: a device prefers `sftp` when
-//! both are on, everything else needs `s3`.
-
 use std::time::Duration;
 
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 
 use crate::config::S3Config;
 
-/// Upload `data` to the bucket under a fresh, unguessable key and return a
-/// presigned URL the target can `GET` it from within the config's TTL.
 pub async fn stage(config: &S3Config, data: Vec<u8>) -> Result<String, String> {
     let bucket = build_bucket(config)?;
     let credentials = Credentials::new(&config.access_key, &config.secret_key);
@@ -42,7 +24,9 @@ pub async fn stage(config: &S3Config, data: Vec<u8>) -> Result<String, String> {
     }
 
     let get = bucket.get_object(Some(&credentials), &key);
-    Ok(get.sign(Duration::from_secs(config.presign_ttl_secs)).to_string())
+    Ok(get
+        .sign(Duration::from_secs(config.presign_ttl_secs))
+        .to_string())
 }
 
 fn build_bucket(config: &S3Config) -> Result<Bucket, String> {
@@ -55,12 +39,15 @@ fn build_bucket(config: &S3Config) -> Result<Bucket, String> {
     } else {
         UrlStyle::VirtualHost
     };
-    Bucket::new(endpoint, style, config.bucket.clone(), config.region.clone())
-        .map_err(|error| format!("transfer.s3_bucket: {error}"))
+    Bucket::new(
+        endpoint,
+        style,
+        config.bucket.clone(),
+        config.region.clone(),
+    )
+    .map_err(|error| format!("transfer.s3_bucket: {error}"))
 }
 
-/// Good enough uniqueness for an object key: time plus a few random bytes,
-/// hex-encoded. Not a real UUID — no need to pull in that crate for this.
 fn uuid_like() -> String {
     use rand_core::{OsRng, RngCore};
     let mut bytes = [0u8; 16];

@@ -1,14 +1,3 @@
-//! Linux screen-control input injection.
-//!
-//! Backend is picked once, at first use, from the environment:
-//! - **Wayland** (wlroots compositors: labwc, sway, wayfire, ...) when
-//!   `WAYLAND_DISPLAY` is set: `zwlr_virtual_pointer_v1` for mouse,
-//!   `zwp_virtual_keyboard_v1` for keys (keymap from xkbcommon, keys via
-//!   evdev codes, text via xkbcommon keysym lookup).
-//! - **X11** when `DISPLAY` is set: XTEST through `x11rb`.
-//!
-//! Coordinates are normalized 0..=65535, same as the Windows SendInput path.
-
 #[cfg(target_os = "linux")]
 mod imp {
     use std::os::fd::AsFd;
@@ -24,8 +13,6 @@ mod imp {
     use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
     use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
-    // Generated virtual-keyboard protocol (zwp_virtual_keyboard_unstable_v1,
-    // what wlroots compositors like labwc advertise).
     mod vk {
         #![allow(dead_code, non_camel_case_types, unused_unsafe, unused_variables)]
         #![allow(non_upper_case_globals, non_snake_case, unused_imports, missing_docs)]
@@ -35,22 +22,25 @@ mod imp {
 
             pub mod __interfaces {
                 use wayland_client::protocol::__interfaces::*;
-                wayland_scanner::generate_interfaces!("protocols/wlr-virtual-keyboard-unstable-v1.xml");
+                wayland_scanner::generate_interfaces!(
+                    "protocols/wlr-virtual-keyboard-unstable-v1.xml"
+                );
             }
             use self::__interfaces::*;
-            wayland_scanner::generate_client_code!("protocols/wlr-virtual-keyboard-unstable-v1.xml");
+            wayland_scanner::generate_client_code!(
+                "protocols/wlr-virtual-keyboard-unstable-v1.xml"
+            );
         }
     }
     use vk::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
     use vk::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 
-    /// Wayland event timestamps are in milliseconds of an arbitrary epoch
-    /// (compositors use CLOCK_MONOTONIC via `wl_display` timings); passing
-    /// wall-clock millis gets events dropped by some compositors. Use
-    /// CLOCK_MONOTONIC to match what wlroots/labwc expect.
     fn now_ms() -> u32 {
         unsafe {
-            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
             (ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32
         }
@@ -64,9 +54,6 @@ mod imp {
         seat: Option<WlSeat>,
         outputs: Vec<WlOutput>,
         extent: (u32, u32),
-        /// Last known cursor position in output pixels (we track it ourselves
-        /// because `zwlr_virtual_pointer_v1` only moves relatively in practice;
-        /// wlroots' absolute motion does not land where it should on labwc).
         pos: Option<(f64, f64)>,
     }
 
@@ -78,7 +65,8 @@ mod imp {
             _: &(),
             _: &Connection,
             _: &QueueHandle<Self>,
-        ) {}
+        ) {
+        }
     }
     impl Dispatch<ZwlrVirtualPointerV1, ()> for State {
         fn event(
@@ -88,7 +76,8 @@ mod imp {
             _: &(),
             _: &Connection,
             _: &QueueHandle<Self>,
-        ) {}
+        ) {
+        }
     }
     impl Dispatch<ZwpVirtualKeyboardManagerV1, ()> for State {
         fn event(
@@ -98,7 +87,8 @@ mod imp {
             _: &(),
             _: &Connection,
             _: &QueueHandle<Self>,
-        ) {}
+        ) {
+        }
     }
     impl Dispatch<ZwpVirtualKeyboardV1, ()> for State {
         fn event(
@@ -108,7 +98,8 @@ mod imp {
             _: &(),
             _: &Connection,
             _: &QueueHandle<Self>,
-        ) {}
+        ) {
+        }
     }
     impl Dispatch<WlSeat, ()> for State {
         fn event(
@@ -118,7 +109,8 @@ mod imp {
             _: &(),
             _: &Connection,
             _: &QueueHandle<Self>,
-        ) {}
+        ) {
+        }
     }
     impl Dispatch<wayland_client::protocol::wl_registry::WlRegistry, GlobalListContents> for State {
         fn event(
@@ -128,7 +120,8 @@ mod imp {
             _: &GlobalListContents,
             _: &Connection,
             _: &QueueHandle<Self>,
-        ) {}
+        ) {
+        }
     }
     impl Dispatch<WlSurface, ()> for State {
         fn event(
@@ -138,7 +131,8 @@ mod imp {
             _: &(),
             _: &Connection,
             _: &QueueHandle<Self>,
-        ) {}
+        ) {
+        }
     }
     impl Dispatch<WlKeyboard, ()> for State {
         fn event(
@@ -148,7 +142,8 @@ mod imp {
             _: &(),
             _: &Connection,
             _: &QueueHandle<Self>,
-        ) {}
+        ) {
+        }
     }
     impl Dispatch<WlOutput, ()> for State {
         fn event(
@@ -166,8 +161,6 @@ mod imp {
                 ..
             } = event
             {
-                // compositors may report the mode before/after scale; keep the
-                // largest mode we see (the logical output extent).
                 let w = width.max(0) as u32;
                 let h = height.max(0) as u32;
                 if (w as u64 * h as u64) > (state.extent.0 as u64 * state.extent.1 as u64) {
@@ -177,9 +170,6 @@ mod imp {
         }
     }
 
-    // xkbcommon's State/Keymap hold raw pointers and are !Send; the whole
-    // Injector is guarded by a Mutex and only touched from one thread at a
-    // time, so Send is sound here.
     unsafe impl Send for Wayland {}
 
     struct Wayland {
@@ -200,12 +190,20 @@ mod imp {
                 .clone_list()
                 .into_iter()
                 .filter(|g| g.interface == "wl_output")
-                .filter_map(|g| globals.bind::<WlOutput, _, _>(&qh, 1..=g.version.min(4), ()).ok())
+                .filter_map(|g| {
+                    globals
+                        .bind::<WlOutput, _, _>(&qh, 1..=g.version.min(4), ())
+                        .ok()
+                })
                 .collect();
             let state = State {
-                manager: globals.bind::<ZwlrVirtualPointerManagerV1, _, _>(&qh, 1..=2, ()).ok(),
+                manager: globals
+                    .bind::<ZwlrVirtualPointerManagerV1, _, _>(&qh, 1..=2, ())
+                    .ok(),
                 pointer: None,
-                vk_manager: globals.bind::<ZwpVirtualKeyboardManagerV1, _, _>(&qh, 1..=1, ()).ok(),
+                vk_manager: globals
+                    .bind::<ZwpVirtualKeyboardManagerV1, _, _>(&qh, 1..=1, ())
+                    .ok(),
                 keyboard: None,
                 seat: globals.bind::<WlSeat, _, _>(&qh, 1..=7, ()).ok(),
                 outputs,
@@ -214,7 +212,12 @@ mod imp {
             };
             let keymap = xkbcommon::xkb::Keymap::new_from_names(
                 &xkbcommon::xkb::Context::new(xkbcommon::xkb::CONTEXT_NO_FLAGS),
-                &"", &"", &"us", &"", None, xkbcommon::xkb::KEYMAP_COMPILE_NO_FLAGS,
+                &"",
+                &"",
+                &"us",
+                &"",
+                None,
+                xkbcommon::xkb::KEYMAP_COMPILE_NO_FLAGS,
             )?;
             let xkb = xkbcommon::xkb::State::new(&keymap);
             let mut wl = Wayland {
@@ -224,25 +227,25 @@ mod imp {
                 xkb,
                 xkb_keymap: keymap,
             };
-            // Create virtual pointer (seat is optional in the protocol).
-            // Pass the seat explicitly: labwc only routes pointer input from
-            // a seat-bound virtual pointer to clients (a seat-less one moves
-            // the scan-out cursor but is never delivered).
             if let Some(manager) = wl.state.manager.clone() {
                 let pointer = manager.create_virtual_pointer(wl.state.seat.as_ref(), &qh, ());
                 wl.state.pointer = Some(pointer);
             }
-            // Create virtual keyboard and push the keymap.
             if let (Some(mgr), Some(seat)) = (wl.state.vk_manager.clone(), wl.state.seat.clone()) {
                 let keyboard = mgr.create_virtual_keyboard(&seat, &qh, ());
-                let mut keymap = wl.xkb_keymap.get_as_string(xkbcommon::xkb::KEYMAP_FORMAT_TEXT_V1).into_bytes();
-                // zwp_virtual_keyboard_v1 expects the keymap to include its NUL
-                // terminator and `size` to count it.
+                let mut keymap = wl
+                    .xkb_keymap
+                    .get_as_string(xkbcommon::xkb::KEYMAP_FORMAT_TEXT_V1)
+                    .into_bytes();
                 keymap.push(0);
                 let path = "/tmp/nyx-vk-keymap.xkb";
                 std::fs::write(path, &keymap).ok()?;
                 let file = std::fs::File::open(path).ok()?;
-                keyboard.keymap(xkbcommon::xkb::KEYMAP_FORMAT_TEXT_V1.into(), file.as_fd(), keymap.len() as u32);
+                keyboard.keymap(
+                    xkbcommon::xkb::KEYMAP_FORMAT_TEXT_V1.into(),
+                    file.as_fd(),
+                    keymap.len() as u32,
+                );
                 wl.state.keyboard = Some(keyboard);
             }
             tracing::info!(
@@ -266,7 +269,9 @@ mod imp {
         }
 
         fn mouse_move(&mut self, x: u32, y: u32) {
-            let Some(pointer) = self.state.pointer.clone() else { return };
+            let Some(pointer) = self.state.pointer.clone() else {
+                return;
+            };
             let (w, h) = match self.state.extent {
                 (w, h) if w > 0 && h > 0 => (w as f64, h as f64),
                 _ => (1920.0, 1080.0),
@@ -276,10 +281,6 @@ mod imp {
             let (dx, dy) = match self.state.pos {
                 Some((px, py)) => (tx - px, ty - py),
                 None => {
-                    // First move: shove the cursor far past the top-left so the
-                    // compositor clamps it to (0,0), then move to the target.
-                    // A roundtrip in between makes sure the compositor has
-                    // processed the clamp before the absolute-ish move lands.
                     pointer.motion(now_ms(), -100_000.0, -100_000.0);
                     pointer.frame();
                     self.flush();
@@ -289,12 +290,6 @@ mod imp {
             };
             tracing::debug!(dx, dy, tx, ty, "wayland pointer motion");
             if dx.abs() < 0.75 && dy.abs() < 0.75 {
-                // A zero-length motion is a no-op for the compositor: the
-                // cursor never enters a newly mapped surface (and a click or
-                // hover at the same spot as last time would be lost). Split
-                // the (near-zero) delta into two non-zero motions that still
-                // sum to the requested position, producing a real 1px-aware
-                // motion event at the target.
                 pointer.motion(now_ms(), dx - 1.0, dy - 0.5);
                 pointer.motion(now_ms(), 1.0, 0.5);
             } else {
@@ -306,24 +301,33 @@ mod imp {
         }
 
         fn mouse_button(&mut self, button: u8, down: bool) {
-            let Some(pointer) = self.state.pointer.clone() else { return };
-            // wl_pointer button codes are evdev: 0x110 left, 0x111 right, 0x112 middle.
+            let Some(pointer) = self.state.pointer.clone() else {
+                return;
+            };
             let code = match button {
                 0 => 0x110,
                 1 => 0x112,
                 2 => 0x111,
                 _ => return,
             };
-            pointer.button(now_ms(), code, if down { ButtonState::Pressed } else { ButtonState::Released });
+            pointer.button(
+                now_ms(),
+                code,
+                if down {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                },
+            );
             pointer.frame();
             self.flush();
         }
 
         fn mouse_wheel(&mut self, dx: i32, dy: i32) {
-            let Some(pointer) = self.state.pointer.clone() else { return };
+            let Some(pointer) = self.state.pointer.clone() else {
+                return;
+            };
             pointer.axis_source(AxisSource::Wheel);
-            // wl_pointer axis is in surface-space units; 15 per notch is
-            // close to a typical desktop scroll step.
             if dy != 0 {
                 let v = (dy as f64 / 120.0) * 15.0;
                 pointer.axis(now_ms(), Axis::VerticalScroll, v);
@@ -336,10 +340,10 @@ mod imp {
             self.flush();
         }
 
-        /// `code` is a Windows virtual-key code (sent by the viewer). Map it to
-        /// a Linux evdev keycode (X11-style keycode = evdev + 8).
         fn key(&mut self, code: u16, down: bool) {
-            let Some(keyboard) = self.state.keyboard.clone() else { return };
+            let Some(keyboard) = self.state.keyboard.clone() else {
+                return;
+            };
             let evdev = vk_to_evdev(code);
             if evdev == 0 {
                 return;
@@ -348,23 +352,21 @@ mod imp {
             self.flush();
         }
 
-        /// Type unicode text: look up a key + shift level that produces the
-        /// character in the xkb keymap and press that.
         fn text(&mut self, text: &str) {
             for ch in text.chars() {
                 let found = find_key_for_char(&self.xkb_keymap, ch);
                 if let Some((xkb_keycode, level)) = found {
-                    let Some(keyboard) = self.state.keyboard.clone() else { return };
-                    // xkbcommon keycodes are evdev + 8; the protocol wants evdev.
+                    let Some(keyboard) = self.state.keyboard.clone() else {
+                        return;
+                    };
                     let evdev = xkb_keycode.saturating_sub(8);
-                    // Level 1 = Shift, level 2/3 = AltGr (evdev 100 = right alt).
                     let shift = level & 1 == 1;
                     let altgr = level >= 2;
                     if shift {
-                        keyboard.key(now_ms(), 42, 1); // Left Shift
+                        keyboard.key(now_ms(), 42, 1);
                     }
                     if altgr {
-                        keyboard.key(now_ms(), 100, 1); // Right Alt / AltGr
+                        keyboard.key(now_ms(), 100, 1);
                     }
                     keyboard.key(now_ms(), evdev, 1);
                     keyboard.key(now_ms(), evdev, 0);
@@ -380,37 +382,29 @@ mod imp {
         }
     }
 
-    /// Windows VK -> Linux evdev keycode (without the +8 X11 offset).
     fn vk_to_evdev(vk: u16) -> u32 {
         match vk {
-            0x08 => 14,  // Backspace
-            0x09 => 15,  // Tab
-            0x0D => 28,  // Enter
-            0x1B => 1,   // Esc
-            0x20 => 57,  // Space
-            0x21 => 104, // PageUp
-            0x22 => 109, // PageDown
-            0x23 => 107, // End
-            0x24 => 102, // Home
-            0x25 => 105, // Left
-            0x26 => 103, // Up
-            0x27 => 106, // Right
-            0x28 => 108, // Down
-            0x2D => 110, // Insert
-            0x2E => 111, // Delete
-            0x70..=0x7B => 59 + (vk - 0x70) as u32, // F1..F12
+            0x08 => 14,
+            0x09 => 15,
+            0x0D => 28,
+            0x1B => 1,
+            0x20 => 57,
+            0x21 => 104,
+            0x22 => 109,
+            0x23 => 107,
+            0x24 => 102,
+            0x25 => 105,
+            0x26 => 103,
+            0x27 => 106,
+            0x28 => 108,
+            0x2D => 110,
+            0x2E => 111,
+            0x70..=0x7B => 59 + (vk - 0x70) as u32,
             _ => 0,
         }
     }
 
-    /// Find the xkb keycode and shift level that produce `ch` in layout 0.
-    /// `State::key_get_syms` only returns the symbols for the *current* level
-    /// (level 0 on a fresh state), so shifted/AltGr characters are looked up
-    /// against the keymap by level instead.
-    fn find_key_for_char(
-        keymap: &xkbcommon::xkb::Keymap,
-        ch: char,
-    ) -> Option<(u32, u32)> {
+    fn find_key_for_char(keymap: &xkbcommon::xkb::Keymap, ch: char) -> Option<(u32, u32)> {
         let sym = xkbcommon::xkb::utf32_to_keysym(ch as u32);
         for kc in 8u32..=255 {
             let keycode = xkbcommon::xkb::Keycode::new(kc);
@@ -435,7 +429,6 @@ mod imp {
         fn open() -> Option<Self> {
             use x11rb::connection::Connection;
             let (conn, screen) = x11rb::connect(None).ok()?;
-            // XTEST presence check
             {
                 use x11rb::protocol::xproto::ConnectionExt as _;
                 let ext = conn.query_extension(b"XTEST").ok()?.reply().ok()?;
@@ -456,56 +449,95 @@ mod imp {
             use x11rb::protocol::xtest::ConnectionExt as _;
             let px = (x as u64 * self.width as u64 / 65535) as i16;
             let py = (y as u64 * self.height as u64 / 65535) as i16;
-            let _ = self.conn.xtest_fake_input(x11rb::protocol::xproto::MOTION_NOTIFY_EVENT, 0, 0, self.root, px, py, 0);
+            let _ = self.conn.xtest_fake_input(
+                x11rb::protocol::xproto::MOTION_NOTIFY_EVENT,
+                0,
+                0,
+                self.root,
+                px,
+                py,
+                0,
+            );
             let _ = self.conn.flush();
         }
         fn mouse_button(&mut self, button: u8, down: bool) {
             use x11rb::connection::Connection;
-            use x11rb::protocol::xtest::ConnectionExt as _;
             use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT};
-            let b = match button { 0 => 1u8, 1 => 2, 2 => 3, _ => return };
-            let kind = if down { BUTTON_PRESS_EVENT } else { BUTTON_RELEASE_EVENT };
+            use x11rb::protocol::xtest::ConnectionExt as _;
+            let b = match button {
+                0 => 1u8,
+                1 => 2,
+                2 => 3,
+                _ => return,
+            };
+            let kind = if down {
+                BUTTON_PRESS_EVENT
+            } else {
+                BUTTON_RELEASE_EVENT
+            };
             let _ = self.conn.xtest_fake_input(kind, b, 0, self.root, 0, 0, 0);
             let _ = self.conn.flush();
         }
         fn mouse_wheel(&mut self, dx: i32, dy: i32) {
             use x11rb::connection::Connection;
-            use x11rb::protocol::xtest::ConnectionExt as _;
             use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT};
-            let vb = if dy > 0 { 4u8 } else if dy < 0 { 5 } else { 0 };
+            use x11rb::protocol::xtest::ConnectionExt as _;
+            let vb = if dy > 0 {
+                4u8
+            } else if dy < 0 {
+                5
+            } else {
+                0
+            };
             let vn = (dy.abs() as f64 / 120.0).ceil() as usize;
             for _ in 0..vn.min(20) {
-                let _ = self.conn.xtest_fake_input(BUTTON_PRESS_EVENT, vb, 0, self.root, 0, 0, 0);
-                let _ = self.conn.xtest_fake_input(BUTTON_RELEASE_EVENT, vb, 0, self.root, 0, 0, 0);
+                let _ = self
+                    .conn
+                    .xtest_fake_input(BUTTON_PRESS_EVENT, vb, 0, self.root, 0, 0, 0);
+                let _ = self
+                    .conn
+                    .xtest_fake_input(BUTTON_RELEASE_EVENT, vb, 0, self.root, 0, 0, 0);
             }
-            let hb = if dx > 0 { 7u8 } else if dx < 0 { 6 } else { 0 };
+            let hb = if dx > 0 {
+                7u8
+            } else if dx < 0 {
+                6
+            } else {
+                0
+            };
             let hn = (dx.abs() as f64 / 120.0).ceil() as usize;
             for _ in 0..hn.min(20) {
-                let _ = self.conn.xtest_fake_input(BUTTON_PRESS_EVENT, hb, 0, self.root, 0, 0, 0);
-                let _ = self.conn.xtest_fake_input(BUTTON_RELEASE_EVENT, hb, 0, self.root, 0, 0, 0);
+                let _ = self
+                    .conn
+                    .xtest_fake_input(BUTTON_PRESS_EVENT, hb, 0, self.root, 0, 0, 0);
+                let _ = self
+                    .conn
+                    .xtest_fake_input(BUTTON_RELEASE_EVENT, hb, 0, self.root, 0, 0, 0);
             }
             let _ = self.conn.flush();
         }
         fn key(&mut self, code: u16, down: bool) {
             use x11rb::connection::Connection;
-            use x11rb::protocol::xtest::ConnectionExt as _;
             use x11rb::protocol::xproto::{KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
+            use x11rb::protocol::xtest::ConnectionExt as _;
             let evdev = vk_to_evdev(code);
             if evdev == 0 {
                 return;
             }
-            // X11 keycodes are evdev + 8.
             let kc = (evdev + 8) as u8;
-            let kind = if down { KEY_PRESS_EVENT } else { KEY_RELEASE_EVENT };
+            let kind = if down {
+                KEY_PRESS_EVENT
+            } else {
+                KEY_RELEASE_EVENT
+            };
             let _ = self.conn.xtest_fake_input(kind, kc, 0, self.root, 0, 0, 0);
             let _ = self.conn.flush();
         }
         fn text(&mut self, text: &str) {
-            // US layout: map characters to X keycodes (evdev + 8) + shift flag.
             use x11rb::connection::Connection;
-            use x11rb::protocol::xtest::ConnectionExt as _;
             use x11rb::protocol::xproto::{KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
-            const SHIFT: u8 = 50; // evdev 42 (left shift)
+            use x11rb::protocol::xtest::ConnectionExt as _;
+            const SHIFT: u8 = 50;
             for ch in text.chars() {
                 let (kc, shift) = match ch {
                     'a'..='z' => (ch as u8 - b'a' + 38, false),
@@ -545,28 +577,31 @@ mod imp {
                     '*' => (17, true),
                     '(' => (18, true),
                     ')' => (19, true),
-                    '\n' => (36, false), // evdev 28 Enter
-                    '\t' => (23, false), // evdev 15 Tab
+                    '\n' => (36, false),
+                    '\t' => (23, false),
                     _ => continue,
                 };
                 if shift {
-                    let _ = self.conn.xtest_fake_input(KEY_PRESS_EVENT, SHIFT, 0, self.root, 0, 0, 0);
+                    let _ =
+                        self.conn
+                            .xtest_fake_input(KEY_PRESS_EVENT, SHIFT, 0, self.root, 0, 0, 0);
                 }
-                let _ = self.conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, self.root, 0, 0, 0);
-                let _ = self.conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, self.root, 0, 0, 0);
+                let _ = self
+                    .conn
+                    .xtest_fake_input(KEY_PRESS_EVENT, kc, 0, self.root, 0, 0, 0);
+                let _ = self
+                    .conn
+                    .xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, self.root, 0, 0, 0);
                 if shift {
-                    let _ = self.conn.xtest_fake_input(KEY_RELEASE_EVENT, SHIFT, 0, self.root, 0, 0, 0);
+                    let _ =
+                        self.conn
+                            .xtest_fake_input(KEY_RELEASE_EVENT, SHIFT, 0, self.root, 0, 0, 0);
                 }
             }
             let _ = self.conn.flush();
         }
     }
 
-    /// XTEST events only reach XWayland/plain-X11 clients, while wlroots
-    /// virtual devices reach Wayland-native clients. On a Wayland session with
-    /// XWayland (`DISPLAY` set) labwc does not forward the virtual pointer's
-    /// clicks/keys to XWayland surfaces, so both are driven together: each
-    /// event can only be seen by its own kind of client.
     struct Injector {
         wayland: Option<Wayland>,
         x11: Option<X11>,
@@ -594,7 +629,14 @@ mod imp {
                 if std::env::var_os("DISPLAY").is_some() {
                     match X11::open() {
                         Some(x) => {
-                            tracing::info!("input injection: X11 (XTEST){}", if wayland.is_some() { " alongside wayland (XWayland)" } else { "" });
+                            tracing::info!(
+                                "input injection: X11 (XTEST){}",
+                                if wayland.is_some() {
+                                    " alongside wayland (XWayland)"
+                                } else {
+                                    ""
+                                }
+                            );
                             Some(x)
                         }
                         None => None,

@@ -1,4 +1,3 @@
-
 use std::sync::Arc;
 
 use nyx_download::DownloadParams;

@@ -1,8 +1,3 @@
-//! Persistent store for agentless devices. Everything except the sealed
-//! credential blob mirrors `nyx_registry::Device`; the registry holds the
-//! live, in-memory copy the UI reads, this store is the source of truth that
-//! survives a restart and is the only place the (encrypted) credentials live.
-
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -97,12 +92,17 @@ impl DeviceStore {
     }
 
     pub fn get(&self, id: &str) -> Option<StoredDevice> {
-        self.conn().ok()?.query_row(
-            "SELECT id, host, port, user, method, tags, auth_sealed, created_at
+        self.conn()
+            .ok()?
+            .query_row(
+                "SELECT id, host, port, user, method, tags, auth_sealed, created_at
              FROM devices WHERE id = ?1",
-            params![id],
-            Self::row,
-        ).optional().ok().flatten()
+                params![id],
+                Self::row,
+            )
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn list(&self) -> Vec<StoredDevice> {
@@ -175,7 +175,15 @@ mod tests {
         let path = temp_db();
         let store = DeviceStore::open(&path).expect("open");
         store
-            .put("pi-1", "10.0.0.9", 22, "pi", "ssh", &["lab".into()], "sealed-blob")
+            .put(
+                "pi-1",
+                "10.0.0.9",
+                22,
+                "pi",
+                "ssh",
+                &["lab".into()],
+                "sealed-blob",
+            )
             .expect("put");
         let stored = store.get("pi-1").expect("get");
         assert_eq!(stored.host, "10.0.0.9");

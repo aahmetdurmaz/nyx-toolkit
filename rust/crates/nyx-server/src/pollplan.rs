@@ -1,4 +1,3 @@
-
 use crate::config::PollSection;
 
 pub fn reply_next(

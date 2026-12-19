@@ -9,169 +9,116 @@ use tokio::io::AsyncBufReadExt;
 
 #[derive(clap::Args)]
 pub struct ServeArgs {
-    /// TOML config file; a missing file just means "built-in defaults".
     #[arg(long, default_value = config::DEFAULT_CONFIG)]
     config: PathBuf,
-    /// Where agents reach ws/poll and the admin channel.
     #[arg(long)]
     bind: Option<String>,
     #[arg(long)]
     port: Option<u16>,
     #[arg(long)]
     token: Option<String>,
-    /// OpenSSH public keys allowed to connect as admin (`authorized_keys`).
     #[arg(long)]
     admin_keys: Option<PathBuf>,
-    /// Admin channel bind address; loopback by default so it never leaves the host.
     #[arg(long)]
     admin_bind: Option<String>,
-    /// Admin channel port (default: --port + 3). The operator WS lives here, not on the agent port.
     #[arg(long)]
     admin_port: Option<u16>,
-    /// Do not open the admin channel at all.
     #[arg(long)]
     no_admin: bool,
-    /// Raw TCP agent listener port (default: --port + 4, 0 = ephemeral). Agents use it with
-    /// `--transport tcp`; every frame is Noise-encrypted on one socket.
     #[arg(long)]
     tcp_port: Option<u16>,
-    /// Disable every UDP listener (DNS tunnel and beacon) and stop handing those endpoints to
-    /// agents. Everything then flows over TCP, which is what tunnel ingress can carry.
     #[arg(long)]
     tcp_only: bool,
-    /// DNS TXT tunnel UDP port; on by default (0 = ephemeral).
     #[arg(long)]
     dns_port: Option<u16>,
     #[arg(long)]
     dns_bind: Option<String>,
-    /// Where downloaded files are reassembled.
     #[arg(long)]
     downloads_dir: Option<PathBuf>,
-    /// S3 transfer endpoint, e.g. http://127.0.0.1:8333 (overrides [transfer].s3_endpoint)
     #[arg(long)]
     s3_endpoint: Option<String>,
-    /// Mail transport: SMTP endpoint for sending, e.g. 127.0.0.1:25
     #[arg(long)]
     mail_smtp: Option<String>,
-    /// Mail transport: imap://host:port or pop://host:port for the inbox
     #[arg(long)]
     mail_read: Option<String>,
     #[arg(long)]
     mail_user: Option<String>,
     #[arg(long)]
     mail_pass: Option<String>,
-    /// This server's own mailbox address
     #[arg(long)]
     mail_address: Option<String>,
-    /// Inbox endpoint handed to mail-imap agents (default: --mail-read when it is imap)
     #[arg(long)]
     mail_agent_imap: Option<String>,
-    /// Inbox endpoint handed to mail-pop agents (default: --mail-read when it is pop)
     #[arg(long)]
     mail_agent_pop: Option<String>,
-    /// SQLite database with the provisioning records.
     #[arg(long)]
     db: Option<PathBuf>,
-    /// redb file with enrollment + session tokens.
     #[arg(long)]
     session_db: Option<PathBuf>,
-    /// redb file with `agent_id -> static public key`.
     #[arg(long)]
     identity_db: Option<PathBuf>,
-    /// Server static Noise private key (generated when missing).
     #[arg(long)]
     noise_key: Option<PathBuf>,
-    /// Campaign id mixed into the handshake prologue.
     #[arg(long)]
     campaign: Option<String>,
-    /// Address agents should use to reach this server (default: detected).
     #[arg(long)]
     public_host: Option<String>,
-    /// DNS tunnel suffix (default: nyxt).
     #[arg(long)]
     dns_suffix: Option<String>,
-    /// UDP port for the tiny offline beacon (0 = ephemeral).
     #[arg(long)]
     beacon_port: Option<u16>,
-    /// Agent binary served for fileless launches (empty disables staging).
     #[arg(long)]
     agent_binary: Option<PathBuf>,
-    /// This node's name in the mesh (default: hostname).
     #[arg(long)]
     mesh_node: Option<String>,
-    /// Mesh shared key; empty disables the mesh.
     #[arg(long)]
     mesh_secret: Option<String>,
-    /// Mesh link listener port (0 = ephemeral).
     #[arg(long)]
     mesh_port: Option<u16>,
-    /// Another mesh node, host:port (repeatable).
     #[arg(long = "mesh-peer", value_name = "HOST:PORT")]
     mesh_peers: Vec<String>,
-    /// Session token lifetime in seconds (refreshed on every check-in).
     #[arg(long)]
     session_ttl: Option<u64>,
-    /// Lifetime of a new enrollment token, in seconds.
     #[arg(long)]
     enroll_ttl: Option<u64>,
-    /// Register this enrollment token at startup (automation / first boot).
     #[arg(long = "enroll-token", value_name = "TOKEN")]
     enroll_token: Vec<String>,
-    /// Provisioning gateway TCP port (default: --port + 1).
     #[arg(long)]
     gateway_port: Option<u16>,
-    /// Provisioning gateway bind address.
     #[arg(long)]
     gateway_bind: Option<String>,
-    /// Transport handed to agents that have no provisioning record yet.
     #[arg(long)]
     default_transport: Option<String>,
-    /// Poll interval, in seconds (default: 5).
     #[arg(long = "poll-interval")]
     poll_interval: Option<u64>,
-    /// Scheduling buckets inside one poll interval (default: 5).
     #[arg(long = "poll-sections")]
     poll_sections: Option<u32>,
-    /// Minimum spacing between two polls from one agent, ms (default: 200).
     #[arg(long = "poll-min-next-ms")]
     poll_min_next_ms: Option<u64>,
-    /// Fast-turn spacing while draining work, ms (default: 750).
     #[arg(long = "poll-drain-ms")]
     poll_drain_ms: Option<u64>,
-    /// Polls per second allowed before replies stretch (default: 5000).
     #[arg(long = "poll-max-rps")]
     poll_max_rps: Option<u32>,
-    /// Idle lifetime of a live WS attach, seconds (default: 300).
     #[arg(long = "poll-attach-ttl")]
     poll_attach_ttl: Option<u64>,
-    /// Absolute lifetime of one live WS attach, seconds (default: 7200).
     #[arg(long = "poll-attach-max")]
     poll_attach_max: Option<u64>,
-    /// Log every command and frame, not just connections and sessions.
     #[arg(long)]
     debug: bool,
-    /// Plain text log file (same events as the terminal output).
     #[arg(long)]
     log_file: Option<PathBuf>,
-    /// Bearer token for the REST API and the web UI (unset = disabled).
     #[arg(long)]
     ui_token: Option<String>,
-    /// Operator surface bind address; loopback by default (reach it over ssh).
     #[arg(long)]
     ui_bind: Option<String>,
-    /// Operator surface port (default: --port + 2).
     #[arg(long)]
     ui_port: Option<u16>,
-    /// Extra peer allowed to reach the UI (repeatable, ip or cidr).
     #[arg(long = "ui-allow", value_name = "IP")]
     ui_allow: Vec<String>,
-    /// Network firewall: off, native or iptables.
     #[arg(long)]
     firewall: Option<String>,
-    /// Peer allowed through the firewall (repeatable, ip or cidr).
     #[arg(long = "allow", value_name = "IP")]
     allow: Vec<String>,
-    /// iptables chain name.
     #[arg(long)]
     firewall_chain: Option<String>,
 }
@@ -495,9 +442,6 @@ fn looks_loopback(bind: &str) -> bool {
     bind.parse().map(access::is_loopback).unwrap_or(false)
 }
 
-/// Bind the admin listener on a port that is not already used by another
-/// listener. On Windows a loopback bind can silently share a port with a
-/// 0.0.0.0 bind, so a successful bind alone is not proof of a free port.
 async fn bind_admin(
     bind: &str,
     wanted: u16,
@@ -533,7 +477,6 @@ fn derived(base: u16, offset: u16, requested: u16) -> u16 {
         0
     }
 }
-
 
 pub async fn run(args: ServeArgs) {
     let settings = match resolve(&args) {
@@ -702,8 +645,6 @@ pub async fn run(args: ServeArgs) {
         } else if settings.http_port != 0 && port != 0 {
             derived(port, 4, 0)
         } else {
-            // An ephemeral main port means a derived port would collide with
-            // whatever the OS hands out next; ask for an ephemeral one too.
             0
         };
         let explicit = requested != 0;
@@ -831,8 +772,7 @@ pub async fn run(args: ServeArgs) {
         if let Some(beacon) = beacon_bound {
             used.push(beacon);
         }
-        let admin_listener =
-            bind_admin(&settings.admin_bind, admin_port, explicit, &used).await;
+        let admin_listener = bind_admin(&settings.admin_bind, admin_port, explicit, &used).await;
         match admin_listener {
             Ok(admin_listener) => {
                 let bound = admin_listener.local_addr().expect("admin addr").port();

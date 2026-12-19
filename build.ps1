@@ -1,4 +1,3 @@
-# Tek komutla build: .\build.ps1 [-Test]
 [CmdletBinding()]
 param(
     [switch]$Test

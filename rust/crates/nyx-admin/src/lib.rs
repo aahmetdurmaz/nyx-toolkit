@@ -1,4 +1,3 @@
-
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,25 +18,18 @@ use tokio_tungstenite::tungstenite::Message;
 
 #[derive(clap::Args)]
 pub struct AdminArgs {
-    /// Sunucu adresi, ör. ws://127.0.0.1:8080
     #[arg(long)]
     server: String,
-    /// OpenSSH özel anahtarı (varsayılan: ~/.ssh/id_ed25519)
     #[arg(long)]
     identity: Option<PathBuf>,
-    /// Tek komut çalıştır, stdout'a tek bir JSON zarfı yaz ve çık.
     #[arg(long)]
     json: bool,
-    /// Yıkıcı komutlara (uninstall, revoke, provision, enroll) izin ver.
     #[arg(long = "allow-destructive")]
     allow_destructive: bool,
-    /// Tek-atım modunda görev/batch bitene kadar bekle.
     #[arg(long)]
     wait: bool,
-    /// Bekleme bütçesi, saniye (varsayılan 300).
     #[arg(long, default_value_t = 300)]
     timeout: u64,
-    /// Çalıştırılacak komut, ör. `run a1 hostname`. Bayraklar komuttan önce gelir.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
 }

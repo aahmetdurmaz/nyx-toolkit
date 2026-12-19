@@ -1,4 +1,3 @@
-
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -233,7 +232,6 @@ impl ProvisionStore {
         Ok(())
     }
 
-    /// Wire protocol for this agent: `nyx` (binary, default) or `json`.
     pub fn protocol(&self, agent: &str) -> String {
         let Ok(conn) = self.conn() else {
             return "nyx".to_string();
@@ -402,9 +400,6 @@ pub fn build_config(
         .map(str::to_string)
         .unwrap_or_else(|| random_hex(8));
 
-    // An origin carrying a scheme means the agent reached us through a
-    // proxy/tunnel: keep the public URL and don't advertise raw UDP/TCP
-    // endpoints that such a path cannot carry.
     let proxied = endpoints.ip.contains("://");
     let (ws_url, http_url) = if proxied {
         let origin = endpoints.ip.trim_end_matches('/').to_string();

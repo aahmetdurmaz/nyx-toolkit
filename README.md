@@ -1,112 +1,112 @@
-# Nyx — Rust
+# Nyx
 
-Kendi makinelerini yönetmek için kendi kendine barındırılan Nyx / filo aracı.
-Sunucu, agent ve operatör arayüzü; HTTP poll (varsayılan), talep üzerine
-WebSocket, DNS ve mail taşımaları; Noise XK kimlik doğrulama; mesh ve fileless
-çalıştırma.
+Kendi makinelerini yönetmek için kendi kendine barındırılan filo aracı. Sunucu + agent + operatör arayüzü; HTTP poll (varsayılan), WebSocket, ham TCP+Noise, DNS ve mail taşımaları; Noise XK kimlik doğrulama; mesh ve fileless çalıştırma.
+
+## One-liner: agent'ı indir ve çalıştır
+
+Enrollment bilgilerini `[server]` ayarlarından al: gateway adresi (varsayılan `:8081`), `enroll` token'ı ve açılışta loglanan `noise public key:` değeri (64 hex).
+
+**Windows — normal (diske yazılır)**
+
+```powershell
+$d="$env:TEMP\nyx.exe"; irm https://dl.ahmetdurmaz.com/win.exe -OutFile $d; Unblock-File $d; Start-Process $d -ArgumentList '--gateway','SERVER:8081','--enroll','TOKEN','--server-pubkey','PUBKEY' -WindowStyle Hidden
+```
+
+**Windows — in-memory (diske agent dosyası yazılmaz)**
+
+Loader ve agent ayrı iki dosyadır; agent imajı HTTP'den okunup bellekte map edilir, `NYX_FILELESS=1` ile state/key dosyası da oluşmaz.
+
+```powershell
+$l="$env:TEMP\ld.exe"; irm https://dl.ahmetdurmaz.com/ld.exe -OutFile $l; $env:NYX_FILELESS='1'; $env:NYX_GATEWAY='SERVER:8081'; $env:NYX_ENROLL='TOKEN'; $env:NYX_SERVER_PUBKEY='PUBKEY'; & $l https://dl.ahmetdurmaz.com/win.exe
+```
+
+**Linux x86_64 — normal**
+
+```bash
+curl -sSL dl.ahmetdurmaz.com/lin -o /tmp/nyx && chmod +x /tmp/nyx && /tmp/nyx --gateway SERVER:8081 --enroll TOKEN --server-pubkey PUBKEY
+```
+
+**Linux x86_64 — in-memory (memfd, dosya diske inmez)**
+
+```bash
+python3 -c "import os,urllib.request;d=urllib.request.urlopen('https://dl.ahmetdurmaz.com/lin').read();fd=os.memfd_create('nyx');os.write(fd,d);os.set_inheritable(fd,True);os.environ['NYX_FILELESS']='1';os.execve('/proc/self/fd/%d'%fd,['nyx','--gateway','SERVER:8081','--enroll','TOKEN','--server-pubkey','PUBKEY'],os.environ)"
+```
+
+**Linux aarch64** — aynı komutlarda `lin` yerine `arm` kullan (Python sürümü `arm`'ı memfd'e yazar).
+
+- Windows in-memory yolu x64 PE gerektirir; loader `MAP=-` (stdin), dosya yolu ve `http(s)` URL'si kabul eder.
+- Sunucu tarafında `[server] agent_binary` doluysa `/stage/{token}` üzerinden kendi bundan da beslenir; yukarıdaki URL'ler ham `releases` dosyalarına gider.
+- `dl.ahmetdurmaz.com/<dosya>` adları: `win.exe`, `ld.exe`, `lin`, `arm`.
 
 ## Bileşenler
 
 | Bileşen | Ne yapar |
 |---|---|
-| `nyx-server` | Daemon. Agent'ları, admin kanalını, provisioning gateway'i, UI/API'yi, DNS ve beacon dinleyicilerini ve mesh bağlantılarını çalıştırır. |
-| `nyx-agent` | Hedefte çalışan tek ikili. Gateway'den yapılandırma alır, WS/poll/DNS/mail ile bağlanır, komut/PTY çalıştırır, dosya indirir, kanal yokken beacon gönderir. |
-| `nyx-admin` | İsteğe bağlı terminal istemcisi (SSH anahtarıyla `/admin` kanalı). Günlük kullanım için web UI yeterli. |
-| `nyx-winmap` | Windows'ta bir PE'yi **diske yazmadan** bellekte çalıştıran map loader (agent fileless modu). |
+| `nyx-server` | Daemon: agent kanalları, admin kanalı, provisioning gateway, UI/REST API, DNS/beacon dinleyicileri, mesh. |
+| `nyx-agent` | Hedefte çalışan tek ikili: provisioning, poll/WS/TCP/DNS/mail, komut/PTY, dosya indirme, ekran görüntüsü/kontrol, beacon. |
+| `nyx-tui` | Etkileşimli terminal konsolu (admin kanalı, SSH anahtarı). |
+| `nyx-view` | Uzak ekran görüntüleme/kontrol istemcisi. |
+| `nyx-admin` | Tek-atım JSON CLI'ı (otomasyon ve AI ajanı için). |
+| `nyx-winmap` | Windows'ta PE'yi diske yazmadan bellekte çalıştıran loader. |
 
-Ayrıntılı kullanım: **[docs/kullanim.md](docs/kullanim.md)**
-
-## Hızlı başlangıç
+## Sunucu
 
 ```powershell
-# 1) derle
 .\build.ps1
-
-# 2) yapılandır (nyx.toml yoksa örnekten kopyala; varsa düzenle)
 copy nyx.example.toml nyx.toml
-#   [server] token, [ui] token, admin_keys ve agent_binary alanlarını doldur
-
-# 3) sunucu
 rust\target\release\nyx-server.exe --config nyx.toml
 ```
 
-Açılışta log'da şunlar çıkar:
+Açılış log'u: `noise public key: <64 hex>`, `listening on 8080`, `gateway listening on ...:8081`, `admin listening on 127.0.0.1:8083`, `ui listening on 127.0.0.1:8082`.
 
-```
-noise public key: <64 hex>          <- agent'ın pinleyeceği anahtar
-provisioning gateway up ... port=8081
-ready: ws/poll on 8080, gateway on 8081, ui on 8082
-```
+- `[server] token` zorunlu; `admin_keys` dosyası var olmalı.
+- UI yalnızca loopback; uzaktan `ssh -L 8082:127.0.0.1:8082 kullanici@sunucu`.
+- `nyx-tui --server ws://127.0.0.1:8083` (admin kanalı) — `--once` agent listesini JSON basar.
+- REST: `curl -H 'Authorization: Bearer <ui-token>' http://127.0.0.1:8082/api/health`.
+- Container stack: `scripts/stack.sh` / `scripts/stack.ps1`.
+- Mesh, mail, firewall, S3 transfer ve poll parametreleri için `nyx.example.toml`.
 
-UI varsayılan olarak **sadece loopback** dinler; uzaktan SSH tüneliyle aç:
+Yeni agent için enrollment token: `POST /api/enrollments` (`Authorization: Bearer <ui-token>`) → `token`, `gateway`, `serverPubkey`, `bootstrapWindows`, `bootstrapLinux` alanları döner.
 
-```bash
-ssh -L 8082:127.0.0.1:8082 kullanici@sunucu
-# tarayıcı: http://127.0.0.1:8082/api/ui
-```
+## Agent bayrakları (normal mod)
 
-UI'da **New agent** → Windows/Linux seç → komutu kopyala. En kısa yol:
+`--gateway HOST:PORT` verilince taşıma ve uç noktalar sunucudan gelir. İlk kayıttan sonra `nyx-agent.state` ve `nyx-agent.key` çalışma dizinine yazılır; sonraki açılışlarda `--enroll` gerekmez.
 
-```powershell
-rust\target\release\nyx-agent.exe --gateway <sunucu>:8081 --enroll <token> `
-  --server-pubkey <hex> --id lab-1 --debug
-```
+| Bayrak | Env | Anlamı |
+|---|---|---|
+| `--gateway` | `NYX_GATEWAY` | Provisioning gateway `host:port` |
+| `--enroll` | `NYX_ENROLL` | İlk kayıt token'ı |
+| `--server-pubkey` | `NYX_SERVER_PUBKEY` | Sunucu Noise public key (hex) |
+| `--id` | `NYX_ID` | Sabit agent kimliği |
+| `--tags a,b` | — | Etiketler |
+| `--server ws://...` / `http://...` | — | Gateway'siz taşıma |
+| `--transport ws\|http-poll\|dns\|mail` | — | Açık taşıma seçimi |
+| `--dns-server`, `--mail-*` | — | DNS/mail uç noktaları |
+| `--self-delete` | — | Çalışan ikiliyi sil (staged bootstrap) |
+| `--debug` | `NYX_DEBUG=1` | stderr'e ayrıntılı log |
 
-Agent UI'da görünür; satırı seçip **Run command**, **Console** (PTY), **Uninstall**
-kullanılabilir.
+## Fileless / in-memory
 
-## Windows'ta gerçekten bellekte (fileless)
+`NYX_FILELESS=1` iken agent argv'yi yok sayar ve yalnızca ortamdan okur: `NYX_GATEWAY`, `NYX_ENROLL`, `NYX_SERVER_PUBKEY`, `NYX_ID`, `NYX_DEBUG`. State/key dosyası yazılmaz.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File rust\tools\winmap\build.ps1
+- **Windows**: `ld.exe <agent-url>` — loader imajı HTTP'den alır, bellekten çalıştırır; payload argv'si `nyx-agent` olarak ayarlanır.
+- **Linux**: ELF `memfd_create` + `/proc/self/fd/N` ile çalıştırılır.
+- İkili çalışma dizinine dosya bırakmaz; `--self-delete` yalnızca gerçek dosya yolundan başlatıldığında işe yarar.
 
-$env:NYX_GATEWAY="127.0.0.1:8081"
-$env:NYX_ENROLL="<token>"
-$env:NYX_SERVER_PUBKEY="<hex>"
-$env:NYX_FILELESS="1"
-$env:MAP="-"
-Start-Process -FilePath rust\tools\winmap\nyx-winmap.exe `
-  -RedirectStandardInput rust\target\release\nyx-agent.exe -NoNewWindow
-```
-
-`cmd.exe` içinde aynı iş: `nyx-winmap.exe < nyx-agent.exe` (PowerShell'de `<`
-operatörü yoktur; `Start-Process -RedirectStandardInput` kullanın).
-
-Agent imajı stdin'den okunur, bellekte map edilir; diske agent dosyası yazılmaz,
-süreçte `agent` modülü görünmez, key/state dosyası oluşmaz. Ayrıntı ve loader
-bayrakları: **[docs/winmap.md](docs/winmap.md)**.
-
-Windows UI bootstrap'ı şimdilik *staged* (TEMP + self-delete) yolu kullanır;
-yukarıdaki `nyx-winmap` yolu doğrulanmış in-memory yoldur ve sunucu
-bootstrap'ına bağlanması sıradaki adımdır. Linux tarafında UI, `memfd` ile
-gerçek fileless komut üretir.
-
-## Dokümanlar
-
-- [Kullanım kılavuzu](docs/kullanim.md) — config, UI, agent, taşımalar, beacon, mesh, sorun giderme
-- [HTTP/WS API](docs/api.md) — REST uçları, admin protokolü, örnekler
-- [Windows in-memory loader](docs/winmap.md) — `nyx-winmap` derleme/kullanım/teknik notlar
-- [Taşıma protokolleri](docs/transports.md) — poll (varsayılan) / ws (attach) / dns / mail
-- AI ajanı kullanımı: `.claude/skills/nyx/SKILL.md` + `nyx-admin --json` (tek-atım, JSON zarf)
-- [Admin istemcisi](docs/admin-client.md) — `nyx-admin` protokolü (eski istemci, hâlâ çalışır)
-
-## Doğrulama
+## Derleme ve doğrulama
 
 ```bash
-cargo test --manifest-path rust/Cargo.toml --workspace
+cargo build --release --manifest-path rust/Cargo.toml
+cargo test  --manifest-path rust/Cargo.toml --workspace
 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
-cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+cargo fmt   --manifest-path rust/Cargo.toml --all -- --check
 ```
 
-`crates/nyx-parity` gerçek sunucu + agent süreçleriyle uçtan uca test eder
-(enrollment, WS/poll, DNS, mail, mesh, download hash doğrulama, UI/API).
+Windows loader: `powershell -ExecutionPolicy Bypass -File rust\tools\winmap\build.ps1` → `rust\tools\winmap\nyx-winmap.exe`.
 
 ## Bilinen sınırlar
 
-- LAN için tasarlandı: agent ve UI kanallarında TLS yok. UI'yı SSH tüneliyle
-  kullan; gerekirse `[firewall]` ile kaynak IP kısıtla.
-- Dosya transferi tek yönlü (agent → server); mesh'te parçalı ve BLAKE3
-  doğrulamalı.
+- LAN için tasarlandı: agent ve UI kanallarında TLS yok; UI'yı SSH tüneliyle kullan, gerekirse `[firewall]` ile kısıtla.
+- Dosya transferi tek yönlü (agent → server); mesh'te parçalı ve BLAKE3 doğrulamalı.
 - Görev çıktısı 8 MB ile kırpılır; teslim en-çok-bir-kez.
-- Windows fileless yolu `nyx-winmap` ile doğrulandı; sunucu bootstrap'ına
-  otomatik bağlanması henüz yok.
+- In-memory loader yalnız x64 PE destekler; payload yeni süreç değildir, süreç adı loader'dır.

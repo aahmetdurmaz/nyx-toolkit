@@ -1,12 +1,3 @@
-//! Parsing and command translation for nyx playbooks: an Ansible-flavored
-//! YAML document naming hosts and an ordered list of tasks, where each task
-//! runs one module (`shell`, `powershell`, `apt`, `copy`, `service`) on
-//! every targeted host. This crate is the pure, server-independent half:
-//! parse YAML, resolve a module to the command it actually runs. The
-//! execution engine (host resolution against the live fleet, dispatch to an
-//! agent or an agentless connector, live status) lives in nyx-server, which
-//! depends on this crate.
-
 use serde_json::Value;
 
 #[derive(Debug, Clone)]
@@ -59,14 +50,10 @@ pub enum Module {
 }
 
 impl Module {
-    /// True for modules that run via an agentless connector's exec, false
-    /// for `copy` which needs a file-transfer channel instead.
     pub fn runs_as_command(&self) -> bool {
         !matches!(self, Module::Copy { .. })
     }
 
-    /// The POSIX shell command this module turns into, for a Linux/Unix
-    /// target (nyx-agent on Linux, or any SSH-reached device).
     pub fn to_posix_command(&self) -> Result<String, String> {
         match self {
             Module::Shell(script) => Ok(script.clone()),
@@ -117,8 +104,6 @@ impl Module {
         }
     }
 
-    /// The command this module turns into on a Windows target (nyx-agent on
-    /// Windows). `apt` and `service` have no meaning there.
     pub fn to_windows_command(&self) -> Result<String, String> {
         match self {
             Module::Shell(script) => Ok(script.clone()),
@@ -151,19 +136,10 @@ fn powershell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// A `curl` command that fetches `url` into `dest`, for a POSIX target.
-/// Used by the server's `copy` handling once it has staged the file behind
-/// a presigned URL (object-storage backend) — never built directly from a
-/// `Module::Copy`.
 pub fn download_command_posix(url: &str, dest: &str) -> String {
-    format!(
-        "curl -fsSL {} -o {}",
-        shell_quote(url),
-        shell_quote(dest)
-    )
+    format!("curl -fsSL {} -o {}", shell_quote(url), shell_quote(dest))
 }
 
-/// The `Invoke-WebRequest` equivalent for a Windows target.
 pub fn download_command_windows(url: &str, dest: &str) -> String {
     format!(
         "Invoke-WebRequest -Uri {} -OutFile {}",
@@ -362,7 +338,9 @@ tasks:
             upgrade: true,
         };
         let command = module.to_posix_command().expect("command");
-        assert!(command.contains("apt-get update -y && apt-get upgrade -y && apt-get install -y nginx"));
+        assert!(
+            command.contains("apt-get update -y && apt-get upgrade -y && apt-get install -y nginx")
+        );
     }
 
     #[test]
@@ -371,7 +349,10 @@ tasks:
             name: "nginx".into(),
             state: ServiceState::Restarted,
         };
-        assert_eq!(module.to_posix_command().unwrap(), "systemctl restart nginx");
+        assert_eq!(
+            module.to_posix_command().unwrap(),
+            "systemctl restart nginx"
+        );
     }
 
     #[test]

@@ -1,5 +1,3 @@
-//! Rendering for the nyx terminal console.
-
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -30,11 +28,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // top bar
-            Constraint::Min(5),    // agents list
-            Constraint::Length(1), // filter/search line
-            Constraint::Min(5),    // output pane
-            Constraint::Length(1), // status bar
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(1),
         ])
         .split(area);
 
@@ -53,7 +51,11 @@ fn draw_splash(frame: &mut Frame) {
     let area = frame.area();
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(""));
-    let width = banner().iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16;
+    let width = banner()
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0) as u16;
     for l in banner() {
         lines.push(Line::from(Span::styled(
             l,
@@ -99,7 +101,13 @@ fn draw_top(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled("○ disconnected", Style::default().fg(OFF))
     };
     let line = Line::from(vec![
-        Span::styled(" NYX ", Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            " NYX ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::raw("  "),
         conn,
         Span::raw("   "),
@@ -118,7 +126,11 @@ fn draw_agents(frame: &mut Frame, area: Rect, app: &mut App) {
         .filter_map(|&idx| app.agents.get(idx))
         .map(|a| {
             let marked = app.selected.iter().any(|x| x == &a.id);
-            let check = if marked { Span::styled("[x] ", Style::default().fg(ACCENT)) } else { Span::raw("[ ] ") };
+            let check = if marked {
+                Span::styled("[x] ", Style::default().fg(ACCENT))
+            } else {
+                Span::raw("[ ] ")
+            };
             let dot = if a.online {
                 Span::styled("● ", Style::default().fg(OK))
             } else {
@@ -130,14 +142,31 @@ fn draw_agents(frame: &mut Frame, area: Rect, app: &mut App) {
             );
             let host = Span::styled(format!("{:<18}", a.host), Style::default().fg(DIM));
             let transport = Span::styled(format!("{:<6}", a.transport), Style::default().fg(WARN));
-            let tags = Span::styled(format!("[{}]", a.tags.join(",")), Style::default().fg(ACCENT));
-            ListItem::new(Line::from(vec![check, dot, id, Span::raw(" "), host, Span::raw(" "), transport, Span::raw(" "), tags]))
+            let tags = Span::styled(
+                format!("[{}]", a.tags.join(",")),
+                Style::default().fg(ACCENT),
+            );
+            ListItem::new(Line::from(vec![
+                check,
+                dot,
+                id,
+                Span::raw(" "),
+                host,
+                Span::raw(" "),
+                transport,
+                Span::raw(" "),
+                tags,
+            ]))
         })
         .collect();
     let title = format!(" agents ({}/{}) ", app.visible.len(), app.agents.len());
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(title))
-        .highlight_style(Style::default().bg(Color::Rgb(30, 40, 60)).add_modifier(Modifier::BOLD))
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(30, 40, 60))
+                .add_modifier(Modifier::BOLD),
+        )
         .highlight_symbol("> ");
     frame.render_stateful_widget(list, area, &mut app.list_state);
 }
@@ -150,7 +179,10 @@ fn draw_filter(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled("_", Style::default().fg(ACCENT)),
         ]),
         InputMode::Command(text) => Line::from(vec![
-            Span::styled(format!(" run on [{}]: ", app.target_ids().join(",")), Style::default().fg(ACCENT)),
+            Span::styled(
+                format!(" run on [{}]: ", app.target_ids().join(",")),
+                Style::default().fg(ACCENT),
+            ),
             Span::raw(text.clone()),
             Span::styled("_", Style::default().fg(ACCENT)),
         ]),
@@ -164,9 +196,20 @@ fn draw_filter(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled("_", Style::default().fg(ACCENT)),
         ]),
         _ => {
-            let search = if app.search.is_empty() { "press / to search".to_string() } else { format!("/{}", app.search) };
-            let tag = app.tag_filter.as_ref().map(|t| format!("  tag:{t}")).unwrap_or_default();
-            Line::from(Span::styled(format!("{search}{tag}"), Style::default().fg(DIM)))
+            let search = if app.search.is_empty() {
+                "press / to search".to_string()
+            } else {
+                format!("/{}", app.search)
+            };
+            let tag = app
+                .tag_filter
+                .as_ref()
+                .map(|t| format!("  tag:{t}"))
+                .unwrap_or_default();
+            Line::from(Span::styled(
+                format!("{search}{tag}"),
+                Style::default().fg(DIM),
+            ))
         }
     };
     frame.render_widget(Paragraph::new(line), area);
@@ -179,16 +222,25 @@ fn draw_output(frame: &mut Frame, area: Rect, app: &mut App) {
         .rev()
         .map(|o| {
             let head = if o.done {
-                let code = o.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into());
+                let code = o
+                    .exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "-".into());
                 let color = if o.exit_code == Some(0) { OK } else { OFF };
                 Line::from(vec![
-                    Span::styled(format!("{} ", o.agent), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("{} ", o.agent),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(format!("$ {}", o.cmd), Style::default().fg(DIM)),
                     Span::styled(format!("  [exit={code}]"), Style::default().fg(color)),
                 ])
             } else {
                 Line::from(vec![
-                    Span::styled(format!("{} ", o.agent), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("{} ", o.agent),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(format!("$ {} ", o.cmd), Style::default().fg(DIM)),
                     Span::styled("…running", Style::default().fg(WARN)),
                 ])
@@ -205,20 +257,31 @@ fn draw_output(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn draw_attach(frame: &mut Frame, app: &App) {
-    let Screen::Attach { agent, mode, text } = &app.screen else { return };
+    let Screen::Attach { agent, mode, text } = &app.screen else {
+        return;
+    };
     let area = frame.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
         .split(area);
     let title = Line::from(vec![
-        Span::styled(" ATTACH ", Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            " ATTACH ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::raw(format!(" {agent}  ")),
         Span::styled(format!("[{mode}]"), Style::default().fg(WARN)),
         Span::styled("   Ctrl+] detach", Style::default().fg(DIM)),
     ]);
     frame.render_widget(Paragraph::new(title), chunks[0]);
-    // show the tail of the buffer
     let visible_lines = chunks[1].height.saturating_sub(2) as usize;
     let all: Vec<&str> = text.split('\n').collect();
     let start = all.len().saturating_sub(visible_lines);
@@ -237,7 +300,9 @@ fn draw_attach(frame: &mut Frame, app: &App) {
 }
 
 fn draw_logs(frame: &mut Frame, app: &App) {
-    let Screen::Logs { agent, lines } = &app.screen else { return };
+    let Screen::Logs { agent, lines } = &app.screen else {
+        return;
+    };
     let text: Vec<Line> = lines
         .iter()
         .map(|l| Line::from(Span::raw(l.as_str())))
@@ -252,19 +317,36 @@ fn draw_logs(frame: &mut Frame, app: &App) {
 }
 
 fn draw_playbook(frame: &mut Frame, app: &App) {
-    let Screen::Playbook { text } = &app.screen else { return };
+    let Screen::Playbook { text } = &app.screen else {
+        return;
+    };
     let lines: Vec<Line> = text.lines().map(|l| Line::from(Span::raw(l))).collect();
     frame.render_widget(
         Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title(" playbook  (any key to close) "))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" playbook  (any key to close) "),
+            )
             .wrap(Wrap { trim: false }),
         frame.area(),
     );
 }
 
 fn draw_monitors(frame: &mut Frame, app: &App) {
-    let Screen::Monitors { agent, monitors, encoder } = &app.screen else { return };
-    let encoder_label = if encoder.is_empty() { "x264 (ffmpeg, fast)" } else { encoder.as_str() };
+    let Screen::Monitors {
+        agent,
+        monitors,
+        encoder,
+    } = &app.screen
+    else {
+        return;
+    };
+    let encoder_label = if encoder.is_empty() {
+        "x264 (ffmpeg, fast)"
+    } else {
+        encoder.as_str()
+    };
     let mut lines = vec![Line::from(Span::styled(
         format!(" pick a display of {agent} to view: 1-9 one, a all, e encoder [{encoder_label}], Esc cancels "),
         Style::default().fg(ACCENT),
@@ -282,7 +364,10 @@ fn draw_monitors(frame: &mut Frame, app: &App) {
         )));
     }
     if monitors.is_empty() {
-        lines.push(Line::from(Span::styled("  (no monitors reported)", Style::default().fg(DIM))));
+        lines.push(Line::from(Span::styled(
+            "  (no monitors reported)",
+            Style::default().fg(DIM),
+        )));
     }
     frame.render_widget(
         Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" monitors ")),
@@ -308,7 +393,10 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
 
 fn draw_help(frame: &mut Frame, area: Rect) {
     let text = vec![
-        Line::from(Span::styled("Keybindings", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(
+            "Keybindings",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        )),
         Line::from(""),
         Line::from("  ↑/↓  j/k      move cursor"),
         Line::from("  Space         toggle select agent (multi-select)"),
@@ -362,8 +450,22 @@ mod tests {
         let mut app = App::new();
         app.show_splash = false;
         app.set_agents(vec![
-            AgentRow { id: "pi-1".into(), host: "192.168.10.121".into(), user: "pi".into(), tags: vec!["lab".into()], transport: "tcp".into(), online: true },
-            AgentRow { id: "pi-2".into(), host: "192.168.10.122".into(), user: "pi".into(), tags: vec!["lab".into()], transport: "tcp".into(), online: true },
+            AgentRow {
+                id: "pi-1".into(),
+                host: "192.168.10.121".into(),
+                user: "pi".into(),
+                tags: vec!["lab".into()],
+                transport: "tcp".into(),
+                online: true,
+            },
+            AgentRow {
+                id: "pi-2".into(),
+                host: "192.168.10.122".into(),
+                user: "pi".into(),
+                tags: vec!["lab".into()],
+                transport: "tcp".into(),
+                online: true,
+            },
         ]);
         app
     }
@@ -409,7 +511,13 @@ mod tests {
     #[test]
     fn output_pane_shows_result() {
         let mut app = sample_app();
-        app.record_output("pi-1".into(), "uptime".into(), "up 3 days".into(), Some(0), true);
+        app.record_output(
+            "pi-1".into(),
+            "uptime".into(),
+            "up 3 days".into(),
+            Some(0),
+            true,
+        );
         let out = render(&mut app, 90, 30);
         assert!(out.contains("[exit=0]"));
         assert!(out.contains("up 3 days"));
@@ -418,7 +526,11 @@ mod tests {
     #[test]
     fn attach_screen_renders_pty_output() {
         let mut app = sample_app();
-        app.screen = crate::app::Screen::Attach { agent: "pi-1".into(), mode: "pty".into(), text: String::new() };
+        app.screen = crate::app::Screen::Attach {
+            agent: "pi-1".into(),
+            mode: "pty".into(),
+            text: String::new(),
+        };
         app.push_pty(b"\x1b[32mpi@raspberrypi\x1b[0m:~ $ uptime\nup 3 days\n");
         let out = render(&mut app, 90, 20);
         assert!(out.contains("ATTACH"));
@@ -430,9 +542,14 @@ mod tests {
     #[test]
     fn logs_and_playbook_screens_render() {
         let mut app = sample_app();
-        app.screen = crate::app::Screen::Logs { agent: "pi-1".into(), lines: vec!["hello log".into()] };
+        app.screen = crate::app::Screen::Logs {
+            agent: "pi-1".into(),
+            lines: vec!["hello log".into()],
+        };
         assert!(render(&mut app, 80, 15).contains("hello log"));
-        app.screen = crate::app::Screen::Playbook { text: "pi-1 ok".into() };
+        app.screen = crate::app::Screen::Playbook {
+            text: "pi-1 ok".into(),
+        };
         assert!(render(&mut app, 80, 15).contains("pi-1 ok"));
     }
 
@@ -442,8 +559,20 @@ mod tests {
         app.screen = crate::app::Screen::Monitors {
             agent: "pi-1".into(),
             monitors: vec![
-                crate::app::MonitorRow { index: 0, name: "display 0".into(), width: 1920, height: 1080, primary: true },
-                crate::app::MonitorRow { index: 1, name: "display 1".into(), width: 1080, height: 1920, primary: false },
+                crate::app::MonitorRow {
+                    index: 0,
+                    name: "display 0".into(),
+                    width: 1920,
+                    height: 1080,
+                    primary: true,
+                },
+                crate::app::MonitorRow {
+                    index: 1,
+                    name: "display 1".into(),
+                    width: 1080,
+                    height: 1920,
+                    primary: false,
+                },
             ],
             encoder: "native".into(),
         };

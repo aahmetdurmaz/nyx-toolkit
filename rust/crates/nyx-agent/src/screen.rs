@@ -1,32 +1,3 @@
-//! Remote screen view/control: capture this machine's desktop, encode it to
-//! an H.264 Annex-B byte stream, and stream it to the server as a sequence
-//! of `screen-frame` messages (one access unit, chunked). Mouse/keyboard
-//! events coming back from the viewer are injected locally.
-//!
-//! v1 scope (see the session report for what's left):
-//! - Linux: shells out to `wf-recorder` (wlr-screencopy under the hood) with
-//!   a libx264 `ultrafast`/`zerolatency` encoder, writing raw H.264 to
-//!   stdout. Chosen over a native `wayland-client`/wlr-screencopy binding
-//!   because it gets a working vertical slice immediately and wf-recorder
-//!   is already damage-aware (only encodes on compositor damage), which
-//!   gives us "skip encoding when nothing changed" for free.
-//! - Windows: shells out to `ffmpeg -f gdigrab` with the same encoder
-//!   settings, as the pragmatic first cut called for in the task (DXGI
-//!   Desktop Duplication is the better long-term capture path but a native
-//!   binding was out of scope for this session's time budget).
-//! - Input injection (`/dev/uinput` etc.) is NOT implemented yet — see
-//!   `inject` below. Capture+encode+relay is the part that is wired up and
-//!   tested end to end.
-//!
-//! Framing: the encoder is asked for Access Unit Delimiter NALs
-//! (`x264-params=aud=1`), so the byte stream naturally splits into access
-//! units at each `00 00 00 01 09` (or `00 00 01 09`) start code. Each AU is
-//! sent as one or more `screen-frame` chunks (`part`/`last`) under
-//! [`MAX_CHUNK`] bytes so a single chunk never risks the Noise transport's
-//! frame ceiling once base64 + JSON overhead is added. The server relays
-//! whole AUs with most-recent-wins backpressure, which only works because
-//! we never split a drop across an AU boundary.
-
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -38,15 +9,11 @@ use tokio::process::{Child, Command};
 
 use crate::Runtime;
 
-/// Comfortably under the Noise transport's 65535-byte sealed-frame ceiling
-/// once base64 (~1.34x) and a short JSON envelope are added.
 const MAX_CHUNK: usize = 16 * 1024;
 
 pub struct ScreenSession {
     child: Option<Child>,
     monitor: u64,
-    /// Encoder choice this session was started with (so a different choice
-    /// in a new `screen-start` restarts capture).
     encoder: String,
     stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -55,9 +22,6 @@ fn spawn_capture_command(monitor: u64, requested: Option<&str>) -> std::io::Resu
     let _ = (monitor, requested);
     #[cfg(target_os = "linux")]
     {
-        // fps: NYX_SCREEN_FPS (5..=60, default 12). Measured on a Pi 5
-        // (720p headless): 12 fps = 62% of one core, 30 fps = 74%, 60 fps
-        // = 101% for libx264 ultrafast via wf-recorder.
         let fps: u32 = std::env::var("NYX_SCREEN_FPS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -75,13 +39,6 @@ fn spawn_capture_command(monitor: u64, requested: Option<&str>) -> std::io::Resu
                 "libx264",
                 "-r",
                 &fps.to_string(),
-                // Force a constant frame rate instead of only encoding on
-                // compositor damage. A real display is damage-driven by
-                // default (cheap, and enough for v1 when the Pi's own UI
-                // changes trigger it); this flag matters for this session's
-                // test rig, where the virtual headless display behind the
-                // view/control session can otherwise sit at zero damage
-                // forever and never produce a frame to measure.
                 "-D",
                 "-p",
                 "preset=ultrafast",
@@ -98,21 +55,6 @@ fn spawn_capture_command(monitor: u64, requested: Option<&str>) -> std::io::Resu
     }
     #[cfg(target_os = "windows")]
     {
-        // DXGI Desktop Duplication via ddagrab: ~28x cheaper than gdigrab
-        // for the same full-desktop capture, and `output_idx` selects a
-        // single monitor.
-        //
-        // Encoder selection. Measured on the dev box (1080p60, live
-        // motion): h264_amf 92% CPU / 506 KB and h264_qsv 84% / 418 KB
-        // against libx264 ultrafast 70% / 357 KB for the same 5 s, because
-        // ddagrab frames have to be downloaded to system memory anyway
-        // (`hwdraw` cannot feed AMF/QSV on this ffmpeg build). So software
-        // stays the default; hardware is opt-in via NYX_SCREEN_ENCODER.
-        // Capture rate. The dominant CPU cost is the GPU->CPU copy
-        // (`hwdownload`) per changed frame: measured on the dev box under
-        // live 1080p motion, 60 fps costs ~56% of a core and 30 fps ~9%,
-        // while an idle screen costs ~0 either way thanks to
-        // `dup_frames=false`. NYX_SCREEN_FPS overrides (default 60).
         let fps: u32 = std::env::var("NYX_SCREEN_FPS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -120,17 +62,44 @@ fn spawn_capture_command(monitor: u64, requested: Option<&str>) -> std::io::Resu
             .unwrap_or(60);
         let gop = (fps * 2).to_string();
         let filter = format!(
-            // dup_frames=false: only encode when the desktop actually
-            // changed (up to `framerate` fps); an idle screen costs nothing.
             "ddagrab=output_idx={monitor}:framerate={fps}:dup_frames=false,hwdownload,format=bgra,format=nv12[v]"
         );
-        let amf = vec!["-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-g", &gop];
-        let qsv = vec!["-c:v", "h264_qsv", "-preset", "veryfast", "-look_ahead", "0", "-g", &gop, "-aud", "1"];
-        let x264 = vec!["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-bf", "0", "-g", &gop, "-x264-params", "aud=1"];
-        // `x264` (default: measured fastest, ~58 fps vs 28 with AMF under
-        // motion), `auto` (first working AMF/QSV, else x264), `amf`, `qsv`.
-        // The server may pick per request (`screen-start.encoder`); the
-        // NYX_SCREEN_ENCODER env var is the fallback.
+        let amf = vec![
+            "-c:v",
+            "h264_amf",
+            "-usage",
+            "ultralowlatency",
+            "-quality",
+            "speed",
+            "-g",
+            &gop,
+        ];
+        let qsv = vec![
+            "-c:v",
+            "h264_qsv",
+            "-preset",
+            "veryfast",
+            "-look_ahead",
+            "0",
+            "-g",
+            &gop,
+            "-aud",
+            "1",
+        ];
+        let x264 = vec![
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-bf",
+            "0",
+            "-g",
+            &gop,
+            "-x264-params",
+            "aud=1",
+        ];
         let preference = requested
             .map(str::to_string)
             .or_else(|| std::env::var("NYX_SCREEN_ENCODER").ok())
@@ -174,17 +143,21 @@ fn spawn_capture_command(monitor: u64, requested: Option<&str>) -> std::io::Resu
     }
 }
 
-/// Check whether a hardware encoder can open a session at all by encoding
-/// one frame of the given ddagrab filtergraph to null.
 #[cfg(target_os = "windows")]
 fn probe_encoder(filter: &str, encoder: &[&str]) -> bool {
     if encoder[1] == "libx264" {
         return true;
     }
     let mut args: Vec<&str> = vec![
-        "-hide_banner", "-loglevel", "error",
-        "-filter_complex", filter,
-        "-map", "[v]", "-frames:v", "3",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-filter_complex",
+        filter,
+        "-map",
+        "[v]",
+        "-frames:v",
+        "3",
     ];
     args.extend_from_slice(encoder);
     args.extend(["-f", "null", "-"]);
@@ -198,8 +171,6 @@ fn probe_encoder(filter: &str, encoder: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-/// Start capturing if not already running (idempotent: a second
-/// `screen-start` while a session is live is a no-op).
 pub(crate) async fn start(rt: &Arc<Runtime>, monitor: u64, requested: Option<String>) {
     let requested = requested.as_deref();
     {
@@ -213,11 +184,6 @@ pub(crate) async fn start(rt: &Arc<Runtime>, monitor: u64, requested: Option<Str
     }
     stop(rt).await;
 
-    // Native path (DXGI duplication + hardware MediaFoundation H.264) is
-    // selected per request with `screen-start.encoder = "native"` (or the
-    // NYX_SCREEN_ENCODER=native env fallback). It uses ~4% of a core vs
-    // ~56% for ffmpeg ddagrab+x264, at ~18 fps (DXGI desktop update pacing)
-    // versus ~58 fps; ffmpeg stays the default for fluid pointer motion.
     #[cfg(target_os = "windows")]
     {
         let choice = requested
@@ -233,7 +199,10 @@ pub(crate) async fn start(rt: &Arc<Runtime>, monitor: u64, requested: Option<Str
                 encoder: "native".into(),
                 stop: Some(stop.clone()),
             });
-            tracing::info!(monitor, "native screen capture starting (WGC + MediaFoundation)");
+            tracing::info!(
+                monitor,
+                "native screen capture starting (WGC + MediaFoundation)"
+            );
             let rt2 = rt.clone();
             tokio::task::spawn_blocking(move || native_loop(rt2, monitor, stop));
             return;
@@ -279,7 +248,6 @@ fn native_loop(rt: Arc<Runtime>, monitor: u64, stop: Arc<std::sync::atomic::Atom
     crate::screen_win::native_loop(rt, monitor, stop);
 }
 
-/// Send one already-complete Annex-B access unit (native path).
 pub(crate) fn send_au_raw(rt: &Runtime, seq: u64, key: bool, au: &[u8]) {
     if au.is_empty() {
         return;
@@ -315,10 +283,6 @@ async fn read_loop(rt: Arc<Runtime>, mut stdout: tokio::process::ChildStdout) {
         };
         au.extend_from_slice(&chunk[..read]);
 
-        // Flush every complete access unit (bytes up to, but not
-        // including, the *next* AUD start code) found so far. The first
-        // AUD in `au` (if any) stays at the front as the start of the AU
-        // currently being accumulated.
         loop {
             let search_from = aud_len_at(&au).unwrap_or(0).max(1);
             match find_aud(&au, search_from) {
@@ -330,18 +294,11 @@ async fn read_loop(rt: Arc<Runtime>, mut stdout: tokio::process::ChildStdout) {
                 None => break,
             }
         }
-
-        // A capture process that produces no new data for a while (e.g.
-        // nothing changed on an idle headless display) is normal; just
-        // keep waiting on the next read.
     }
     tracing::info!("screen capture process exited");
     *rt.screen.lock().await = None;
 }
 
-/// If `data` starts with an Annex-B start code immediately followed by an
-/// Access Unit Delimiter NAL (type 9), returns the length of that start
-/// code + NAL header so the caller can resume searching right after it.
 fn aud_len_at(data: &[u8]) -> Option<usize> {
     if data.len() >= 5 && data[0..3] == [0, 0, 1] && (data[3] & 0x1f) == 9 {
         return Some(4);
@@ -352,9 +309,6 @@ fn aud_len_at(data: &[u8]) -> Option<usize> {
     None
 }
 
-/// Finds the next AUD start code at or after `from`, returning the index of
-/// its first `0x00` byte (i.e. the boundary between the previous access
-/// unit and this one).
 fn find_aud(data: &[u8], from: usize) -> Option<usize> {
     if data.len() < from + 5 {
         return None;
@@ -365,7 +319,11 @@ fn find_aud(data: &[u8], from: usize) -> Option<usize> {
             if data[i + 2] == 1 && (data[i + 3] & 0x1f) == 9 {
                 return Some(i);
             }
-            if data[i + 2] == 0 && i + 5 < data.len() && data[i + 3] == 1 && (data[i + 4] & 0x1f) == 9 {
+            if data[i + 2] == 0
+                && i + 5 < data.len()
+                && data[i + 3] == 1
+                && (data[i + 4] & 0x1f) == 9
+            {
                 return Some(i);
             }
         }
@@ -374,14 +332,17 @@ fn find_aud(data: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// Whether this access unit's bytes contain an IDR slice NAL (type 5) —
-/// i.e. whether the viewer can start decoding cleanly from it.
 fn is_keyframe(au: &[u8]) -> bool {
     let mut i = 0;
     while i + 3 < au.len() {
         let (nal_at, start_len) = if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
             (i + 3, 3)
-        } else if i + 4 < au.len() && au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 0 && au[i + 3] == 1 {
+        } else if i + 4 < au.len()
+            && au[i] == 0
+            && au[i + 1] == 0
+            && au[i + 2] == 0
+            && au[i + 3] == 1
+        {
             (i + 4, 4)
         } else {
             i += 1;
@@ -414,27 +375,25 @@ fn send_au(rt: &Runtime, seq: u64, au: &[u8]) {
         if let Some(tx) = rt.out.lock().expect("out mutex").clone() {
             let _ = tx.send(value);
         } else {
-            // Not connected right now; screen frames are real-time only
-            // and are not queued in the outbox like task results are.
             return;
         }
     }
 }
 
-/// Inject a mouse/keyboard event received from a viewer.
-///
-/// Viewer -> agent message fields (`input-event`):
-/// - `kind: "mouse-move"`   `x`,`y` normalized absolute 0..=65535
-/// - `kind: "mouse-button"` `button` 0=left,1=middle,2=right, `down` bool
-/// - `kind: "mouse-wheel"`  `dy` (120 per notch, positive=up), `dx` optional
-/// - `kind: "key"`          `code` (Windows virtual-key code, u16) + `down` bool,
-///                          or `text` (paste/typing of arbitrary unicode)
 pub fn inject(value: &Value) {
     let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
     match kind {
         "mouse-move" => {
-            let x = value.get("x").and_then(Value::as_u64).unwrap_or(0).min(65535) as u32;
-            let y = value.get("y").and_then(Value::as_u64).unwrap_or(0).min(65535) as u32;
+            let x = value
+                .get("x")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(65535) as u32;
+            let y = value
+                .get("y")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(65535) as u32;
             platform::mouse_move(x, y);
         }
         "mouse-button" => {
@@ -471,11 +430,10 @@ pub fn inject(value: &Value) {
 #[cfg(target_os = "windows")]
 mod platform {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-        VIRTUAL_KEY,
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+        KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
     };
 
     fn send(input: INPUT) {
@@ -501,9 +459,12 @@ mod platform {
     }
 
     pub fn mouse_move(x: u32, y: u32) {
-        // normalized absolute 0..65535 -> 0..65535 is directly what
-        // MOUSEEVENTF_ABSOLUTE expects in the 0..65535 virtual-screen space
-        let input = mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, x as i32, y as i32, 0);
+        let input = mouse(
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+            x as i32,
+            y as i32,
+            0,
+        );
         send(input);
     }
 
@@ -559,11 +520,21 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    pub fn mouse_move(x: u32, y: u32) { crate::input_linux::mouse_move(x, y) }
-    pub fn mouse_button(button: u8, down: bool) { crate::input_linux::mouse_button(button, down) }
-    pub fn mouse_wheel(dx: i32, dy: i32) { crate::input_linux::mouse_wheel(dx, dy) }
-    pub fn key(code: u16, down: bool) { crate::input_linux::key(code, down) }
-    pub fn text(text: &str) { crate::input_linux::text(text) }
+    pub fn mouse_move(x: u32, y: u32) {
+        crate::input_linux::mouse_move(x, y)
+    }
+    pub fn mouse_button(button: u8, down: bool) {
+        crate::input_linux::mouse_button(button, down)
+    }
+    pub fn mouse_wheel(dx: i32, dy: i32) {
+        crate::input_linux::mouse_wheel(dx, dy)
+    }
+    pub fn key(code: u16, down: bool) {
+        crate::input_linux::key(code, down)
+    }
+    pub fn text(text: &str) {
+        crate::input_linux::text(text)
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -575,16 +546,16 @@ mod platform {
     pub fn text(_text: &str) {}
 }
 
-
-/// Probe which displays can be captured. Windows: try `ddagrab` output
-/// indices 0..8 with a single frame and report the ones that work, with
-/// their resolution parsed from ffmpeg's log. Other platforms: one entry.
 pub(crate) async fn probe_monitors(encoder: Option<&str>) -> Vec<Value> {
     #[cfg(target_os = "windows")]
     {
         let native = encoder
             .map(|v| v.eq_ignore_ascii_case("native"))
-            .or_else(|| std::env::var("NYX_SCREEN_ENCODER").ok().map(|v| v.eq_ignore_ascii_case("native")))
+            .or_else(|| {
+                std::env::var("NYX_SCREEN_ENCODER")
+                    .ok()
+                    .map(|v| v.eq_ignore_ascii_case("native"))
+            })
             .unwrap_or(false);
         if native {
             return crate::screen_win::probe_monitors();
@@ -619,7 +590,9 @@ pub(crate) async fn probe_monitors(encoder: Option<&str>) -> Vec<Value> {
             }));
         }
         if found.is_empty() {
-            found.push(json!({ "index": 0, "name": "desktop", "width": 0, "height": 0, "primary": true }));
+            found.push(
+                json!({ "index": 0, "name": "desktop", "width": 0, "height": 0, "primary": true }),
+            );
         }
         found
     }

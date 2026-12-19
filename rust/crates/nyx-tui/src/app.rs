@@ -1,6 +1,3 @@
-//! Pure UI state for the nyx terminal console — no I/O here so it can be
-//! unit-tested with ratatui's `TestBackend`.
-
 use ratatui::widgets::ListState;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -21,14 +18,23 @@ pub struct AgentRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
     Main,
-    /// live PTY/line session with one agent (`a` / Enter on the list).
-    Attach { agent: String, mode: String, text: String },
-    /// agent log ring buffer (`l`).
-    Logs { agent: String, lines: Vec<String> },
-    /// playbook run snapshot (`p`).
-    Playbook { text: String },
-    /// monitor picker for `s`: choose which display to view.
-    Monitors { agent: String, monitors: Vec<MonitorRow>, encoder: String },
+    Attach {
+        agent: String,
+        mode: String,
+        text: String,
+    },
+    Logs {
+        agent: String,
+        lines: Vec<String>,
+    },
+    Playbook {
+        text: String,
+    },
+    Monitors {
+        agent: String,
+        monitors: Vec<MonitorRow>,
+        encoder: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -47,13 +53,9 @@ pub struct MonitorRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputMode {
     Normal,
-    /// vim-style `/` fuzzy filter over the agent list.
     Search(String),
-    /// command prompt for the selected agents.
     Command(String),
-    /// tag filter prompt.
     TagFilter(String),
-    /// destructive action confirmation; the string names the action.
     Confirm(String),
     Help,
 }
@@ -70,7 +72,6 @@ pub struct OutputEntry {
 #[derive(Debug)]
 pub struct App {
     pub agents: Vec<AgentRow>,
-    /// indices into `agents` that pass the active search + tag filter.
     pub visible: Vec<usize>,
     pub selected: Vec<String>,
     pub list_state: ListState,
@@ -81,15 +82,12 @@ pub struct App {
     pub output_state: ListState,
     pub status: String,
     pub connected: bool,
-    /// (task id, agent id, cmd) for tasks still polling for completion.
     pub pending: Vec<(u64, String, String)>,
     pub show_splash: bool,
-    /// when the splash appeared; it auto-dismisses after ~1.6 s.
     pub splash_at: Option<std::time::Instant>,
     pub quit: bool,
     pub screen: Screen,
     pub attach_pending: Option<String>,
-    /// Encoder chosen in the screen picker (empty = agent default).
     pub screen_encoder: String,
 }
 
@@ -104,7 +102,6 @@ pub fn banner() -> Vec<&'static str> {
     ]
 }
 
-/// The tagline shown under the splash banner.
 pub const TAGLINE: &str = "terminal fleet console";
 
 impl App {
@@ -136,10 +133,8 @@ impl App {
     pub fn set_agents(&mut self, mut agents: Vec<AgentRow>) {
         agents.sort_by(|a, b| a.id.cmp(&b.id));
         self.agents = agents;
-        // drop selections that no longer exist (HashSet: retain against a Vec
-        // is O(n*m), which is seconds of UI stall for 10k agents when all are
-        // selected and a fresh list arrives)
-        let ids: std::collections::HashSet<&str> = self.agents.iter().map(|a| a.id.as_str()).collect();
+        let ids: std::collections::HashSet<&str> =
+            self.agents.iter().map(|a| a.id.as_str()).collect();
         self.selected.retain(|id| ids.contains(id.as_str()));
         self.recompute_visible();
     }
@@ -156,14 +151,8 @@ impl App {
                     .as_ref()
                     .map(|t| a.tags.iter().any(|x| x == t))
                     .unwrap_or(true);
-                let hay = format!(
-                    "{} {} {} {}",
-                    a.id,
-                    a.host,
-                    a.user,
-                    a.tags.join(" ")
-                )
-                .to_lowercase();
+                let hay =
+                    format!("{} {} {} {}", a.id, a.host, a.user, a.tags.join(" ")).to_lowercase();
                 let search_ok = needle.is_empty() || hay.contains(&needle);
                 tag_ok && search_ok
             })
@@ -209,7 +198,9 @@ impl App {
         if !self.selected.is_empty() {
             self.selected.clone()
         } else {
-            self.current_agent().map(|a| vec![a.id.clone()]).unwrap_or_default()
+            self.current_agent()
+                .map(|a| vec![a.id.clone()])
+                .unwrap_or_default()
         }
     }
 
@@ -232,10 +223,10 @@ impl App {
         Some((cmd, targets))
     }
 
-    /// Append raw PTY bytes to the attach buffer, stripping ANSI CSI sequences
-    /// and handling backspace/carriage-return crudely.
     pub fn push_pty(&mut self, bytes: &[u8]) {
-        let Screen::Attach { text, .. } = &mut self.screen else { return };
+        let Screen::Attach { text, .. } = &mut self.screen else {
+            return;
+        };
         for ch in String::from_utf8_lossy(bytes).chars() {
             match ch {
                 '\r' => {}
@@ -247,7 +238,6 @@ impl App {
                 c => text.push(c),
             }
         }
-        // strip CSI/OSC-style sequences starting with ESC up to the next final byte
         let mut out = String::with_capacity(text.len());
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
@@ -281,12 +271,23 @@ impl App {
         *text = out;
         if text.len() > 200_000 {
             let cut = text.len() - 200_000;
-            let cut = text.char_indices().map(|(i, _)| i).find(|i| *i >= cut).unwrap_or(cut);
+            let cut = text
+                .char_indices()
+                .map(|(i, _)| i)
+                .find(|i| *i >= cut)
+                .unwrap_or(cut);
             text.drain(..cut);
         }
     }
 
-    pub fn record_output(&mut self, agent: String, cmd: String, text: String, exit_code: Option<i64>, done: bool) {
+    pub fn record_output(
+        &mut self,
+        agent: String,
+        cmd: String,
+        text: String,
+        exit_code: Option<i64>,
+        done: bool,
+    ) {
         if let Some(pos) = self
             .outputs
             .iter()
@@ -329,9 +330,30 @@ mod tests {
 
     fn sample() -> Vec<AgentRow> {
         vec![
-            AgentRow { id: "pi-1".into(), host: "192.168.10.121".into(), user: "pi".into(), tags: vec!["lab".into(), "pi5".into()], transport: "tcp".into(), online: true },
-            AgentRow { id: "pi-2".into(), host: "192.168.10.122".into(), user: "pi".into(), tags: vec!["lab".into()], transport: "tcp".into(), online: true },
-            AgentRow { id: "win-1".into(), host: "192.168.10.50".into(), user: "ahmet".into(), tags: vec!["desktop".into()], transport: "ws".into(), online: false },
+            AgentRow {
+                id: "pi-1".into(),
+                host: "192.168.10.121".into(),
+                user: "pi".into(),
+                tags: vec!["lab".into(), "pi5".into()],
+                transport: "tcp".into(),
+                online: true,
+            },
+            AgentRow {
+                id: "pi-2".into(),
+                host: "192.168.10.122".into(),
+                user: "pi".into(),
+                tags: vec!["lab".into()],
+                transport: "tcp".into(),
+                online: true,
+            },
+            AgentRow {
+                id: "win-1".into(),
+                host: "192.168.10.50".into(),
+                user: "ahmet".into(),
+                tags: vec!["desktop".into()],
+                transport: "ws".into(),
+                online: false,
+            },
         ]
     }
 
@@ -369,7 +391,10 @@ mod tests {
         app.toggle_select_current();
         app.move_cursor(1);
         app.toggle_select_current();
-        assert_eq!(app.target_ids(), vec!["pi-1".to_string(), "pi-2".to_string()]);
+        assert_eq!(
+            app.target_ids(),
+            vec!["pi-1".to_string(), "pi-2".to_string()]
+        );
     }
 
     #[test]

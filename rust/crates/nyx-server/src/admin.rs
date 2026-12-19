@@ -1,4 +1,3 @@
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,8 +16,6 @@ use crate::admin_auth::{new_nonce, AuthorizedKeys};
 use crate::AppState;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
-/// Quiet window used to merge agent-list change notifications before pushing
-/// the (potentially multi-megabyte) fleet list to an admin client.
 const FLEET_COALESCE: Duration = Duration::from_millis(400);
 
 pub async fn upgrade(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
@@ -59,9 +56,6 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
     state.register_pty_admin(conn_id, pty_tx, event_tx);
     let mut changes = state.registry.subscribe_changes();
     let mut attached: Option<String> = None;
-    // Forwarder task for the currently-attached screen stream, if any (see
-    // `admin-screen-attach`/`admin-screen-detach` below). Replacing or
-    // dropping this aborts the previous forwarder.
     let mut screen_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut screen_agent: Option<String> = None;
     let mut authed = false;
@@ -124,16 +118,11 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
             }
             changed = changes.recv(), if authed => {
                 if changed.is_err() {
-                    // lagged or closed; keep going on lagged, break on closed
                     if matches!(changed, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                         break;
                     }
                     continue;
                 }
-                // Coalesce bursts: a fleet connecting or flapping fires one
-                // change per agent, and with 10k agents each list is >1 MB.
-                // Wait for a quiet window (bounded, so continuous churn still
-                // refreshes) and send the latest list once.
                 let quiet = sleep(FLEET_COALESCE);
                 tokio::pin!(quiet);
                 let max_wait = sleep(FLEET_COALESCE * 4);
@@ -267,14 +256,17 @@ pub fn push_reconfigure(
                     let rest = &http[scheme_end..];
                     let host = rest.split('/').next().unwrap_or(rest);
                     if scheme.contains("https") || scheme.contains("http") {
-                        // Keep https/http proxy origins whole; ws-only excerpts
-                        // are stripped down to the host part below.
                         let ws = config.get("wsUrl").and_then(Value::as_str).unwrap_or("");
                         if ws.starts_with("wss://") || http.starts_with("https://") {
                             return Some(http.trim_end_matches('/').to_string());
                         }
                     }
-                    Some(host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host).to_string())
+                    Some(
+                        host.rsplit_once(':')
+                            .map(|(h, _)| h)
+                            .unwrap_or(host)
+                            .to_string(),
+                    )
                 })
                 .filter(|value| !value.is_empty())
         })
@@ -1118,7 +1110,10 @@ async fn handle_request(
             true
         }
         "admin-screen-attach" => {
-            let Some(agent) = value.get("agent").and_then(Value::as_str).map(str::to_string)
+            let Some(agent) = value
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(str::to_string)
             else {
                 return send(
                     out,
@@ -1145,11 +1140,6 @@ async fn handle_request(
                 }
             }
             let mut rx = state.screen_subscribe(&agent);
-            // Bounded channel in front of the ws writer. `try_send` failing
-            // means the network is behind: drop the whole current AU and
-            // skip everything until the next keyframe, so the decoder never
-            // sees a broken inter-frame chain (which is what left stale
-            // cursor pixels on screen before).
             let (relay_tx, mut relay_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
             let writer_out = out.clone();
             tokio::spawn(async move {
@@ -1213,7 +1203,8 @@ async fn handle_request(
             };
             if state.is_connected(agent) {
                 let request = value.get("request").cloned().unwrap_or(Value::Null);
-                let mut frame = json!({ "type": nyx_protocol::msg::SCREEN_MONITORS, "request": request });
+                let mut frame =
+                    json!({ "type": nyx_protocol::msg::SCREEN_MONITORS, "request": request });
                 if let Some(encoder) = value.get("encoder").and_then(Value::as_str) {
                     frame["encoder"] = json!(encoder);
                 }
@@ -1227,8 +1218,7 @@ async fn handle_request(
             }
             if let Some(agent) = screen_agent.take() {
                 if state.is_connected(&agent) {
-                    state
-                        .send_to_agent(&agent, &json!({ "type": nyx_protocol::msg::SCREEN_STOP }));
+                    state.send_to_agent(&agent, &json!({ "type": nyx_protocol::msg::SCREEN_STOP }));
                 }
             }
             send(
@@ -1246,7 +1236,9 @@ async fn handle_request(
             }
             let mut frame = json!({ "type": nyx_protocol::msg::INPUT_EVENT });
             if let (Some(dest), Some(src)) = (frame.as_object_mut(), value.as_object()) {
-                for key in ["kind", "x", "y", "button", "pressed", "code", "down", "dx", "dy", "text"] {
+                for key in [
+                    "kind", "x", "y", "button", "pressed", "code", "down", "dx", "dy", "text",
+                ] {
                     if let Some(field) = src.get(key) {
                         dest.insert(key.to_string(), field.clone());
                     }

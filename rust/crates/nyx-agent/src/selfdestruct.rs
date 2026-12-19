@@ -1,8 +1,3 @@
-
-/// True when `path_text` names something that isn't really a file to
-/// remove: an already-deleted inode (Linux appends `(deleted)` to the
-/// `/proc/self/exe` link once the backing file is gone) or an in-memory
-/// `memfd` image that was never on disk to begin with.
 fn should_skip(path_text: &str) -> bool {
     path_text.contains("(deleted)") || path_text.starts_with("/memfd:")
 }
