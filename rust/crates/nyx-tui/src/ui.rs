@@ -22,6 +22,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Screen::Logs { .. } => return draw_logs(frame, app),
         Screen::Playbook { .. } => return draw_playbook(frame, app),
         Screen::Monitors { .. } => return draw_monitors(frame, app),
+        Screen::Text { .. } => return draw_text(frame, app),
         Screen::Main => {}
     }
     let area = frame.area();
@@ -45,6 +46,27 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let InputMode::Help = app.mode {
         draw_help(frame, area);
     }
+}
+
+fn draw_text(frame: &mut Frame, app: &App) {
+    let Screen::Text { title, lines, scroll } = &app.screen else {
+        return;
+    };
+    let area = frame.area();
+    let visible = area.height.saturating_sub(3) as usize;
+    let max_scroll = lines.len().saturating_sub(visible);
+    let scroll = (*scroll).min(max_scroll);
+    let body: Vec<Line> = lines
+        .iter()
+        .skip(scroll)
+        .take(visible)
+        .map(|l| Line::from(Span::raw(l.as_str())))
+        .collect();
+    let title = format!(" {title}  (j/k scroll, q/Esc close) ");
+    frame.render_widget(
+        Paragraph::new(body).block(Block::default().borders(Borders::ALL).title(title)),
+        area,
+    );
 }
 
 fn draw_splash(frame: &mut Frame) {
@@ -186,6 +208,14 @@ fn draw_filter(frame: &mut Frame, area: Rect, app: &App) {
             Span::raw(text.clone()),
             Span::styled("_", Style::default().fg(ACCENT)),
         ]),
+        InputMode::Palette(text) => Line::from(vec![
+            Span::styled(
+                format!(" : ({} target) ", app.target_ids().join(",")),
+                Style::default().fg(ACCENT),
+            ),
+            Span::raw(text.clone()),
+            Span::styled("_", Style::default().fg(ACCENT)),
+        ]),
         InputMode::Confirm(text) => Line::from(Span::styled(
             format!(" {text} — y to confirm, Esc to cancel"),
             Style::default().fg(WARN),
@@ -257,9 +287,10 @@ fn draw_output(frame: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn draw_attach(frame: &mut Frame, app: &App) {
-    let Screen::Attach { agent, mode, text } = &app.screen else {
+    let Screen::Attach { agent, mode, text, .. } = &app.screen else {
         return;
     };
+    let line_mode = mode.eq_ignore_ascii_case("line");
     let area = frame.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -269,6 +300,11 @@ fn draw_attach(frame: &mut Frame, app: &App) {
             Constraint::Length(1),
         ])
         .split(area);
+    let hint = if line_mode {
+        "   Esc detach"
+    } else {
+        "   Ctrl+] detach"
+    };
     let title = Line::from(vec![
         Span::styled(
             " ATTACH ",
@@ -279,22 +315,31 @@ fn draw_attach(frame: &mut Frame, app: &App) {
         ),
         Span::raw(format!(" {agent}  ")),
         Span::styled(format!("[{mode}]"), Style::default().fg(WARN)),
-        Span::styled("   Ctrl+] detach", Style::default().fg(DIM)),
+        Span::styled(hint, Style::default().fg(DIM)),
     ]);
     frame.render_widget(Paragraph::new(title), chunks[0]);
     let visible_lines = chunks[1].height.saturating_sub(2) as usize;
-    let all: Vec<&str> = text.split('\n').collect();
-    let start = all.len().saturating_sub(visible_lines);
-    let body: Vec<Line> = all[start..].iter().map(|l| Line::from(*l)).collect();
+    let mut lines: Vec<String> = if line_mode {
+        text.lines().map(str::to_string).collect()
+    } else {
+        text.split('\n').map(str::to_string).collect()
+    };
+    if line_mode {
+        lines.push(format!("> {}", app.line_input));
+    }
+    let start = lines.len().saturating_sub(visible_lines);
+    let body: Vec<Line> = lines[start..].iter().map(|l| Line::from(l.as_str())).collect();
     frame.render_widget(
         Paragraph::new(body).block(Block::default().borders(Borders::ALL).title(" terminal ")),
         chunks[1],
     );
+    let footer = if line_mode {
+        " line mode: each Enter runs one command; type exit or /detach to leave"
+    } else {
+        " keys go straight to the agent's shell; type `exit` or press Ctrl+] to detach"
+    };
     frame.render_widget(
-        Paragraph::new(Span::styled(
-            " keys go straight to the agent's shell; type `exit` or press Ctrl+] to detach",
-            Style::default().fg(DIM),
-        )),
+        Paragraph::new(Span::styled(footer, Style::default().fg(DIM))),
         chunks[2],
     );
 }
@@ -379,10 +424,11 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     let hint = match &app.mode {
         InputMode::Search(_) => "Enter: apply  Esc: cancel",
         InputMode::Command(_) => "Enter: run  Esc: cancel",
+        InputMode::Palette(_) => "Enter: run  Esc: cancel  ?: help",
         InputMode::TagFilter(_) => "Enter: apply  Esc: cancel",
         InputMode::Confirm(_) => "y: confirm  Esc/n: cancel",
         InputMode::Help => "any key: close",
-        InputMode::Normal => "Space: select  c: cmd  a: attach  l: logs  p: playbook  s: screen  u: uninstall  v: revoke  x: reset  /: search  ?: help  q: quit",
+        InputMode::Normal => "Space: select  c: cmd  :: palette  a: attach  l: logs  p: playbook  s: screen  u: uninstall  v: revoke  x: reset  /: search  ?: help  q: quit",
     };
     let line = Line::from(vec![
         Span::styled(format!(" {} ", app.status), Style::default().fg(ACCENT)),
@@ -402,11 +448,12 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         Line::from("  Space         toggle select agent (multi-select)"),
         Line::from("  Esc           clear selection"),
         Line::from("  c             send command to selected (or cursor) agents"),
+        Line::from("  :             command palette (provision, download, enroll, topics, ...)"),
         Line::from("  /             vim-style search/filter agents"),
         Line::from("  n / N         next / previous match"),
         Line::from("  t             filter by tag"),
         Line::from("  r             refresh agent list"),
-        Line::from("  a / Enter     attach: live shell (PTY) on cursor agent"),
+        Line::from("  a / Enter     attach: live shell (PTY) or line mode on cursor agent"),
         Line::from("  l             show cursor agent's logs"),
         Line::from("  p             run a playbook YAML on selected agents"),
         Line::from("  s             open native screen viewer (nyx-view), pick a monitor"),
@@ -591,11 +638,51 @@ mod tests {
     }
 
     #[test]
+    fn palette_prompt_renders() {
+        let mut app = sample_app();
+        app.toggle_select_current();
+        app.mode = InputMode::Palette("provision ws".into());
+        let out = render(&mut app, 90, 20);
+        assert!(out.contains(": (pi-1 target)"), "palette prompt missing:\n{out}");
+        assert!(out.contains("provision ws"), "palette text missing:\n{out}");
+    }
+
+    #[test]
+    fn text_screen_scrolls_and_closes() {
+        let mut app = sample_app();
+        app.screen = crate::app::Screen::Text {
+            title: "batch summary".into(),
+            lines: vec!["line zero".into(), "line one".into()],
+            scroll: 0,
+        };
+        let out = render(&mut app, 80, 10);
+        assert!(out.contains("batch summary"));
+        assert!(out.contains("line zero"));
+    }
+
+    #[test]
+    fn attach_line_mode_shows_input_and_footer() {
+        let mut app = sample_app();
+        app.screen = crate::app::Screen::Attach {
+            agent: "pi-1".into(),
+            mode: "line".into(),
+            text: "hello".into(),
+        };
+        app.line_input = "uptime".into();
+        let out = render(&mut app, 90, 12);
+        assert!(out.contains("[line]"), "line badge missing:\n{out}");
+        assert!(out.contains("> uptime"), "line input missing:\n{out}");
+        assert!(out.contains("line mode"), "line footer missing:\n{out}");
+        assert!(out.contains("Esc detach"), "line detach hint missing:\n{out}");
+    }
+
+    #[test]
     fn help_overlay_lists_keys() {
         let mut app = sample_app();
         app.mode = InputMode::Help;
         let out = render(&mut app, 90, 30);
         assert!(out.contains("Keybindings"));
         assert!(out.contains("vim-style search"));
+        assert!(out.contains("command palette"));
     }
 }

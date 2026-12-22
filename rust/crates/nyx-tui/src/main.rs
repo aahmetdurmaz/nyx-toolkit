@@ -1,4 +1,5 @@
 mod app;
+mod palette;
 mod ui;
 
 use std::io::Write;
@@ -24,6 +25,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use app::{AgentRow, App, InputMode, MonitorRow, Screen};
+use palette::Parsed;
 
 #[derive(Parser, Debug)]
 #[command(about = "nyx interactive terminal console")]
@@ -135,8 +137,11 @@ enum Incoming {
         agent: String,
         ok: bool,
         mode: String,
+        host: String,
+        transport: String,
         error: String,
     },
+    DetachResult,
     PtyOut(Vec<u8>),
     PtyClosed(String),
     Logs {
@@ -148,7 +153,15 @@ enum Incoming {
         agent: String,
         monitors: Vec<MonitorRow>,
     },
-    Action(String),
+    SessionMode {
+        agent: String,
+        transport: String,
+        mode: String,
+    },
+    PaletteResult {
+        kind: String,
+        value: serde_json::Value,
+    },
     Error(String),
     Closed,
 }
@@ -287,6 +300,11 @@ fn parse_incoming(text: &str) -> Option<Incoming> {
                 .unwrap_or("")
                 .to_string(),
         },
+        "admin-detach-result" => Incoming::DetachResult,
+        "admin-batch-summary-result" => Incoming::PaletteResult {
+            kind: "admin-batch-summary-result".to_string(),
+            value,
+        },
         "admin-batch-result" => Incoming::BatchResult {
             batch: value.get("batch").and_then(Value::as_u64),
             agents: value.get("agents").and_then(Value::as_u64).unwrap_or(0),
@@ -302,6 +320,16 @@ fn parse_incoming(text: &str) -> Option<Incoming> {
                 .get("mode")
                 .and_then(Value::as_str)
                 .unwrap_or("pty")
+                .to_string(),
+            host: value
+                .get("host")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            transport: value
+                .get("transport")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
                 .to_string(),
             error: value
                 .get("error")
@@ -364,27 +392,50 @@ fn parse_incoming(text: &str) -> Option<Incoming> {
                 monitors,
             }
         }
-        "admin-uninstall-result" => Incoming::Action(format!(
-            "uninstalled {} (removed={})",
-            value.get("agent").and_then(Value::as_str).unwrap_or("?"),
-            value
-                .get("removed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        )),
-        "admin-revoke-result" => Incoming::Action(format!(
-            "revoked {} (revoked={})",
-            value.get("agent").and_then(Value::as_str).unwrap_or("?"),
-            value
-                .get("revoked")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        )),
-        "admin-reset-result" => Incoming::Action(format!(
-            "reset {} ok={}",
-            value.get("agent").and_then(Value::as_str).unwrap_or("?"),
-            value.get("ok").and_then(Value::as_bool).unwrap_or(false)
-        )),
+        "admin-session-mode" => Incoming::SessionMode {
+            agent: value
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            transport: value
+                .get("transport")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            mode: value
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("line")
+                .to_string(),
+        },
+        "admin-download-result"
+        | "admin-downloads-result"
+        | "admin-download-status-result"
+        | "admin-provision-result"
+        | "admin-provisioning-result"
+        | "admin-agent-config-result"
+        | "admin-enroll-result"
+        | "admin-sessions-result"
+        | "admin-topics-result"
+        | "admin-history-result"
+        | "admin-publish-result"
+        | "admin-subscribe-result"
+        | "admin-subscriptions-result"
+        | "admin-devices-result"
+        | "admin-device-add-result"
+        | "admin-device-test-result"
+        | "admin-device-rm-result"
+        | "admin-uninstall-result"
+        | "admin-revoke-result"
+        | "admin-reset-result" => Incoming::PaletteResult {
+            kind: value
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            value,
+        },
         "admin-playbook-run-result" | "admin-playbook-status-result" => {
             let run = value.get("run").cloned().unwrap_or(Value::Null);
             let mut text = String::new();
@@ -579,19 +630,83 @@ fn handle_incoming(app: &mut App, msg: Incoming) {
             agent,
             ok,
             mode,
+            host,
+            transport,
             error,
         } => {
             app.attach_pending = None;
             if ok {
+                let mode = if mode.eq_ignore_ascii_case("line") {
+                    "line".to_string()
+                } else {
+                    "pty".to_string()
+                };
                 app.screen = Screen::Attach {
                     agent: agent.clone(),
                     mode: mode.clone(),
                     text: String::new(),
                 };
-                app.status = format!("attached to {agent} ({mode})");
+                app.line_input.clear();
+                if mode == "line" {
+                    app.status = format!("attached to {agent} ({host}) [{transport}]: line mode — type commands, /detach to leave");
+                } else {
+                    app.status = format!("attached to {agent} ({host}) [{transport}]: pty mode — Ctrl+] to detach");
+                }
             } else {
                 app.status = format!("attach to {agent} failed: {error}");
             }
+        }
+        Incoming::DetachResult => {
+            let was_attach = matches!(app.screen, Screen::Attach { .. });
+            if was_attach {
+                app.screen = Screen::Main;
+            }
+        }
+        Incoming::SessionMode {
+            agent,
+            transport,
+            mode,
+        } => {
+            if let Screen::Attach { agent: current, mode: current_mode, .. } = &mut app.screen {
+                if *current == agent {
+                    let line = mode.eq_ignore_ascii_case("line");
+                    let next = if line { "line" } else { "pty" };
+                    if current_mode != next {
+                        *current_mode = next.to_string();
+                        app.line_input.clear();
+                        app.status = if line {
+                            format!("{agent} ({transport}): channel changed — line mode (each line is a command)")
+                        } else {
+                            format!("{agent} ({transport}): channel changed — interactive pty mode")
+                        };
+                    }
+                }
+            }
+        }
+        Incoming::PaletteResult { kind, value } => {
+            let (title, lines) = palette::format_result(&value);
+            if kind == "admin-batch-summary-result" {
+                let rows = value
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for row in &rows {
+                    let agent = row
+                        .get("agent")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let state = row.get("state").and_then(Value::as_str).unwrap_or("");
+                    let exit = row.get("exitCode").and_then(Value::as_i64);
+                    let output = row.get("output").and_then(Value::as_str).unwrap_or("");
+                    let done = matches!(state, "done" | "error" | "timeout" | "unknown");
+                    app.record_output(agent, format!("batch {}", app.last_batch.unwrap_or(0)), output.to_string(), exit, done);
+                }
+                app.status = format!("batch summary: {} rows", rows.len());
+                return;
+            }
+            app.screen = Screen::Text { title, lines, scroll: 0 };
         }
         Incoming::PtyOut(bytes) => app.push_pty(&bytes),
         Incoming::PtyClosed(agent) => {
@@ -620,13 +735,11 @@ fn handle_incoming(app: &mut App, msg: Incoming) {
                 encoder: String::new(),
             };
         }
-        Incoming::Action(text) => {
-            app.status = text;
-        }
         Incoming::Error(error) => {
             app.status = format!("error: {error}");
         }
         Incoming::BatchResult { batch, agents } => {
+            app.last_batch = batch;
             app.status = match batch {
                 Some(b) => format!("batch {b} → {agents} agents"),
                 None => "no agents matched".into(),
@@ -657,6 +770,32 @@ async fn handle_key(
     match &app.screen {
         Screen::Logs { .. } | Screen::Playbook { .. } => {
             app.screen = Screen::Main;
+            return Ok(());
+        }
+        Screen::Text { .. } => {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if let Screen::Text { scroll, .. } = &mut app.screen {
+                        *scroll = scroll.saturating_add(1);
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if let Screen::Text { scroll, .. } = &mut app.screen {
+                        *scroll = scroll.saturating_sub(1);
+                    }
+                }
+                KeyCode::Char('g') => {
+                    if let Screen::Text { scroll, .. } = &mut app.screen {
+                        *scroll = 0;
+                    }
+                }
+                KeyCode::Char('G') => {
+                    if let Screen::Text { scroll, .. } = &mut app.screen {
+                        *scroll = usize::MAX / 2;
+                    }
+                }
+                _ => app.screen = Screen::Main,
+            }
             return Ok(());
         }
         Screen::Monitors {
@@ -748,8 +887,9 @@ async fn handle_key(
             }
             return Ok(());
         }
-        Screen::Attach { agent, .. } => {
+        Screen::Attach { agent, mode, .. } => {
             let agent = agent.clone();
+            let line_mode = mode.eq_ignore_ascii_case("line");
             if key.modifiers.contains(KeyModifiers::CONTROL)
                 && matches!(
                     key.code,
@@ -758,7 +898,80 @@ async fn handle_key(
             {
                 let _ = send(sink, &json!({ "type": "admin-detach" })).await;
                 app.screen = Screen::Main;
+                app.line_input.clear();
                 app.status = format!("detached from {agent}");
+                return Ok(());
+            }
+            if line_mode {
+                match key.code {
+                    KeyCode::Esc => {
+                        app.screen = Screen::Main;
+                        app.line_input.clear();
+                        let _ = send(sink, &json!({ "type": "admin-detach" })).await;
+                        app.status = format!("detached from {agent}");
+                    }
+                    KeyCode::Backspace => {
+                        app.line_input.pop();
+                    }
+                    KeyCode::Enter => {
+                        let line = std::mem::take(&mut app.line_input);
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            return Ok(());
+                        }
+                        if matches!(trimmed, "exit" | "quit" | "detach" | "/detach" | ".exit") {
+                            app.screen = Screen::Main;
+                            let _ = send(sink, &json!({ "type": "admin-detach" })).await;
+                            app.status = format!("detached from {agent}");
+                            return Ok(());
+                        }
+                        if trimmed.starts_with('/') {
+                            let line = trimmed.trim_start_matches('/').to_string();
+                            let parsed = palette::parse_command(&line);
+                            match parsed {
+                                Parsed::Detach => {
+                                    app.screen = Screen::Main;
+                                    let _ = send(sink, &json!({ "type": "admin-detach" })).await;
+                                    app.status = format!("detached from {agent}");
+                                    return Ok(());
+                                }
+                                Parsed::List => {
+                                    request_id_inc(request_id);
+                                    let _ = send(
+                                        sink,
+                                        &json!({ "type": "admin-list", "request": *request_id }),
+                                    )
+                                    .await;
+                                    app.line_input.clear();
+                                    return Ok(());
+                                }
+                                other => {
+                                    let target = agent.clone();
+                                    let _ = send_palette(app, &other, vec![target], sink, request_id).await;
+                                    app.line_input.clear();
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        request_id_inc(request_id);
+                        let _ = send(
+                            sink,
+                            &json!({
+                                "type": "admin-run",
+                                "agent": agent,
+                                "cmd": line,
+                                "request": *request_id,
+                            }),
+                        )
+                        .await;
+                    }
+                    KeyCode::Char(c) => {
+                        if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                            app.line_input.push(c);
+                        }
+                    }
+                    _ => {}
+                }
                 return Ok(());
             }
             let bytes: Vec<u8> = match key.code {
@@ -806,6 +1019,10 @@ async fn handle_key(
             } else {
                 app.status = "cancelled".into();
             }
+            return Ok(());
+        }
+        InputMode::Palette(_) => {
+            handle_palette_key(app, key, sink, request_id).await;
             return Ok(());
         }
         InputMode::Search(_) | InputMode::Command(_) | InputMode::TagFilter(_) => {
@@ -918,6 +1135,10 @@ async fn handle_key(
         KeyCode::Char('c') => app.mode = InputMode::Command(String::new()),
         KeyCode::Char('/') => app.mode = InputMode::Search(app.search.clone()),
         KeyCode::Char('t') => app.mode = InputMode::TagFilter(String::new()),
+        KeyCode::Char(':') => {
+            app.mode = InputMode::Palette(String::new());
+            app.status = "palette: type a command (? for help)".into();
+        }
         KeyCode::Char('n') => {
             if !app.search.is_empty() {
                 app.move_cursor(1);
@@ -964,6 +1185,431 @@ async fn send_confirmed(
     )
     .await;
     app.status = format!("{} {}", kind.trim_start_matches("admin-"), agent);
+}
+
+type Sink = futures_util::stream::SplitSink<
+    tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    Message,
+>;
+
+async fn palette_send(sink: &mut Sink, frame: &Value) -> Result<(), ()> {
+    sink.send(Message::Text(frame.to_string().into()))
+        .await
+        .map_err(|_| ())
+}
+
+async fn handle_palette_key(
+    app: &mut App,
+    key: KeyEvent,
+    sink: &mut Sink,
+    request_id: &mut u64,
+) {
+    if key.code == KeyCode::Esc {
+        app.mode = InputMode::Normal;
+        app.status = "palette cancelled".into();
+        return;
+    }
+    if key.code == KeyCode::Enter {
+        let text = match std::mem::replace(&mut app.mode, InputMode::Normal) {
+            InputMode::Palette(text) => text,
+            _ => return,
+        };
+        let parsed = palette::parse_command(&text);
+        let targets = app.palette_targets();
+        let _ = send_palette(app, &parsed, targets, sink, request_id).await;
+        return;
+    }
+    match &mut app.mode {
+        InputMode::Palette(text) => match key.code {
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(ch) => {
+                if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                    text.push(ch);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+pub fn palette_help() -> Vec<String> {
+    vec![
+        "Palette commands (type after `:`) — targets are the selected agents, or the cursor agent".to_string(),
+        "".to_string(),
+        "  list                      refresh the agent list".to_string(),
+        "  attach / detach           open or close a session with the target".to_string(),
+        "  run \"<cmd>\"              run on each target individually".to_string(),
+        "  all \"<cmd>\"              run as one batch across every agent".to_string(),
+        "  tag <name> \"<cmd>\"       run as a batch on agents carrying a tag".to_string(),
+        "  batch [id]                show the batch summary (defaults to the last batch)".to_string(),
+        "  download <path> [k=v ...]  pull a file from the target (chunk= interval= level= ...)".to_string(),
+        "  downloads                 list downloads".to_string(),
+        "  download-status <id>      show one download".to_string(),
+        "  provision [all] <tr>      set transport (ws|poll|dns|mail-imap|mail-pop|tcp)".to_string(),
+        "  provisioning              provisioning records".to_string(),
+        "  config                    show the target's provisioned config".to_string(),
+        "  enroll [ttl] [uses]       create an enrollment token".to_string(),
+        "  sessions                  live sessions".to_string(),
+        "  revoke / uninstall / reset  target destructive actions".to_string(),
+        "  topics                    broker topics".to_string(),
+        "  pub <topic> <cmd|json>    publish a message".to_string(),
+        "  history <topic> [n]       recent messages for a topic".to_string(),
+        "  sub <topic> / unsub <topic>  subscribe or unsubscribe the target".to_string(),
+        "  subs                      the target's subscriptions".to_string(),
+        "  devices                   list devices".to_string(),
+        "  device-add <json>         add a device".to_string(),
+        "  device-test <id>          test a device".to_string(),
+        "  device-rm <id>            remove a device".to_string(),
+        "  playbook <file.yaml>      run a playbook from a YAML file".to_string(),
+        "  playbook-status <run>     show a playbook run".to_string(),
+        "  logs                      show the target's logs".to_string(),
+        "  screen                    open the native screen viewer".to_string(),
+        "  help                      this list".to_string(),
+    ]
+}
+
+async fn send_palette(
+    app: &mut App,
+    parsed: &Parsed,
+    targets: Vec<String>,
+    sink: &mut Sink,
+    request_id: &mut u64,
+) -> Result<(), ()> {
+    let single = targets.first().cloned();
+    match parsed {
+        Parsed::Empty => {
+            app.status = "palette: empty".into();
+        }
+        Parsed::Help => {
+            app.screen = Screen::Text {
+                title: "palette help".into(),
+                lines: palette_help(),
+                scroll: 0,
+            };
+        }
+        Parsed::List => {
+            *request_id += 1;
+            palette_send(sink, &json!({ "type": "admin-list", "request": *request_id })).await?;
+            app.status = "refreshing agent list".into();
+        }
+        Parsed::Attach => {
+            if let Some(agent) = single {
+                if app.attach_pending.is_none() {
+                    *request_id += 1;
+                    app.attach_pending = Some(agent.clone());
+                    app.status = format!("attaching to {agent}…");
+                    palette_send(sink, &json!({ "type": "admin-attach", "agent": agent, "request": *request_id })).await?;
+                }
+            } else {
+                app.status = "attach: no agent selected".into();
+            }
+        }
+        Parsed::Detach => {
+            *request_id += 1;
+            palette_send(sink, &json!({ "type": "admin-detach", "request": *request_id })).await?;
+            app.screen = Screen::Main;
+            app.line_input.clear();
+            app.status = "detaching".into();
+        }
+        Parsed::Run { cmd } => {
+            if targets.is_empty() {
+                app.status = "run: no agent selected".into();
+            } else {
+                for agent in &targets {
+                    *request_id += 1;
+                    palette_send(
+                        sink,
+                        &json!({ "type": "admin-run", "agent": agent, "cmd": cmd, "request": *request_id }),
+                    )
+                    .await?;
+                    app.record_output(agent.clone(), cmd.clone(), String::new(), None, false);
+                }
+                app.status = format!("sent `{cmd}` to {} agent(s)", targets.len());
+            }
+        }
+        Parsed::All { cmd } => {
+            *request_id += 1;
+            palette_send(
+                sink,
+                &json!({ "type": "admin-batch", "target": "all", "cmd": cmd, "request": *request_id }),
+            )
+            .await?;
+            app.status = format!("sending `{cmd}` to all agents…");
+        }
+        Parsed::Tag { tag, cmd } => {
+            *request_id += 1;
+            palette_send(
+                sink,
+                &json!({ "type": "admin-batch", "target": "tag", "tag": tag, "cmd": cmd, "request": *request_id }),
+            )
+            .await?;
+            app.status = format!("sending `{cmd}` to tag `{tag}`…");
+        }
+        Parsed::Batch(id) => {
+            let batch = id.or(app.last_batch);
+            match batch {
+                Some(batch) => {
+                    *request_id += 1;
+                    palette_send(
+                        sink,
+                        &json!({ "type": "admin-batch-summary", "batch": batch, "request": *request_id }),
+                    )
+                    .await?;
+                    app.status = format!("batch {batch} summary…");
+                }
+                None => app.status = "batch: no batch id (run `all` first or give an id)".into(),
+            }
+        }
+        Parsed::Download { path, opts } => {
+            if targets.is_empty() {
+                app.status = "download: no agent selected".into();
+            } else {
+                let params = palette::download_params(opts);
+                for agent in &targets {
+                    *request_id += 1;
+                    let mut frame = json!({
+                        "type": "admin-download",
+                        "agent": agent,
+                        "path": path,
+                        "request": *request_id,
+                    });
+                    if let Value::Object(extra) = params.clone() {
+                        if let Some(object) = frame.as_object_mut() {
+                            object.extend(extra);
+                        }
+                    }
+                    palette_send(sink, &frame).await?;
+                }
+                app.status = format!("requested download of `{path}` from {} agent(s)", targets.len());
+            }
+        }
+        Parsed::Downloads => {
+            *request_id += 1;
+            palette_send(sink, &json!({ "type": "admin-downloads", "request": *request_id })).await?;
+            app.status = "listing downloads".into();
+        }
+        Parsed::DownloadStatus(id) => {
+            *request_id += 1;
+            palette_send(sink, &json!({ "type": "admin-download-status", "id": id, "request": *request_id })).await?;
+            app.status = format!("download {id}");
+        }
+        Parsed::Provision { all, transport } => {
+            if *all {
+                *request_id += 1;
+                palette_send(
+                    sink,
+                    &json!({ "type": "admin-provision", "agent": "all", "transport": transport, "request": *request_id }),
+                )
+                .await?;
+                app.status = format!("provisioning all agents -> {transport}");
+            } else if targets.is_empty() {
+                app.status = "provision: no agent selected".into();
+            } else {
+                for agent in &targets {
+                    *request_id += 1;
+                    palette_send(
+                        sink,
+                        &json!({ "type": "admin-provision", "agent": agent, "transport": transport, "request": *request_id }),
+                    )
+                    .await?;
+                }
+                app.status = format!("provisioning {} agent(s) -> {transport}", targets.len());
+            }
+        }
+        Parsed::Provisioning => {
+            *request_id += 1;
+            palette_send(sink, &json!({ "type": "admin-provisioning", "request": *request_id })).await?;
+            app.status = "listing provisioning records".into();
+        }
+        Parsed::Config => {
+            if let Some(agent) = single {
+                *request_id += 1;
+                palette_send(sink, &json!({ "type": "admin-agent-config", "agent": agent, "request": *request_id })).await?;
+                app.status = format!("config of {agent}");
+            } else {
+                app.status = "config: no agent selected".into();
+            }
+        }
+        Parsed::Enroll { ttl, uses } => {
+            *request_id += 1;
+            palette_send(sink, &json!({ "type": "admin-enroll", "ttl": ttl, "uses": uses, "request": *request_id })).await?;
+            app.status = "creating enrollment token…".into();
+        }
+        Parsed::Sessions => {
+            *request_id += 1;
+            palette_send(sink, &json!({ "type": "admin-sessions", "request": *request_id })).await?;
+            app.status = "listing sessions".into();
+        }
+        Parsed::Revoke => {
+            if targets.is_empty() {
+                app.status = "revoke: no agent selected".into();
+            } else {
+                for agent in &targets {
+                    *request_id += 1;
+                    palette_send(sink, &json!({ "type": "admin-revoke", "agent": agent, "request": *request_id })).await?;
+                }
+                app.status = format!("revoking {} agent(s)", targets.len());
+            }
+        }
+        Parsed::Uninstall => {
+            if targets.is_empty() {
+                app.status = "uninstall: no agent selected".into();
+            } else {
+                for agent in &targets {
+                    *request_id += 1;
+                    palette_send(sink, &json!({ "type": "admin-uninstall", "agent": agent, "request": *request_id })).await?;
+                }
+                app.status = format!("uninstalling {} agent(s)", targets.len());
+            }
+        }
+        Parsed::Reset => {
+            if targets.is_empty() {
+                app.status = "reset: no agent selected".into();
+            } else {
+                for agent in &targets {
+                    *request_id += 1;
+                    palette_send(sink, &json!({ "type": "admin-reset", "agent": agent, "request": *request_id })).await?;
+                }
+                app.status = format!("resetting {} agent(s)", targets.len());
+            }
+        }
+        Parsed::Publish { topic, body } => {
+            let payload = if let Ok(value) = serde_json::from_str::<Value>(body) {
+                value
+            } else {
+                json!({ "cmd": body })
+            };
+            *request_id += 1;
+            palette_send(
+                sink,
+                &json!({ "type": "admin-publish", "topic": topic, "payload": payload.to_string(), "request": *request_id }),
+            )
+            .await?;
+            app.status = format!("publishing to {topic}");
+        }
+        Parsed::Topics => {
+            *request_id += 1;
+            palette_send(sink, &json!({ "type": "admin-topics", "request": *request_id })).await?;
+            app.status = "listing topics".into();
+        }
+        Parsed::History { topic, limit } => {
+            *request_id += 1;
+            palette_send(
+                sink,
+                &json!({ "type": "admin-history", "topic": topic, "limit": limit, "request": *request_id }),
+            )
+            .await?;
+            app.status = format!("history of {topic}");
+        }
+        Parsed::Subscribe { topic, remove } => {
+            if targets.is_empty() {
+                app.status = "subscribe: no agent selected".into();
+            } else {
+                for agent in &targets {
+                    *request_id += 1;
+                    palette_send(
+                        sink,
+                        &json!({ "type": "admin-subscribe", "agent": agent, "topic": topic, "remove": remove, "request": *request_id }),
+                    )
+                    .await?;
+                }
+                app.status = format!("{} {} agent(s) {} {topic}", if *remove { "unsubscribing" } else { "subscribing" }, targets.len(), if *remove { "from" } else { "to" });
+            }
+        }
+        Parsed::Subscriptions => {
+            if targets.is_empty() {
+                app.status = "subs: no agent selected".into();
+            } else {
+                for agent in &targets {
+                    *request_id += 1;
+                    palette_send(sink, &json!({ "type": "admin-subscriptions", "agent": agent, "request": *request_id })).await?;
+                }
+                app.status = format!("subscriptions of {} agent(s)", targets.len());
+            }
+        }
+        Parsed::Devices => {
+            *request_id += 1;
+            palette_send(sink, &json!({ "type": "admin-devices", "request": *request_id })).await?;
+            app.status = "listing devices".into();
+        }
+        Parsed::DeviceAdd(spec) => match serde_json::from_str::<Value>(spec) {
+            Ok(device) => {
+                *request_id += 1;
+                palette_send(sink, &json!({ "type": "admin-device-add", "device": device, "request": *request_id })).await?;
+                app.status = "adding device".into();
+            }
+            Err(error) => {
+                app.status = format!("device-json: {error}");
+            }
+        },
+        Parsed::DeviceTest(id) => {
+            *request_id += 1;
+            palette_send(sink, &json!({ "type": "admin-device-test", "device": id, "request": *request_id })).await?;
+            app.status = format!("testing device {id}");
+        }
+        Parsed::DeviceRm(id) => {
+            *request_id += 1;
+            palette_send(sink, &json!({ "type": "admin-device-rm", "device": id, "request": *request_id })).await?;
+            app.status = format!("removing device {id}");
+        }
+        Parsed::PlaybookRun(path) => match std::fs::read_to_string(path) {
+            Ok(yaml) => {
+                *request_id += 1;
+                palette_send(sink, &json!({ "type": "admin-playbook-run", "yaml": yaml, "request": *request_id })).await?;
+                app.screen = Screen::Playbook {
+                    text: "running…".into(),
+                };
+            }
+            Err(error) => {
+                app.status = format!("{path}: {error}");
+            }
+        },
+        Parsed::PlaybookStatus(run_id) => {
+            *request_id += 1;
+            palette_send(sink, &json!({ "type": "admin-playbook-status", "run": run_id, "request": *request_id })).await?;
+            app.status = format!("playbook run {run_id}");
+        }
+        Parsed::AgentLogs => {
+            if let Some(agent) = single {
+                *request_id += 1;
+                palette_send(sink, &json!({ "type": "admin-agent-logs", "agent": agent, "request": *request_id })).await?;
+                app.screen = Screen::Logs {
+                    agent,
+                    lines: vec!["loading…".into()],
+                };
+            } else {
+                app.status = "logs: no agent selected".into();
+            }
+        }
+        Parsed::Screen => {
+            if let Some(agent) = single {
+                let encoder = app.screen_encoder.clone();
+                *request_id += 1;
+                let mut req = json!({ "type": "admin-screen-monitors", "agent": agent, "request": *request_id });
+                if !encoder.is_empty() {
+                    req["encoder"] = json!(encoder);
+                }
+                palette_send(sink, &req).await?;
+                app.screen = Screen::Monitors {
+                    agent,
+                    monitors: Vec::new(),
+                    encoder,
+                };
+                app.status = "asking agent for displays…".into();
+            } else {
+                app.status = "screen: no agent selected".into();
+            }
+        }
+        Parsed::Unknown(raw) => {
+            app.status = format!("unknown command: {raw}");
+        }
+    }
+    Ok(())
 }
 
 async fn app_server() -> String {

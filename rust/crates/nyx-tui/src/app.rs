@@ -35,6 +35,11 @@ pub enum Screen {
         monitors: Vec<MonitorRow>,
         encoder: String,
     },
+    Text {
+        title: String,
+        lines: Vec<String>,
+        scroll: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -57,6 +62,7 @@ pub enum InputMode {
     Command(String),
     TagFilter(String),
     Confirm(String),
+    Palette(String),
     Help,
 }
 
@@ -89,6 +95,8 @@ pub struct App {
     pub screen: Screen,
     pub attach_pending: Option<String>,
     pub screen_encoder: String,
+    pub line_input: String,
+    pub last_batch: Option<u64>,
 }
 
 pub fn banner() -> Vec<&'static str> {
@@ -127,6 +135,8 @@ impl App {
             screen: Screen::Main,
             attach_pending: None,
             screen_encoder: String::new(),
+            line_input: String::new(),
+            last_batch: None,
         }
     }
 
@@ -181,6 +191,10 @@ impl App {
         let current = self.list_state.selected().unwrap_or(0) as isize;
         let next = (current + delta).clamp(0, len - 1);
         self.list_state.select(Some(next as usize));
+    }
+
+    pub fn palette_targets(&self) -> Vec<String> {
+        self.target_ids()
     }
 
     pub fn toggle_select_current(&mut self) {

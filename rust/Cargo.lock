@@ -2838,22 +2838,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nyx-admin"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "clap",
- "crossterm",
- "ed25519-dalek",
- "futures-util",
- "serde",
- "serde_json",
- "ssh-key",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
 name = "nyx-agent"
 version = "0.1.0"
 dependencies = [
@@ -3080,6 +3064,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "ratatui",
+ "rustls",
  "serde",
  "serde_json",
  "ssh-key",
@@ -3098,6 +3083,7 @@ dependencies = [
  "eframe",
  "egui",
  "futures-util",
+ "rustls",
  "serde_json",
  "ssh-key",
  "tokio",
