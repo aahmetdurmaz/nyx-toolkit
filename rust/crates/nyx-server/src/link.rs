@@ -149,6 +149,7 @@ pub async fn serve<S, R>(
                                     let shared = presented == state.token;
                                     if !shared
                                         && !state.identities.verify_channel_token(&id, presented)
+                                        && !state.auto_token_ok(&id, presented, &value)
                                     {
                                         tracing::warn!(agent = %id, "agent hello with a bad token");
                                         break 'conn;

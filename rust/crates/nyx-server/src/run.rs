@@ -84,6 +84,8 @@ pub struct ServeArgs {
     #[arg(long = "enroll-token", value_name = "TOKEN")]
     enroll_token: Vec<String>,
     #[arg(long)]
+    auto_enroll: bool,
+    #[arg(long)]
     gateway_port: Option<u16>,
     #[arg(long)]
     gateway_bind: Option<String>,
@@ -150,6 +152,7 @@ struct Settings {
     session_ttl: u64,
     enroll_ttl: u64,
     enroll_tokens: Vec<String>,
+    auto_enroll: bool,
     log_file: PathBuf,
     debug: bool,
     dns_bind: String,
@@ -361,6 +364,7 @@ fn resolve(args: &ServeArgs) -> Result<Settings, String> {
         } else {
             args.enroll_token.clone()
         },
+        auto_enroll: args.auto_enroll || file.server.auto_enroll,
         log_file: args
             .log_file
             .clone()
@@ -554,6 +558,12 @@ pub async fn run(args: ServeArgs) {
     state
         .enroll_ttl
         .store(settings.enroll_ttl, std::sync::atomic::Ordering::Relaxed);
+    state
+        .auto_enroll
+        .store(settings.auto_enroll, std::sync::atomic::Ordering::Relaxed);
+    if settings.auto_enroll {
+        println!("auto-enroll enabled: agent tokens derive from machine-id + hostname + mac (sha256)");
+    }
     for token in &settings.enroll_tokens {
         match state.sessions.register_enrollment(
             token,

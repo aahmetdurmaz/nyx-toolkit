@@ -146,6 +146,7 @@ pub struct Server {
     pub token: Option<String>,
     pub admin_keys: String,
     pub enroll_token: Option<String>,
+    pub auto_enroll: bool,
 }
 
 impl Default for Server {
@@ -178,6 +179,7 @@ impl Default for Server {
             beacon_port: 0,
             admin_keys: "authorized_keys".to_string(),
             enroll_token: None,
+            auto_enroll: false,
         }
     }
 }

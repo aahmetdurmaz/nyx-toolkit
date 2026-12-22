@@ -27,10 +27,8 @@ struct Shared {
 fn route_frame(state: &AppState, agent: &str, value: &Value) {
     match value.get("type").and_then(Value::as_str) {
         Some("hello") => {
-            if !state.hello_token_ok(
-                agent,
-                value.get("token").and_then(Value::as_str).unwrap_or(""),
-            ) {
+            let token = value.get("token").and_then(Value::as_str).unwrap_or("");
+            if !state.hello_token_ok(agent, token) && !state.auto_token_ok(agent, token, value) {
                 return;
             }
             let tags = value

@@ -74,6 +74,8 @@ pub struct AgentArgs {
     mail_server_address: Option<String>,
     #[arg(long)]
     self_delete: bool,
+    #[arg(long, env = "NYX_AUTO_ENROLL")]
+    auto_enroll: bool,
     #[arg(long)]
     debug: bool,
 }
@@ -868,11 +870,11 @@ fn resolved_from_args(args: &AgentArgs) -> Result<Resolved, String> {
         None
     };
     Ok(Resolved {
+        force_poll: transport.eq_ignore_ascii_case("poll"),
         transport,
         ws_url,
         http_url,
         tcp_server,
-        force_poll: false,
         dns_server: args.dns_server.clone(),
         dns_label: None,
         dns_key: None,
@@ -1051,6 +1053,7 @@ async fn try_provision(
             "os": hello.get("os").cloned().unwrap_or(Value::Null),
             "tags": hello.get("tags").cloned().unwrap_or(Value::Null),
             "machineid": hello.get("machineid").cloned().unwrap_or(Value::Null),
+            "mac": hello.get("mac").cloned().unwrap_or(Value::Null),
             "session": hello.get("session").cloned().unwrap_or(Value::Null),
             "enroll": enroll,
             "mesh": mesh,
@@ -1141,11 +1144,23 @@ pub async fn run(args: AgentArgs) {
     if args.self_delete {
         selfdestruct::arm();
     }
-    let token = args
+    let mut token = args
         .token
         .clone()
         .or_else(|| std::env::var("NYX_TOKEN").ok())
         .filter(|value| !value.is_empty());
+    let auto_enroll = args.auto_enroll
+        || std::env::var("NYX_AUTO_ENROLL").ok().as_deref() == Some("1");
+    let mut auto_token: Option<String> = None;
+    if token.is_none() && auto_enroll {
+        let host = machine::hostname();
+        let machine_id = machine::machine_id();
+        let mac = machine::mac_address();
+        let derived = nyx_protocol::auto_enroll::token(&machine_id, &host, &mac);
+        tracing::info!(host = %host, mac = %mac, "auto-enroll token derived from hardware fingerprint");
+        auto_token = Some(derived.clone());
+        token = Some(derived);
+    }
     if token.is_none() && args.gateway.is_none() {
         eprintln!(
             "usage: nyx agent --gateway <host:port> --enroll <token> --server-pubkey <hex> [--id name] [--tags a,b]"
@@ -1179,17 +1194,25 @@ pub async fn run(args: AgentArgs) {
         .id
         .clone()
         .or_else(|| saved.id.clone())
-        .unwrap_or_else(|| "agent".to_string());
+        .unwrap_or_else(|| {
+            if args.auto_enroll || std::env::var("NYX_AUTO_ENROLL").ok().as_deref() == Some("1") {
+                machine::hostname()
+            } else {
+                "agent".to_string()
+            }
+        });
     let host = machine::hostname();
     let machineid = machine::machine_id();
     let user = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
         .unwrap_or_else(|_| "user".to_string());
+    let mac = machine::mac_address();
     let mut hello = json!({
         "type": msg::HELLO,
         "token": token,
         "host": host,
         "machineid": machineid,
+        "mac": mac,
         "user": user,
         "os": std::env::consts::OS,
         "tags": args.tags.clone(),
@@ -1259,7 +1282,8 @@ pub async fn run(args: AgentArgs) {
     let mut resolved = match args.gateway.clone() {
         Some(gateway) => {
             let identity = noise_identity.as_ref().expect("checked above");
-            let reply = provision_loop(&gateway, &hello, args.enroll.as_deref(), identity).await;
+            let enroll = args.enroll.clone().or_else(|| auto_token.clone());
+            let reply = provision_loop(&gateway, &hello, enroll.as_deref(), identity).await;
             if let Some(id) = reply
                 .get("agent")
                 .or_else(|| reply.get("id"))

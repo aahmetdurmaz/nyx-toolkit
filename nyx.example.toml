@@ -10,6 +10,7 @@ log_file = "nyx-server.log"
 agent_binary = "rust/target/release/nyx-agent.exe"
 token = "degistir-beni"
 admin_keys = "authorized_keys"
+# auto_enroll = true
 
 dns_suffix = "nyxt"
 beacon_port = 0

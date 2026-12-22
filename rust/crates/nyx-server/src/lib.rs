@@ -27,7 +27,7 @@ pub use nyx_identity as session;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -95,6 +95,8 @@ pub struct AppState {
     pub dns_suffix: Mutex<String>,
     pub mesh: Mutex<Option<Arc<mesh::Mesh>>>,
     pub agent_binary: Mutex<Option<std::path::PathBuf>>,
+    pub auto_enroll: AtomicBool,
+    pub auto_tokens: Mutex<HashMap<String, String>>,
     pub poll: Mutex<crate::config::PollSection>,
     pub poll_window: Mutex<(u64, u32)>,
     pub http_port: AtomicU16,
@@ -200,6 +202,8 @@ impl AppState {
             dns_suffix: Mutex::new(nyx_dns::DEFAULT_SUFFIX.to_string()),
             mesh: Mutex::new(None),
             agent_binary: Mutex::new(None),
+            auto_enroll: AtomicBool::new(false),
+            auto_tokens: Mutex::new(HashMap::new()),
             poll: Mutex::new(crate::config::PollSection::default()),
             poll_window: Mutex::new((0, 0)),
             http_port: AtomicU16::new(0),
@@ -336,6 +340,56 @@ impl AppState {
 
     pub fn hello_token_ok(&self, agent: &str, token: &str) -> bool {
         token == self.token || self.identities.verify_channel_token(agent, token)
+    }
+
+    pub fn auto_enroll_enabled(&self) -> bool {
+        self.auto_enroll.load(Ordering::Relaxed)
+    }
+
+    pub fn auto_token_ok(&self, agent: &str, token: &str, hello: &Value) -> bool {
+        if !self.auto_enroll_enabled() {
+            return false;
+        }
+        let Some(fingerprint) = nyx_protocol::auto_enroll::parse(token) else {
+            return false;
+        };
+        let machineid = hello.get("machineid").and_then(Value::as_str).unwrap_or("");
+        let host = hello.get("host").and_then(Value::as_str).unwrap_or("");
+        let mac = hello.get("mac").and_then(Value::as_str).unwrap_or("");
+        if machineid.is_empty() || host.is_empty() || mac.is_empty() {
+            return false;
+        }
+        let expected = nyx_protocol::auto_enroll::fingerprint(machineid, host, mac);
+        if !nyx_noise::constant_time_eq(expected.as_bytes(), fingerprint.as_bytes()) {
+            return false;
+        }
+        if self.identities.is_revoked(agent) {
+            return false;
+        }
+        self.auto_tokens
+            .lock()
+            .expect("auto tokens")
+            .insert(agent.to_string(), token.to_string());
+        if self.identities.lookup(agent).is_some() {
+            let _ = self.identities.set_channel_token(agent, token);
+        }
+        true
+    }
+
+    fn auto_token_bound(&self, agent: &str, token: &str) -> bool {
+        if !self.auto_enroll_enabled() {
+            return false;
+        }
+        if nyx_protocol::auto_enroll::parse(token).is_none() {
+            return false;
+        }
+        if self.identities.is_revoked(agent) {
+            return false;
+        }
+        match self.auto_tokens.lock().expect("auto tokens").get(agent) {
+            Some(recorded) => nyx_noise::constant_time_eq(recorded.as_bytes(), token.as_bytes()),
+            None => false,
+        }
     }
 
     pub fn effective_tags(&self, agent: &str, hello_tags: Vec<String>) -> Vec<String> {
@@ -548,6 +602,15 @@ async fn auth(State(state): State<Arc<AppState>>, request: Request, next: Next) 
         if state.identities.verify_channel_token(agent, token) {
             return next.run(request).await;
         }
+        if state.auto_token_bound(agent, token) {
+            return next.run(request).await;
+        }
+        if state.auto_enroll_enabled()
+            && nyx_protocol::auto_enroll::parse(token).is_some()
+            && request.uri().path() == "/poll"
+        {
+            return next.run(request).await;
+        }
     }
     unauthorized()
 }
@@ -621,6 +684,19 @@ async fn poll(
     };
     let settings = state.poll.lock().expect("poll settings").clone();
     record_agent_endpoint(&state, &agent, peer.ip(), &headers);
+    if body.is_empty() {
+        if let Some(token) = headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+        {
+            if nyx_protocol::auto_enroll::parse(token).is_some()
+                && !state.auto_token_bound(&agent, token)
+            {
+                return unauthorized();
+            }
+        }
+    }
     if body.is_empty() && state.registry.get_agent(&agent).is_none() {
         if header_is_nyx(&headers, ACCEPT) {
             let packet = nyx_protocol::nyx::Packet::from_value(&json!({
@@ -917,6 +993,13 @@ fn process_result(state: &Arc<AppState>, agent: &str, value: &Value) -> Response
 }
 
 fn register_poll_agent(state: &Arc<AppState>, agent_id: &str, value: &Value) {
+    let presented = value.get("token").and_then(Value::as_str).unwrap_or("");
+    if nyx_protocol::auto_enroll::parse(presented).is_some()
+        && !state.auto_token_ok(agent_id, presented, value)
+    {
+        tracing::warn!(agent = %agent_id, "poll hello with a bad auto-enroll token");
+        return;
+    }
     let tags = value
         .get("tags")
         .and_then(Value::as_array)
@@ -1080,5 +1163,52 @@ mod tests {
         assert!(!check_bearer(Some("Bearer secret"), "other"));
         assert!(!check_bearer(None, "secret"));
         assert!(!check_bearer(Some("Bearer "), ""));
+    }
+
+    fn temp_state(tag: &str) -> Arc<AppState> {
+        let dir = std::env::temp_dir().join(format!(
+            "nyx-auto-enroll-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let keys = admin_auth::AuthorizedKeys::parse(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB3F+HGLn8F8YC6nO7OL8JOBPvS2LVm/v1Ag943psdMj test",
+        )
+        .expect("keys");
+        Arc::new(AppState::with_downloads(
+            "fleet-token".to_string(),
+            Arc::new(keys),
+            dir.join("downloads"),
+            dir.join("nyx.db"),
+            StorePaths {
+                sessions: dir.join("sessions.redb"),
+                identities: dir.join("identities.redb"),
+                noise_key: dir.join("server.key"),
+            },
+            "default",
+        ))
+    }
+
+    #[test]
+    fn auto_enroll_requires_the_flag_and_the_hardware_fingerprint() {
+        let state = temp_state("ok");
+        let hello = json!({
+            "host": "host-1",
+            "machineid": "mid-1",
+            "mac": "aa:bb:cc:dd:ee:ff",
+        });
+        let token = nyx_protocol::auto_enroll::token("mid-1", "host-1", "aa:bb:cc:dd:ee:ff");
+        assert!(!state.auto_token_ok("a1", &token, &hello));
+
+        state.auto_enroll.store(true, Ordering::Relaxed);
+        assert!(state.auto_token_ok("a1", &token, &hello));
+        assert!(state.auto_token_bound("a1", &token));
+
+        let wrong = nyx_protocol::auto_enroll::token("mid-2", "host-1", "aa:bb:cc:dd:ee:ff");
+        assert!(!state.auto_token_ok("a2", &wrong, &hello));
+        let other_mac = json!({"host": "host-1", "machineid": "mid-1", "mac": "11:22:33:44:55:66"});
+        assert!(!state.auto_token_ok("a3", &token, &other_mac));
+        assert!(!state.auto_token_ok("a4", "fleet-token", &hello));
+        assert!(!state.auto_token_bound("a4", "fleet-token"));
     }
 }

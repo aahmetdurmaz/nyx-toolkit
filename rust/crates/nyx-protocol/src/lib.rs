@@ -516,3 +516,63 @@ mod seal_tests {
         assert_eq!(seal::key_from_hex(&seal::key_hex(&key)), Some(key));
     }
 }
+
+pub mod auto_enroll {
+    use sha2::{Digest, Sha256};
+
+    pub const PREFIX: &str = "nyx-auto:";
+
+    pub fn fingerprint(machine_id: &str, hostname: &str, mac: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(machine_id.trim().as_bytes());
+        hasher.update(b"\n");
+        hasher.update(hostname.trim().as_bytes());
+        hasher.update(b"\n");
+        hasher.update(mac.trim().to_ascii_lowercase().as_bytes());
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+
+    pub fn token(machine_id: &str, hostname: &str, mac: &str) -> String {
+        format!("{PREFIX}{}", fingerprint(machine_id, hostname, mac))
+    }
+
+    pub fn parse(token: &str) -> Option<String> {
+        let rest = token.trim().strip_prefix(PREFIX)?;
+        if rest.len() != 64 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(rest.to_ascii_lowercase())
+    }
+}
+
+#[cfg(test)]
+mod auto_enroll_tests {
+    use super::auto_enroll;
+
+    #[test]
+    fn fingerprint_is_stable_and_mac_case_insensitive() {
+        let first = auto_enroll::token("mid-1", "host-1", "AA:BB:CC:DD:EE:FF");
+        let second = auto_enroll::token("mid-1", "host-1", "aa:bb:cc:dd:ee:ff");
+        assert_eq!(first, second);
+        assert_eq!(
+            auto_enroll::parse(&first),
+            Some(first.strip_prefix("nyx-auto:").unwrap().to_string())
+        );
+        assert_eq!(auto_enroll::parse("nyx-auto:short"), None);
+        assert_eq!(auto_enroll::parse("something-else"), None);
+    }
+
+    #[test]
+    fn different_inputs_produce_different_tokens() {
+        let a = auto_enroll::token("mid-1", "host-1", "aa:bb:cc:dd:ee:ff");
+        let b = auto_enroll::token("mid-2", "host-1", "aa:bb:cc:dd:ee:ff");
+        let c = auto_enroll::token("mid-1", "host-2", "aa:bb:cc:dd:ee:ff");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+    }
+}

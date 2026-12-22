@@ -26,7 +26,8 @@ fn route_frame(state: &AppState, mailboxes: &Mailboxes, value: &Value) {
         let Some(id) = value.get("id").and_then(Value::as_str) else {
             return;
         };
-        if !state.hello_token_ok(id, value.get("token").and_then(Value::as_str).unwrap_or("")) {
+        let token = value.get("token").and_then(Value::as_str).unwrap_or("");
+        if !state.hello_token_ok(id, token) && !state.auto_token_ok(id, token, value) {
             return;
         }
         if let Some(mailbox) = value.get("mailbox").and_then(Value::as_str) {

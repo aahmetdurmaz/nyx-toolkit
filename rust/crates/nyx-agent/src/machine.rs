@@ -72,6 +72,66 @@ pub fn machine_id() -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
+pub fn mac_address() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+            let mut names: Vec<String> = entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect();
+            names.sort();
+            for name in names {
+                if name == "lo" {
+                    continue;
+                }
+                let path = format!("/sys/class/net/{name}/address");
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    let mac = text.trim().to_ascii_lowercase();
+                    if !mac.is_empty()
+                        && mac != "00:00:00:00:00:00"
+                        && mac.bytes().any(|b| b != b'0' && b != b':')
+                    {
+                        return mac;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(text) = run("getmac", &["/fo", "csv", "/nh"]) {
+            for line in text.lines() {
+                let candidate = line
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"')
+                    .replace('-', ":")
+                    .to_ascii_lowercase();
+                if candidate.len() == 17 && candidate.matches(':').count() == 5 {
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(text) = run("ifconfig", &["-a"]) {
+            for line in text.lines() {
+                if let Some(rest) = line.trim().strip_prefix("ether ") {
+                    return rest.trim().to_ascii_lowercase();
+                }
+            }
+        }
+    }
+
+    String::new()
+}
+
 pub fn hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))

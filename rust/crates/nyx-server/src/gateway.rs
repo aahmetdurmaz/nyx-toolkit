@@ -351,7 +351,21 @@ fn authorize(state: &AppState, request: &Value, peer_static: &[u8]) -> Result<Au
                 };
                 return Err(reason.to_string());
             };
-            state.sessions.redeem_enrollment(enroll)?;
+            if let Some(fingerprint) = nyx_protocol::auto_enroll::parse(enroll) {
+                if !state.auto_enroll_enabled() {
+                    return Err("enrollment-required".to_string());
+                }
+                let mac = request.get("mac").and_then(Value::as_str).unwrap_or("");
+                if machineid.is_empty() || host.is_empty() || mac.is_empty() {
+                    return Err("auto-enroll-fingerprint-required".to_string());
+                }
+                let expected = nyx_protocol::auto_enroll::fingerprint(machineid, host, mac);
+                if !nyx_noise::constant_time_eq(expected.as_bytes(), fingerprint.as_bytes()) {
+                    return Err("auto-enroll-mismatch".to_string());
+                }
+            } else {
+                state.sessions.redeem_enrollment(enroll)?;
+            }
             let agent_id = match requested_id {
                 Some(id) => {
                     if let Some(existing) = state.identities.lookup(&id) {
