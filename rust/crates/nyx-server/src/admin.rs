@@ -191,11 +191,9 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, keys: Arc<Au
             out = pty_rx.recv() => {
                 match out {
                     Some(bytes) => {
-                        let frame = json!({
-                            "type": "admin-pty-out",
-                            "data": STANDARD.encode(bytes),
-                        });
-                        let _ = out_tx.send(Message::Text(frame.to_string().into()));
+                        if out_tx.send(Message::Binary(bytes.into())).is_err() {
+                            break;
+                        }
                     }
                     None => break,
                 }

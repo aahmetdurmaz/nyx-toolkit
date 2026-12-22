@@ -90,11 +90,44 @@ fn is_positive_integer(value: &Value) -> bool {
 }
 
 fn is_base64(text: &str) -> bool {
-    !text.is_empty()
-        && STANDARD
-            .decode(text)
-            .map(|bytes| STANDARD.encode(bytes) == text)
-            .unwrap_or(false)
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    if len == 0 || len % 4 != 0 {
+        return false;
+    }
+    let pad = bytes
+        .iter()
+        .rev()
+        .take_while(|byte| **byte == b'=')
+        .count();
+    if pad > 2 {
+        return false;
+    }
+    let body = &bytes[..len - pad];
+    if !body
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/')
+    {
+        return false;
+    }
+    if pad > 0 {
+        let last = body.last().copied().unwrap_or(0);
+        let index = match last {
+            b'A'..=b'Z' => (last - b'A') as usize,
+            b'a'..=b'z' => (last - b'a' + 26) as usize,
+            b'0'..=b'9' => (last - b'0' + 52) as usize,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return false,
+        };
+        if pad == 1 && index & 0b11 != 0 {
+            return false;
+        }
+        if pad == 2 && index & 0b1111 != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn validate(value: &Value) -> Result<(), ValidationError> {

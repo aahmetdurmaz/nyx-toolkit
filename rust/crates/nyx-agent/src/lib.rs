@@ -121,6 +121,7 @@ pub(crate) struct Runtime {
     epoch: Arc<AtomicU64>,
     batch: tokio::sync::Mutex<BatchShell>,
     pty: tokio::sync::Mutex<Option<PtyShell>>,
+    pty_in: Mutex<Vec<Vec<u8>>>,
     screen: tokio::sync::Mutex<Option<screen::ScreenSession>>,
     outbox: Outbox,
     download_cap: Arc<AtomicUsize>,
@@ -314,7 +315,8 @@ pub(crate) fn route_incoming(rt: &Arc<Runtime>, value: &Value) {
                 .and_then(Value::as_str)
                 .and_then(b64_decode)
             {
-                let _ = rt.events.send(Event::PtyIn(bytes));
+                rt.pty_in.lock().expect("pty in").push(bytes);
+                let _ = rt.events.send(Event::PtyIn(Vec::new()));
             }
         }
         Some(msg::PTY_RESIZE) => {
@@ -1497,6 +1499,7 @@ pub async fn run(args: AgentArgs) {
         epoch: Arc::new(AtomicU64::new(0)),
         batch: tokio::sync::Mutex::new(BatchShell::new()),
         pty: tokio::sync::Mutex::new(None),
+        pty_in: Mutex::new(Vec::new()),
         screen: tokio::sync::Mutex::new(None),
         outbox,
         download_cap: Arc::new(AtomicUsize::new(download_cap(&resolved.transport))),
@@ -1681,7 +1684,16 @@ pub async fn run(args: AgentArgs) {
                     Event::Task { id, cmd } => {
                         tokio::spawn(handle_task(rt.clone(), id, cmd));
                     }
-                    Event::PtyIn(bytes) => pty_write(&rt, &bytes).await,
+                    Event::PtyIn(_) => {
+                        let chunks = std::mem::take(&mut *rt.pty_in.lock().expect("pty in"));
+                        if !chunks.is_empty() {
+                            let mut joined = Vec::with_capacity(chunks.iter().map(Vec::len).sum());
+                            for chunk in chunks {
+                                joined.extend_from_slice(&chunk);
+                            }
+                            pty_write(&rt, &joined).await;
+                        }
+                    }
                     Event::Resize { cols, rows } => pty_resize(&rt, cols, rows).await,
                     Event::PtyClose => pty_close(&rt).await,
                     Event::PtyOpen => pty_resize(&rt, 120, 30).await,

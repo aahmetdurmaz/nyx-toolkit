@@ -97,6 +97,7 @@ pub struct App {
     pub screen_encoder: String,
     pub line_input: String,
     pub last_batch: Option<u64>,
+    pub pty_in: Vec<u8>,
 }
 
 pub fn banner() -> Vec<&'static str> {
@@ -137,6 +138,7 @@ impl App {
             screen_encoder: String::new(),
             line_input: String::new(),
             last_batch: None,
+            pty_in: Vec::new(),
         }
     }
 

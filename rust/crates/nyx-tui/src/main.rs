@@ -511,6 +511,8 @@ async fn run_tui(args: Args) -> Result<(), String> {
     )
     .await;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut frame_tick = tokio::time::interval(Duration::from_millis(16));
+    frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let result = async {
         loop {
@@ -519,6 +521,12 @@ async fn run_tui(args: Args) -> Result<(), String> {
                 return Ok(());
             }
             tokio::select! {
+                _ = frame_tick.tick() => {
+                    in_rx_drain(&mut app, &mut in_rx);
+                    if !app.pty_in.is_empty() {
+                        flush_pty_in(&mut app, &mut sink).await;
+                    }
+                }
                 _ = tick.tick() => {
                     if app.show_splash {
                         if let Some(at) = app.splash_at {
@@ -546,10 +554,6 @@ async fn run_tui(args: Args) -> Result<(), String> {
                         }
                     }
                 }
-                msg = in_rx.recv() => {
-                    let Some(msg) = msg else { return Err("connection lost".to_string()) };
-                    handle_incoming(&mut app, msg);
-                }
             }
         }
     }
@@ -559,6 +563,44 @@ async fn run_tui(args: Args) -> Result<(), String> {
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, cursor::Show);
     let _ = terminal.show_cursor();
     result
+}
+
+fn in_rx_drain(app: &mut App, in_rx: &mut mpsc::UnboundedReceiver<Incoming>) {
+    while let Ok(msg) = in_rx.try_recv() {
+        handle_incoming(app, msg);
+    }
+}
+
+async fn flush_pty_in(
+    app: &mut App,
+    sink: &mut futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Message,
+    >,
+) {
+    if app.pty_in.is_empty() {
+        return;
+    }
+    let Screen::Attach { agent, mode, .. } = &app.screen else {
+        app.pty_in.clear();
+        return;
+    };
+    if mode.eq_ignore_ascii_case("line") {
+        app.pty_in.clear();
+        return;
+    }
+    let bytes = std::mem::take(&mut app.pty_in);
+    let _ = send(
+        sink,
+        &json!({
+            "type": "admin-pty-in",
+            "agent": agent,
+            "data": STANDARD.encode(&bytes),
+        }),
+    )
+    .await;
 }
 
 async fn send(
@@ -993,15 +1035,10 @@ async fn handle_key(
                 KeyCode::Left => b"\x1b[D".to_vec(),
                 _ => return Ok(()),
             };
-            let _ = send(
-                sink,
-                &json!({
-                    "type": "admin-pty-in",
-                    "agent": agent,
-                    "data": STANDARD.encode(&bytes),
-                }),
-            )
-            .await;
+            if app.pty_in.len() + bytes.len() > 8192 {
+                flush_pty_in(app, sink).await;
+            }
+            app.pty_in.extend_from_slice(&bytes);
             return Ok(());
         }
         Screen::Main => {}
