@@ -1126,10 +1126,23 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/heartbeat", post(heartbeat))
         .route_layer(middleware::from_fn_with_state(state.clone(), auth));
 
+    let admin = Router::new()
+        .route("/", get(admin::upgrade))
+        .route("/admin", get(admin::upgrade))
+        .route("/health", get(health))
+        .fallback(not_found);
+
+    let api = Router::new()
+        .nest("/api", api::router())
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(state.clone(), ui_guard));
+
     Router::new()
         .route("/", get(ws_upgrade))
         .route("/stage/{token}", get(crate::stage::download))
         .merge(protected)
+        .nest("/admin", admin)
+        .merge(api)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), network_guard))
         .with_state(state)
