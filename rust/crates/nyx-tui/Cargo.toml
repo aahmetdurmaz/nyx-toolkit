@@ -20,3 +20,4 @@ ssh-key = { version = "0.6", features = ["ed25519"] }
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+vt100 = "=0.15.2"

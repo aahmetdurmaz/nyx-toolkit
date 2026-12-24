@@ -286,11 +286,50 @@ fn draw_output(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(list, area);
 }
 
-fn draw_attach(frame: &mut Frame, app: &App) {
+fn vt_color(color: vt100::Color) -> Option<Color> {
+    match color {
+        vt100::Color::Default => None,
+        vt100::Color::Idx(idx) => Some(Color::Indexed(idx)),
+        vt100::Color::Rgb(r, g, b) => Some(Color::Rgb(r, g, b)),
+    }
+}
+
+fn cell_style(cell: &vt100::Cell) -> Style {
+    let mut fg = vt_color(cell.fgcolor());
+    let mut bg = vt_color(cell.bgcolor());
+    if cell.inverse() {
+        let new_bg = fg.or(Some(Color::Indexed(15)));
+        let new_fg = bg.or(Some(Color::Indexed(0)));
+        fg = new_fg;
+        bg = new_bg;
+    }
+    let mut style = Style::default();
+    if let Some(fg) = fg {
+        style = style.fg(fg);
+    }
+    if let Some(bg) = bg {
+        style = style.bg(bg);
+    }
+    if cell.bold() {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if cell.italic() {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    if cell.underline() {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    style
+}
+
+fn draw_attach(frame: &mut Frame, app: &mut App) {
     let Screen::Attach { agent, mode, text, .. } = &app.screen else {
         return;
     };
+    let agent = agent.clone();
+    let mode = mode.clone();
     let line_mode = mode.eq_ignore_ascii_case("line");
+    let line_text = text.clone();
     let area = frame.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -303,7 +342,7 @@ fn draw_attach(frame: &mut Frame, app: &App) {
     let hint = if line_mode {
         "   Esc detach"
     } else {
-        "   Ctrl+] detach"
+        "   Ctrl+] detach   Shift+PgUp/PgDn scroll"
     };
     let title = Line::from(vec![
         Span::styled(
@@ -318,21 +357,48 @@ fn draw_attach(frame: &mut Frame, app: &App) {
         Span::styled(hint, Style::default().fg(DIM)),
     ]);
     frame.render_widget(Paragraph::new(title), chunks[0]);
-    let visible_lines = chunks[1].height.saturating_sub(2) as usize;
-    let mut lines: Vec<String> = if line_mode {
-        text.lines().map(str::to_string).collect()
-    } else {
-        text.split('\n').map(str::to_string).collect()
-    };
+    let block = Block::default().borders(Borders::ALL).title(" terminal ");
+    let inner = block.inner(chunks[1]);
     if line_mode {
+        let visible_lines = inner.height as usize;
+        let mut lines: Vec<String> = line_text.lines().map(str::to_string).collect();
         lines.push(format!("> {}", app.line_input));
+        let start = lines.len().saturating_sub(visible_lines);
+        let body: Vec<Line> = lines[start..].iter().map(|l| Line::from(l.as_str())).collect();
+        frame.render_widget(Paragraph::new(body).block(block), chunks[1]);
+    } else if let Some(term) = app.pty_term.as_mut() {
+        term.resize(inner.height, inner.width);
+        let scrolled = term.screen().scrollback() > 0;
+        let cursor = term.screen().cursor_position();
+        let cursor_hidden = term.screen().hide_cursor();
+        let mut rows: Vec<Line> = Vec::with_capacity(inner.height as usize);
+        for row in 0..inner.height {
+            let mut spans: Vec<Span<'static>> = Vec::with_capacity(inner.width as usize);
+            for col in 0..inner.width {
+                let Some(cell) = term.screen().cell(row, col) else {
+                    spans.push(Span::raw(" "));
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let contents = cell.contents();
+                let symbol = if contents.is_empty() {
+                    " ".to_string()
+                } else {
+                    contents
+                };
+                spans.push(Span::styled(symbol, cell_style(cell)));
+            }
+            rows.push(Line::from(spans));
+        }
+        frame.render_widget(Paragraph::new(rows).block(block), chunks[1]);
+        if !scrolled && !cursor_hidden && cursor.0 < inner.height && cursor.1 < inner.width {
+            frame.set_cursor_position((inner.x + cursor.1, inner.y + cursor.0));
+        }
+    } else {
+        frame.render_widget(Paragraph::new("").block(block), chunks[1]);
     }
-    let start = lines.len().saturating_sub(visible_lines);
-    let body: Vec<Line> = lines[start..].iter().map(|l| Line::from(l.as_str())).collect();
-    frame.render_widget(
-        Paragraph::new(body).block(Block::default().borders(Borders::ALL).title(" terminal ")),
-        chunks[1],
-    );
     let footer = if line_mode {
         " line mode: each Enter runs one command; type exit or /detach to leave"
     } else {
@@ -578,12 +644,39 @@ mod tests {
             mode: "pty".into(),
             text: String::new(),
         };
-        app.push_pty(b"\x1b[32mpi@raspberrypi\x1b[0m:~ $ uptime\nup 3 days\n");
+        app.open_term();
+        app.push_pty(b"\x1b[32mpi@raspberrypi\x1b[0m:~ $ uptime\r\nup 3 days\r\n");
         let out = render(&mut app, 90, 20);
         assert!(out.contains("ATTACH"));
         assert!(out.contains("pi-1"));
         assert!(out.contains("up 3 days"), "pty text missing:\n{out}");
         assert!(!out.contains("[32m"), "ansi not stripped:\n{out}");
+        assert!(out.contains("uptime"), "same-line cursor return lost:\n{out}");
+    }
+
+    #[test]
+    fn attach_screen_honors_carriage_return_and_cursor_moves() {
+        let mut app = sample_app();
+        app.screen = crate::app::Screen::Attach {
+            agent: "pi-1".into(),
+            mode: "pty".into(),
+            text: String::new(),
+        };
+        app.open_term();
+        // A progress bar that redraws in place via carriage return.
+        app.push_pty(b"Progress: [ 10%]\rProgress: [ 50%]\rProgress: [100%]\r\n");
+        let out = render(&mut app, 90, 20);
+        assert!(out.contains("Progress: [100%]"), "progress bar not overwritten:\n{out}");
+        assert!(!out.contains("Progress: [ 10%]"), "stale progress bar kept:\n{out}");
+        // A screen-clear + home, as apt/dpkg/ssh full-screen output does.
+        app.push_pty(b"\x1b[2J\x1b[Hsixfab done\r\n");
+        let out = render(&mut app, 90, 20);
+        assert!(!out.contains("Progress:"), "screen clear ignored:\n{out}");
+        assert!(out.contains("sixfab done"), "clear+home lost:\n{out}");
+        // Cursor positioning on a later row / column.
+        app.push_pty(b"\x1b[5;10Hmoved");
+        let out = render(&mut app, 90, 20);
+        assert!(out.contains("moved"), "cursor move lost:\n{out}");
     }
 
     #[test]

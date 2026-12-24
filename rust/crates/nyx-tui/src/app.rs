@@ -75,6 +75,61 @@ pub struct OutputEntry {
     pub text: String,
 }
 
+pub struct PtyTerm {
+    parser: vt100::Parser,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl std::fmt::Debug for PtyTerm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PtyTerm")
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .finish()
+    }
+}
+
+impl PtyTerm {
+    const SCROLLBACK: usize = 2000;
+
+    pub fn new(rows: u16, cols: u16) -> Self {
+        Self {
+            parser: vt100::Parser::new(rows, cols, Self::SCROLLBACK),
+            cols,
+            rows,
+        }
+    }
+
+    pub fn process(&mut self, bytes: &[u8]) {
+        self.parser.process(bytes);
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        if rows != self.rows || cols != self.cols {
+            self.rows = rows;
+            self.cols = cols;
+            self.parser.set_size(rows, cols);
+        }
+    }
+
+    pub fn screen(&self) -> &vt100::Screen {
+        self.parser.screen()
+    }
+
+    pub fn scroll(&mut self, delta: isize) {
+        let current = self.parser.screen().scrollback() as isize;
+        let next = (current + delta).max(0) as usize;
+        self.parser.set_scrollback(next.min(Self::SCROLLBACK));
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.parser.set_scrollback(0);
+    }
+}
+
 #[derive(Debug)]
 pub struct App {
     pub agents: Vec<AgentRow>,
@@ -98,6 +153,7 @@ pub struct App {
     pub line_input: String,
     pub last_batch: Option<u64>,
     pub pty_in: Vec<u8>,
+    pub pty_term: Option<PtyTerm>,
 }
 
 pub fn banner() -> Vec<&'static str> {
@@ -139,6 +195,7 @@ impl App {
             line_input: String::new(),
             last_batch: None,
             pty_in: Vec::new(),
+            pty_term: None,
         }
     }
 
@@ -239,7 +296,15 @@ impl App {
         Some((cmd, targets))
     }
 
+    pub fn open_term(&mut self) {
+        self.pty_term = Some(PtyTerm::new(30, 120));
+    }
+
     pub fn push_pty(&mut self, bytes: &[u8]) {
+        if let Some(term) = &mut self.pty_term {
+            term.process(bytes);
+            return;
+        }
         let Screen::Attach { text, .. } = &mut self.screen else {
             return;
         };

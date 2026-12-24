@@ -513,10 +513,30 @@ async fn run_tui(args: Args) -> Result<(), String> {
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     let mut frame_tick = tokio::time::interval(Duration::from_millis(16));
     frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sent_resize: Option<(u16, u16)> = None;
 
     let result = async {
         loop {
             terminal.draw(|f| ui::draw(f, &mut app)).map_err(|e| e.to_string())?;
+            if let Screen::Attach { agent, mode, .. } = &app.screen {
+                if !mode.eq_ignore_ascii_case("line") {
+                    if let Some(term) = &app.pty_term {
+                        let size = (term.cols, term.rows);
+                        if sent_resize != Some(size) && term.cols > 0 && term.rows > 0 {
+                            sent_resize = Some(size);
+                            let frame = json!({
+                                "type": "admin-pty-resize",
+                                "agent": agent,
+                                "cols": term.cols,
+                                "rows": term.rows,
+                            });
+                            let _ = send(&mut sink, &frame).await;
+                        }
+                    }
+                }
+            } else {
+                sent_resize = None;
+            }
             if app.quit {
                 return Ok(());
             }
@@ -525,6 +545,9 @@ async fn run_tui(args: Args) -> Result<(), String> {
                     in_rx_drain(&mut app, &mut in_rx);
                     if !app.pty_in.is_empty() {
                         flush_pty_in(&mut app, &mut sink).await;
+                    }
+                    if matches!(app.screen, Screen::Attach { .. }) {
+                        terminal.draw(|f| ui::draw(f, &mut app)).map_err(|e| e.to_string())?;
                     }
                 }
                 _ = tick.tick() => {
@@ -688,6 +711,12 @@ fn handle_incoming(app: &mut App, msg: Incoming) {
                     mode: mode.clone(),
                     text: String::new(),
                 };
+                app.pty_in.clear();
+                if mode == "line" {
+                    app.pty_term = None;
+                } else {
+                    app.open_term();
+                }
                 app.line_input.clear();
                 if mode == "line" {
                     app.status = format!("attached to {agent} ({host}) [{transport}]: line mode — type commands, /detach to leave");
@@ -702,6 +731,8 @@ fn handle_incoming(app: &mut App, msg: Incoming) {
             let was_attach = matches!(app.screen, Screen::Attach { .. });
             if was_attach {
                 app.screen = Screen::Main;
+                app.pty_term = None;
+                app.pty_in.clear();
             }
         }
         Incoming::SessionMode {
@@ -716,6 +747,12 @@ fn handle_incoming(app: &mut App, msg: Incoming) {
                     if current_mode != next {
                         *current_mode = next.to_string();
                         app.line_input.clear();
+                        app.pty_in.clear();
+                        if line {
+                            app.pty_term = None;
+                        } else {
+                            app.open_term();
+                        }
                         app.status = if line {
                             format!("{agent} ({transport}): channel changed — line mode (each line is a command)")
                         } else {
@@ -754,6 +791,8 @@ fn handle_incoming(app: &mut App, msg: Incoming) {
         Incoming::PtyClosed(agent) => {
             if matches!(&app.screen, Screen::Attach { agent: a, .. } if *a == agent) {
                 app.screen = Screen::Main;
+                app.pty_term = None;
+                app.pty_in.clear();
                 app.status = format!("session with {agent} closed");
             }
         }
@@ -932,20 +971,24 @@ async fn handle_key(
         Screen::Attach { agent, mode, .. } => {
             let agent = agent.clone();
             let line_mode = mode.eq_ignore_ascii_case("line");
+            // Ctrl+] (the documented chord) detaches; Ctrl+C is forwarded to the
+            // remote shell in pty mode so interrupts work.
             if key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(
-                    key.code,
-                    KeyCode::Char(']') | KeyCode::Char('c') | KeyCode::Char('5')
-                )
+                && matches!(key.code, KeyCode::Char(']') | KeyCode::Char('5'))
             {
                 let _ = send(sink, &json!({ "type": "admin-detach" })).await;
                 app.screen = Screen::Main;
                 app.line_input.clear();
+                app.pty_term = None;
+                app.pty_in.clear();
                 app.status = format!("detached from {agent}");
                 return Ok(());
             }
             if line_mode {
                 match key.code {
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.line_input.clear();
+                    }
                     KeyCode::Esc => {
                         app.screen = Screen::Main;
                         app.line_input.clear();
@@ -1016,6 +1059,37 @@ async fn handle_key(
                 }
                 return Ok(());
             }
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                // Alt+key arrives as ESC <key> in xterm-style terminals.
+                if let KeyCode::Char(c) = key.code {
+                    if app.pty_in.len() + 8 > 8192 {
+                        flush_pty_in(app, sink).await;
+                    }
+                    app.pty_in.push(0x1b);
+                    app.pty_in.push(c as u8);
+                    return Ok(());
+                }
+            }
+            if let Some(term) = app.pty_term.as_mut() {
+                match key.code {
+                    KeyCode::PageUp if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        term.scroll((term.rows as isize).saturating_sub(1).max(1));
+                        return Ok(());
+                    }
+                    KeyCode::PageDown if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        term.scroll(-(term.rows as isize).saturating_sub(1).max(1));
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                // Typing always brings the view back to the live screen.
+                term.scroll_to_bottom();
+            }
+            let app_cursor = app
+                .pty_term
+                .as_ref()
+                .map(|term| term.screen().application_cursor())
+                .unwrap_or(false);
             let bytes: Vec<u8> = match key.code {
                 KeyCode::Char(c) => {
                     if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -1029,10 +1103,34 @@ async fn handle_key(
                 KeyCode::Backspace => vec![0x7f],
                 KeyCode::Tab => vec![b'\t'],
                 KeyCode::Esc => vec![0x1b],
-                KeyCode::Up => b"\x1b[A".to_vec(),
-                KeyCode::Down => b"\x1b[B".to_vec(),
-                KeyCode::Right => b"\x1b[C".to_vec(),
-                KeyCode::Left => b"\x1b[D".to_vec(),
+                KeyCode::Up => if app_cursor { b"\x1bOA".to_vec() } else { b"\x1b[A".to_vec() },
+                KeyCode::Down => if app_cursor { b"\x1bOB".to_vec() } else { b"\x1b[B".to_vec() },
+                KeyCode::Right => if app_cursor { b"\x1bOC".to_vec() } else { b"\x1b[C".to_vec() },
+                KeyCode::Left => if app_cursor { b"\x1bOD".to_vec() } else { b"\x1b[D".to_vec() },
+                KeyCode::Home => b"\x1b[H".to_vec(),
+                KeyCode::End => b"\x1b[F".to_vec(),
+                KeyCode::PageUp => b"\x1b[5~".to_vec(),
+                KeyCode::PageDown => b"\x1b[6~".to_vec(),
+                KeyCode::Insert => b"\x1b[2~".to_vec(),
+                KeyCode::Delete => b"\x1b[3~".to_vec(),
+                KeyCode::F(n) => {
+                    let seq = match n {
+                        1 => "\x1bOP".to_string(),
+                        2 => "\x1bOQ".to_string(),
+                        3 => "\x1bOR".to_string(),
+                        4 => "\x1bOS".to_string(),
+                        5 => "\x1b[15~".to_string(),
+                        6 => "\x1b[17~".to_string(),
+                        7 => "\x1b[18~".to_string(),
+                        8 => "\x1b[19~".to_string(),
+                        9 => "\x1b[20~".to_string(),
+                        10 => "\x1b[21~".to_string(),
+                        11 => "\x1b[23~".to_string(),
+                        12 => "\x1b[24~".to_string(),
+                        _ => return Ok(()),
+                    };
+                    seq.into_bytes()
+                }
                 _ => return Ok(()),
             };
             if app.pty_in.len() + bytes.len() > 8192 {
